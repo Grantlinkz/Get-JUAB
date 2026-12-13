@@ -1,0 +1,158 @@
+{
+  "schema_version": "1.1.0",
+  "profile": {
+    "full_name": "Tunde Adebayo",
+    "headline": "Senior Backend & Distributed Systems Engineer",
+    "location": "Lagos, Nigeria (UTC+1)",
+    "timezone": "Africa/Lagos",
+    "utc_offset_hours": 1,
+    "email": "candidate@example.invalid",
+    "phone": "+234-800-000-0000",
+    "github_url": "https://github.com/example-engineer",
+    "linkedin_url": "https://linkedin.com/in/example-engineer",
+    "summary": "Backend and AI platform engineer with 6+ years of experience building crash-recoverable PostgreSQL pipelines, Python/FastAPI services, and deterministic LLM evaluation systems."
+  },
+  "roles": [
+    {
+      "role_id": "role_paystack_scale",
+      "company": "FinBridge Africa",
+      "title": "Senior Backend Engineer",
+      "location": "Lagos, Nigeria (Remote)",
+      "start_date": "2023-03",
+      "end_date": null,
+      "is_recent": true,
+      "bullets": [
+        {
+          "bullet_id": "finbridge_b1",
+          "text": "Designed a PostgreSQL 16 FOR UPDATE SKIP LOCKED transactional outbox processing 120000 daily settlement events with 0 duplicate dispatches across worker restarts.",
+          "metrics": [
+            {"raw": "120000", "value": 120000.0, "unit": "events/day"},
+            {"raw": "0", "value": 0.0, "unit": "duplicate_dispatches"}
+          ],
+          "skills": ["PostgreSQL", "Python", "AsyncIO", "Transactional Outbox"]
+        },
+        {
+          "bullet_id": "finbridge_b2",
+          "text": "Reduced p99 payment webhook processing latency by 42% from 380 ms to 220 ms by migrating synchronous handlers to asyncpg connection pools and FastAPI.",
+          "metrics": [
+            {"raw": "42%", "value": 42.0, "unit": "percent"},
+            {"raw": "380 ms", "value": 380.0, "unit": "ms"},
+            {"raw": "220 ms", "value": 220.0, "unit": "ms"}
+          ],
+          "skills": ["FastAPI", "asyncpg", "Python", "PostgreSQL"]
+        },
+        {
+          "bullet_id": "finbridge_b3",
+          "text": "Built an LLM document-triage pipeline with XML prompt delimiters and deterministic numeric checks, cutting manual ops review volume by 35% while maintaining 99.4% precision.",
+          "metrics": [
+            {"raw": "35%", "value": 35.0, "unit": "percent"},
+            {"raw": "99.4%", "value": 99.4, "unit": "percent"}
+          ],
+          "skills": ["Python", "LiteLLM", "Pydantic", "Prompt Security"]
+        },
+        {
+          "bullet_id": "finbridge_b4",
+          "text": "Mentored 4 backend engineers on structured JSON logging, Prometheus instrumentation, and PostgreSQL PITR backup drills.",
+          "metrics": [
+            {"raw": "4", "value": 4.0, "unit": "engineers"}
+          ],
+          "skills": ["Prometheus", "structlog", "PostgreSQL", "Docker"]
+        }
+      ]
+    },
+    {
+      "role_id": "role_kora_platform",
+      "company": "KoraCloud Systems",
+      "title": "Software Engineer, Platform",
+      "location": "Lagos, Nigeria (Hybrid)",
+      "start_date": "2021-01",
+      "end_date": "2023-02",
+      "is_recent": true,
+      "bullets": [
+        {
+          "bullet_id": "kora_b1",
+          "text": "Implemented pgvector semantic deduplication across 450000 merchant catalog records, reducing duplicate ingestion storage by 28%.",
+          "metrics": [
+            {"raw": "450000", "value": 450000.0, "unit": "records"},
+            {"raw": "28%", "value": 28.0, "unit": "percent"}
+          ],
+          "skills": ["pgvector", "PostgreSQL", "Python", "Embeddings"]
+        },
+        {
+          "bullet_id": "kora_b2",
+          "text": "Containerized 6 FastAPI and Next.js microservices on 4 GB RAM edge nodes using multi-stage Dockerfiles and strict memory limits.",
+          "metrics": [
+            {"raw": "6", "value": 6.0, "unit": "services"},
+            {"raw": "4 GB", "value": 4.0, "unit": "GB"}
+          ],
+          "skills": ["Docker", "FastAPI", "Next.js", "TypeScript"]
+        },
+        {
+          "bullet_id": "kora_b3",
+          "text": "Automated CI/CD quality gates with ruff, mypy strict mode, bandit SAST, and pytest chaos suites across 18 repositories.",
+          "metrics": [
+            {"raw": "18", "value": 18.0, "unit": "repositories"}
+          ],
+          "skills": ["GitHub Actions", "mypy", "pytest", "bandit"]
+        }
+      ]
+    },
+    {
+      "role_id": "role_lagos_labs",
+      "company": "NaijaTech Labs",
+      "title": "Junior Backend Developer",
+      "location": "Lagos, Nigeria",
+      "start_date": "2019-06",
+      "end_date": "2020-12",
+      "is_recent": false,
+      "bullets": [
+        {
+          "bullet_id": "naijalabs_b1",
+          "text": "Developed REST APIs in Python and PostgreSQL serving 15000 monthly active users with 99.9% uptime.",
+          "metrics": [
+            {"raw": "15000", "value": 15000.0, "unit": "users"},
+            {"raw": "99.9%", "value": 99.9, "unit": "percent"}
+          ],
+          "skills": ["Python", "PostgreSQL", "REST APIs"]
+        },
+        {
+          "bullet_id": "naijalabs_b2",
+          "text": "Integrated automated WeasyPrint PDF invoice generation and IMAP bounce handling for 8000 monthly statements.",
+          "metrics": [
+            {"raw": "8000", "value": 8000.0, "unit": "statements/month"}
+          ],
+          "skills": ["WeasyPrint", "Python", "IMAP", "HTML/CSS"]
+        }
+      ]
+    }
+  ],
+  "skills": [
+    "Python",
+    "FastAPI",
+    "AsyncIO",
+    "PostgreSQL",
+    "pgvector",
+    "asyncpg",
+    "SQLAlchemy",
+    "Pydantic",
+    "Docker",
+    "TypeScript",
+    "Next.js",
+    "LiteLLM",
+    "WeasyPrint",
+    "Prometheus",
+    "structlog",
+    "GitHub Actions",
+    "mypy",
+    "pytest",
+    "bandit"
+  ],
+  "education": [
+    {
+      "institution": "University of Lagos",
+      "degree": "B.Sc. Computer Science",
+      "graduation_year": 2019,
+      "location": "Lagos, Nigeria"
+    }
+  ]
+}

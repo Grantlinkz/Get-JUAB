@@ -1,0 +1,90 @@
+services:
+  juab-db:
+    image: pgvector/pgvector:pg16
+    container_name: juab-db
+    restart: unless-stopped
+    mem_limit: 768m
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-juab}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-juab_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-juab}
+    command:
+      - "postgres"
+      - "-c"
+      - "wal_level=replica"
+      - "-c"
+      - "archive_mode=on"
+      - "-c"
+      - "archive_command=test ! -f /var/lib/postgresql/wal_archive/%f && cp %p /var/lib/postgresql/wal_archive/%f"
+      - "-c"
+      - "max_wal_senders=3"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./wal_archive:/var/lib/postgresql/wal_archive
+    networks:
+      - juab_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-juab} -d ${POSTGRES_DB:-juab}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  juab-core:
+    build:
+      context: .
+      dockerfile: Dockerfile.core
+    container_name: juab-core
+    restart: unless-stopped
+    mem_limit: 768m
+    env_file:
+      - .env
+    depends_on:
+      juab-db:
+        condition: service_healthy
+    ports:
+      - "${TAILSCALE_BIND_HOST:-127.0.0.1}:8000:8000"
+    networks:
+      - juab_internal
+      - juab_playwright_bridge
+
+  juab-web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    container_name: juab-web
+    restart: unless-stopped
+    mem_limit: 384m
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: http://${TAILSCALE_BIND_HOST:-127.0.0.1}:8000
+    depends_on:
+      - juab-core
+    ports:
+      - "${TAILSCALE_BIND_HOST:-127.0.0.1}:3000:3000"
+    networks:
+      - juab_internal
+
+  juab-playwright:
+    build:
+      context: ./playwright_runner
+      dockerfile: Dockerfile
+    container_name: juab-playwright
+    restart: unless-stopped
+    mem_limit: 1536m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - juab_playwright_bridge
+      - juab_egress_only
+
+networks:
+  juab_internal:
+    internal: true
+  juab_playwright_bridge:
+    internal: true
+  juab_egress_only:
+    driver: bridge
+
+volumes:
+  pgdata:
