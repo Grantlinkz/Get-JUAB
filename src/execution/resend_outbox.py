@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -30,6 +32,40 @@ def build_message_id(job_id: UUID, domain: str = "apply.yourdomain.com") -> str:
     """Return deterministic RFC-5322 `Message-ID` for IMAP reconciliation."""
     clean_domain = domain.strip().lower() or "apply.yourdomain.com"
     return f"<juab-{job_id}@{clean_domain}>"
+
+
+def _compute_payload_hash(
+    *,
+    from_email: str,
+    recipient_email: str,
+    subject: str,
+    text_body: str,
+) -> str:
+    canonical = json.dumps(
+        {
+            "from": from_email.strip().lower(),
+            "to": recipient_email,
+            "subject": subject,
+            "text_body": text_body,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _extract_valid_provider_id(response: httpx.Response) -> str | None:
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_id = data.get("id")
+    if not isinstance(raw_id, str):
+        return None
+    cleaned = raw_id.strip()
+    return cleaned or None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +121,13 @@ class ResendOutbox:
         )
         idempotency_key = build_idempotency_key(job_id)
         message_id = build_message_id(job_id, sender_domain)
+        payload_hash = _compute_payload_hash(
+            from_email=self._from_email,
+            recipient_email=normalized_recipient,
+            subject=subject,
+            text_body=text_body,
+        )
+        attempt_id = uuid4()
 
         # Phase 1: Suppression check & durable SENDING state before any external HTTP call.
         is_retry = False
@@ -118,8 +161,6 @@ class ResendOutbox:
             ).scalar_one_or_none()
             if job is None:
                 raise LookupError(f"Job {job_id} not found")
-            job.recipient_email = normalized_recipient
-            job.channel = "resend_email"
 
             existing_outbox = (
                 await session.execute(
@@ -138,6 +179,8 @@ class ResendOutbox:
                     message_id=message_id,
                     recipient_email=normalized_recipient,
                     subject=subject,
+                    payload_hash=payload_hash,
+                    attempt_id=attempt_id,
                     status="SENDING",
                     created_at=now,
                     updated_at=now,
@@ -145,33 +188,34 @@ class ResendOutbox:
                 session.add(outbox)
             else:
                 outbox = existing_outbox
+                if (
+                    outbox.recipient_email != normalized_recipient
+                    or outbox.subject != subject
+                    or (outbox.payload_hash is not None and outbox.payload_hash != payload_hash)
+                ):
+                    raise ValueError(
+                        f"Idempotency key {idempotency_key} is already bound to a different payload"
+                    )
                 is_retry = True
                 if outbox.status in {"SENT", "CONFIRMED"}:
-                    target = (
-                        JobState.CONFIRMED if outbox.status == "CONFIRMED" else JobState.SUBMITTED
-                    )
-                    if target == JobState.CONFIRMED and job.state != JobState.SUBMITTED.value:
-                        await transition_job_state(
-                            session,
-                            job_id,
-                            JobState.SUBMITTED,
-                            stage="resend_outbox_idempotent",
-                            channel="resend_email",
-                        )
-                    await transition_job_state(
-                        session,
-                        job_id,
-                        target,
-                        stage="resend_outbox_idempotent",
-                        channel="resend_email",
-                    )
+                    await self._reconcile_completed_replay(session, job, outbox.status)
                     return OutboxDispatchResult(
                         outcome="reconciled",
                         outbox_id=outbox.outbox_id,
                         resend_email_id=outbox.resend_email_id,
                     )
                 outbox.status = "SENDING"
+                outbox.attempt_id = attempt_id
+                if outbox.payload_hash is None:
+                    outbox.payload_hash = payload_hash
                 outbox.updated_at = now
+
+            job.recipient_email = normalized_recipient
+            job.channel = "resend_email"
+            if job.lease_expires_at is None or job.lease_expires_at <= now:
+                lease_seconds = max(60, int(self._timeout_seconds * 4))
+                job.lease_owner = job.lease_owner or "resend_outbox"
+                job.lease_expires_at = now + timedelta(seconds=lease_seconds)
 
             await transition_job_state(
                 session,
@@ -189,45 +233,66 @@ class ResendOutbox:
             imap_status = await self._imap_reconciler.check_message_id(effective_message_id)
             if imap_status.outcome == "duplicate_detected":
                 async with self._session_factory() as session, session.begin():
-                    await transition_job_state(
-                        session,
-                        job_id,
-                        JobState.SUBMIT_UNKNOWN,
-                        stage="resend_outbox_imap",
-                        clear_lease=True,
-                    )
+                    job, ob = await self._lock_job_and_outbox(session, job_id, outbox_id)
+                    if job.state == JobState.SENDING.value and ob.attempt_id == attempt_id:
+                        await transition_job_state(
+                            session,
+                            job_id,
+                            JobState.SUBMIT_UNKNOWN,
+                            stage="resend_outbox_imap",
+                            clear_lease=True,
+                        )
                 return OutboxDispatchResult(outcome="submit_unknown", outbox_id=outbox_id)
 
             if imap_status.outcome in {"sent_or_confirmed", "confirmed_reply"}:
                 async with self._session_factory() as session, session.begin():
                     now = datetime.now(UTC)
-                    ob = (
-                        await session.execute(
-                            select(EmailOutboxRow)
-                            .where(EmailOutboxRow.outbox_id == outbox_id)
-                            .with_for_update()
-                        )
-                    ).scalar_one()
-                    ob.status = "CONFIRMED" if imap_status.outcome == "confirmed_reply" else "SENT"
+                    job, ob = await self._lock_job_and_outbox(session, job_id, outbox_id)
+                    if imap_status.outcome == "confirmed_reply":
+                        ob.status = "CONFIRMED"
+                    elif ob.status != "CONFIRMED":
+                        ob.status = "SENT"
                     ob.sent_at = ob.sent_at or now
                     ob.updated_at = now
-                    await transition_job_state(
-                        session,
-                        job_id,
-                        JobState.SUBMITTED,
-                        stage="resend_outbox_imap",
-                        clear_lease=True,
-                        channel="resend_email",
-                    )
-                    if imap_status.outcome == "confirmed_reply":
+                    if job.state == JobState.CONFIRMED.value:
+                        return OutboxDispatchResult(
+                            outcome="reconciled",
+                            outbox_id=outbox_id,
+                            resend_email_id=ob.resend_email_id,
+                        )
+                    if job.state == JobState.SUBMITTED.value:
+                        if imap_status.outcome == "confirmed_reply":
+                            await transition_job_state(
+                                session,
+                                job_id,
+                                JobState.CONFIRMED,
+                                stage="resend_outbox_imap",
+                                clear_lease=True,
+                                channel="resend_email",
+                            )
+                        return OutboxDispatchResult(
+                            outcome="reconciled",
+                            outbox_id=outbox_id,
+                            resend_email_id=ob.resend_email_id,
+                        )
+                    if job.state == JobState.SENDING.value and ob.attempt_id == attempt_id:
                         await transition_job_state(
                             session,
                             job_id,
-                            JobState.CONFIRMED,
+                            JobState.SUBMITTED,
                             stage="resend_outbox_imap",
                             clear_lease=True,
                             channel="resend_email",
                         )
+                        if imap_status.outcome == "confirmed_reply":
+                            await transition_job_state(
+                                session,
+                                job_id,
+                                JobState.CONFIRMED,
+                                stage="resend_outbox_imap",
+                                clear_lease=True,
+                                channel="resend_email",
+                            )
                 return OutboxDispatchResult(outcome="reconciled", outbox_id=outbox_id)
 
         # Phase 3: External Resend HTTP call with Idempotency-Key.
@@ -250,65 +315,166 @@ class ResendOutbox:
             return await self._handle_transient_failure(
                 job_id=job_id,
                 outbox_id=outbox_id,
+                attempt_id=attempt_id,
                 error_summary=type(exc).__name__,
             )
 
         if 200 <= response.status_code < 300:
-            data = response.json()
-            resend_id = str(data.get("id", "")) or None
+            resend_id = _extract_valid_provider_id(response)
             async with self._session_factory() as session, session.begin():
                 now = datetime.now(UTC)
-                ob = (
-                    await session.execute(
-                        select(EmailOutboxRow)
-                        .where(EmailOutboxRow.outbox_id == outbox_id)
-                        .with_for_update()
+                job, ob = await self._lock_job_and_outbox(session, job_id, outbox_id)
+                if resend_id is None:
+                    if ob.status not in {"SENT", "CONFIRMED"}:
+                        ob.last_error = "invalid_provider_id"
+                    ob.updated_at = now
+                    if job.state == JobState.SENDING.value and ob.attempt_id == attempt_id:
+                        await transition_job_state(
+                            session,
+                            job_id,
+                            JobState.SUBMIT_UNKNOWN,
+                            stage="resend_outbox_invalid_id",
+                            clear_lease=True,
+                        )
+                    return OutboxDispatchResult(
+                        outcome="submit_unknown",
+                        outbox_id=outbox_id,
+                        resend_email_id=ob.resend_email_id,
                     )
-                ).scalar_one()
-                ob.status = "SENT"
-                ob.resend_email_id = resend_id
-                ob.sent_at = now
+
+                ob.resend_email_id = ob.resend_email_id or resend_id
+                ob.sent_at = ob.sent_at or now
                 ob.updated_at = now
                 ob.last_error = None
-                await transition_job_state(
-                    session,
-                    job_id,
-                    JobState.SUBMITTED,
-                    stage="resend_outbox_sent",
-                    clear_lease=True,
-                    channel="resend_email",
+                if ob.status != "CONFIRMED":
+                    ob.status = "SENT"
+
+                if job.state in {JobState.CONFIRMED.value, JobState.SUBMITTED.value}:
+                    return OutboxDispatchResult(
+                        outcome="reconciled",
+                        outbox_id=outbox_id,
+                        resend_email_id=ob.resend_email_id,
+                    )
+                if job.state == JobState.SENDING.value and ob.attempt_id == attempt_id:
+                    await transition_job_state(
+                        session,
+                        job_id,
+                        JobState.SUBMITTED,
+                        stage="resend_outbox_sent",
+                        clear_lease=True,
+                        channel="resend_email",
+                    )
+                    return OutboxDispatchResult(
+                        outcome="sent",
+                        outbox_id=outbox_id,
+                        resend_email_id=ob.resend_email_id,
+                    )
+                # Lease expired or superseded (e.g. reaper moved job to RETRY):
+                # preserve provider acceptance evidence without mutating job state or replacement lease.
+                return OutboxDispatchResult(
+                    outcome="reconciled",
+                    outbox_id=outbox_id,
+                    resend_email_id=ob.resend_email_id,
                 )
-            return OutboxDispatchResult(
-                outcome="sent", outbox_id=outbox_id, resend_email_id=resend_id
-            )
 
         if response.status_code == 429 or response.status_code >= 500:
             return await self._handle_transient_failure(
                 job_id=job_id,
                 outbox_id=outbox_id,
+                attempt_id=attempt_id,
                 error_summary=f"http_{response.status_code}",
             )
 
         async with self._session_factory() as session, session.begin():
             now = datetime.now(UTC)
-            ob = (
-                await session.execute(
-                    select(EmailOutboxRow)
-                    .where(EmailOutboxRow.outbox_id == outbox_id)
-                    .with_for_update()
+            job, ob = await self._lock_job_and_outbox(session, job_id, outbox_id)
+            if job.state == JobState.SENDING.value and ob.attempt_id == attempt_id:
+                ob.status = "FAILED"
+                ob.last_error = f"http_{response.status_code}"
+                ob.updated_at = now
+                await transition_job_state(
+                    session,
+                    job_id,
+                    JobState.NO_CHANNEL,
+                    stage="resend_outbox_permanent_error",
+                    clear_lease=True,
                 )
-            ).scalar_one()
-            ob.status = "FAILED"
-            ob.last_error = f"http_{response.status_code}"
-            ob.updated_at = now
+        return OutboxDispatchResult(outcome="failed", outbox_id=outbox_id)
+
+    async def _lock_job_and_outbox(
+        self,
+        session: AsyncSession,
+        job_id: UUID,
+        outbox_id: UUID,
+    ) -> tuple[JobRow, EmailOutboxRow]:
+        """Acquire locks in canonical order: `jobs` first, then `email_outbox`."""
+        job = (
+            await session.execute(select(JobRow).where(JobRow.job_id == job_id).with_for_update())
+        ).scalar_one()
+        ob = (
+            await session.execute(
+                select(EmailOutboxRow)
+                .where(EmailOutboxRow.outbox_id == outbox_id)
+                .with_for_update()
+            )
+        ).scalar_one()
+        return job, ob
+
+    async def _reconcile_completed_replay(
+        self,
+        session: AsyncSession,
+        job: JobRow,
+        outbox_status: str,
+    ) -> None:
+        """Advance job to match terminal outbox state using only legal transitions."""
+        current = JobState(job.state)
+        target = JobState.CONFIRMED if outbox_status == "CONFIRMED" else JobState.SUBMITTED
+        if current == JobState.CONFIRMED:
+            return
+        if current == JobState.SUBMITTED:
+            if target == JobState.CONFIRMED:
+                await transition_job_state(
+                    session,
+                    job.job_id,
+                    JobState.CONFIRMED,
+                    stage="resend_outbox_idempotent",
+                    clear_lease=True,
+                    channel="resend_email",
+                )
+            return
+        if current in {
+            JobState.RETRY,
+            JobState.VERIFIED,
+            JobState.AWAITING_APPROVAL,
+            JobState.NO_CHANNEL,
+        }:
             await transition_job_state(
                 session,
-                job_id,
-                JobState.NO_CHANNEL,
-                stage="resend_outbox_permanent_error",
-                clear_lease=True,
+                job.job_id,
+                JobState.SENDING,
+                stage="resend_outbox_idempotent",
+                clear_lease=False,
+                channel="resend_email",
             )
-        return OutboxDispatchResult(outcome="failed", outbox_id=outbox_id)
+            current = JobState.SENDING
+        if current in {JobState.SENDING, JobState.SUBMIT_UNKNOWN}:
+            await transition_job_state(
+                session,
+                job.job_id,
+                JobState.SUBMITTED,
+                stage="resend_outbox_idempotent",
+                clear_lease=True,
+                channel="resend_email",
+            )
+            if target == JobState.CONFIRMED:
+                await transition_job_state(
+                    session,
+                    job.job_id,
+                    JobState.CONFIRMED,
+                    stage="resend_outbox_idempotent",
+                    clear_lease=True,
+                    channel="resend_email",
+                )
 
     async def _post_email(
         self,
@@ -335,19 +501,26 @@ class ResendOutbox:
         *,
         job_id: UUID,
         outbox_id: UUID,
+        attempt_id: UUID,
         error_summary: str,
     ) -> OutboxDispatchResult:
         async with self._session_factory() as session, session.begin():
             now = datetime.now(UTC)
-            ob = (
-                await session.execute(
-                    select(EmailOutboxRow)
-                    .where(EmailOutboxRow.outbox_id == outbox_id)
-                    .with_for_update()
-                )
-            ).scalar_one()
-            ob.last_error = error_summary
-            ob.updated_at = now
+            job, ob = await self._lock_job_and_outbox(session, job_id, outbox_id)
+            if ob.status not in {"SENT", "CONFIRMED"}:
+                ob.last_error = error_summary
+                ob.updated_at = now
+            if job.state != JobState.SENDING.value or ob.attempt_id != attempt_id:
+                if job.state == JobState.FAILED.value:
+                    return OutboxDispatchResult(outcome="failed", outbox_id=outbox_id)
+                if job.state in {JobState.SUBMITTED.value, JobState.CONFIRMED.value}:
+                    return OutboxDispatchResult(
+                        outcome="reconciled",
+                        outbox_id=outbox_id,
+                        resend_email_id=ob.resend_email_id,
+                    )
+                return OutboxDispatchResult(outcome="retry_scheduled", outbox_id=outbox_id)
+
             updated = await retry_or_fail_job(session, job_id, stage="resend_outbox_retry")
             if updated.state == JobState.FAILED.value:
                 ob.status = "FAILED"

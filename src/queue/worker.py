@@ -135,6 +135,7 @@ class LeaseWorker:
 
     async def run_once(self) -> int:
         """Claim one batch of jobs and execute the handler for each."""
+        self._wake_event.clear()
         async with self._session_factory() as session, session.begin():
             jobs = await claim_jobs(
                 session,
@@ -155,7 +156,6 @@ class LeaseWorker:
                 processed = await self.run_once()
                 if processed > 0 and not self._stop_event.is_set():
                     continue
-                self._wake_event.clear()
                 if self._stop_event.is_set():
                     break
                 try:

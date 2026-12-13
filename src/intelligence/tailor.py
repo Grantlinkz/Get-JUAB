@@ -9,13 +9,14 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from pydantic import Field, ValidationError
-from sqlalchemy import delete
+from sqlalchemy import delete, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.budget import BudgetExceededError, BudgetGovernor
 from src.core.config import Settings, get_settings
 from src.core.db import JobRow, TailoringAuditRow
-from src.core.llm_router import LiteLLMRouter
+from src.core.llm_router import LiteLLMRouter, estimate_cloud_cost_usd
 from src.core.logging import get_logger
 from src.core.metrics import NLI_GATEKEEPER_OUTCOMES_TOTAL
 from src.core.schemas.domain import (
@@ -181,11 +182,23 @@ class ResumeTailor:
                 break
 
             try:
-                await self._budget.check_tailoring_app_cap(session, job_spec.job_id)
-                await self._budget.check_cloud_call_allowed(session)
+                gen_estimate = self._safe_estimate_cost(
+                    model=self._settings.TAILOR_MODEL,
+                    messages=[
+                        {"role": "system", "content": self._system_prompt},
+                        {"role": "user", "content": wrapped_context},
+                    ],
+                    max_tokens=1536,
+                )
+                await self._budget.check_tailoring_app_cap(
+                    session, job_spec.job_id, estimated_cost_usd=gen_estimate
+                )
+                await self._budget.check_cloud_call_allowed(
+                    session, estimated_cost_usd=gen_estimate
+                )
             except BudgetExceededError as exc:
-                if exc.scope == "per_app" and attempt > 0:
-                    # Per-app cap reached during retries -> deterministic fallback to master bullets.
+                if exc.scope == "per_app":
+                    # Per-app cap reached (even before initial attempt) -> master fallback.
                     for b in pending:
                         self._apply_master_fallback(
                             b,
@@ -220,7 +233,16 @@ class ResumeTailor:
                 )
 
             try:
-                await self._budget.check_tailoring_app_cap(session, job_spec.job_id)
+                judge_estimate = self._safe_estimate_cost(
+                    model=self._settings.NLI_JUDGE_MODEL,
+                    messages=[
+                        {"role": "user", "content": json.dumps([c.claim_text for c in candidates])},
+                    ],
+                    max_tokens=1024,
+                )
+                await self._budget.check_tailoring_app_cap(
+                    session, job_spec.job_id, estimated_cost_usd=judge_estimate
+                )
                 audits = await self._gatekeeper.evaluate(
                     session,
                     candidates,
@@ -268,6 +290,7 @@ class ResumeTailor:
                         accepted_diffs=accepted_diffs,
                         final_audits=final_audits,
                         fallback_ids=fallback_ids,
+                        rejected_audit=audit,
                     )
 
             pending = next_pending
@@ -278,6 +301,18 @@ class ResumeTailor:
         return ordered_diffs, ordered_audits, fallback_ids, total_cost
 
     @staticmethod
+    def _safe_estimate_cost(
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+        max_tokens: int,
+    ) -> float:
+        try:
+            return estimate_cloud_cost_usd(model=model, messages=messages, max_tokens=max_tokens)
+        except ValueError:
+            return 0.0
+
+    @staticmethod
     def _apply_master_fallback(
         bullet: MasterBullet,
         *,
@@ -285,6 +320,7 @@ class ResumeTailor:
         accepted_diffs: dict[str, TailoredBulletDiff],
         final_audits: dict[str, EntailmentAudit],
         fallback_ids: set[str],
+        rejected_audit: EntailmentAudit | None = None,
     ) -> None:
         fallback_ids.add(bullet.bullet_id)
         NLI_GATEKEEPER_OUTCOMES_TOTAL.labels(verdict="fallback_to_master").inc()
@@ -292,15 +328,21 @@ class ResumeTailor:
             bullet_id=bullet.bullet_id,
             original_text=bullet.text,
             tailored_text=bullet.text,
-            entailment_verdict="ENTAILED",
+            entailment_verdict=rejected_audit.verdict
+            if rejected_audit is not None
+            else "UNSUPPORTED",
             relevance_score=0.5,
         )
-        final_audits[bullet.bullet_id] = EntailmentAudit(
-            verdict="ENTAILED",
-            claim_text=bullet.text,
-            source_bullet_id=bullet.bullet_id,
-            numeric_check_passed=True,
-            retry_count=min(attempt, MAX_TAILOR_RETRIES),
+        final_audits[bullet.bullet_id] = (
+            rejected_audit
+            if rejected_audit is not None
+            else EntailmentAudit(
+                verdict="UNSUPPORTED",
+                claim_text=bullet.text,
+                source_bullet_id=bullet.bullet_id,
+                numeric_check_passed=True,
+                retry_count=min(attempt, MAX_TAILOR_RETRIES),
+            )
         )
 
     async def process_job(
@@ -313,6 +355,10 @@ class ResumeTailor:
         forwarded_email_body: str | None = None,
     ) -> TailoringResult:
         """Tailor a `GEO_APPROVED` job, persist `tailoring_audits`, and advance state."""
+        if job_row.job_id != job_spec.job_id:
+            raise ValueError(
+                f"Mismatched job_id between job_row ({job_row.job_id}) and job_spec ({job_spec.job_id})"
+            )
         try:
             diffs, audits, fallback_ids, total_cost = await self.tailor_bullets(
                 session,
@@ -320,17 +366,67 @@ class ResumeTailor:
                 master_resume=master_resume,
                 forwarded_email_body=forwarded_email_body,
             )
+            await session.execute(
+                delete(TailoringAuditRow).where(TailoringAuditRow.job_id == job_row.job_id)
+            )
+            now = datetime.now(UTC)
+            for diff, audit in zip(diffs, audits, strict=True):
+                session.add(
+                    TailoringAuditRow(
+                        audit_id=uuid4(),
+                        job_id=job_row.job_id,
+                        bullet_id=diff.bullet_id,
+                        original_text=diff.original_text,
+                        tailored_text=diff.tailored_text,
+                        entailment_verdict=audit.verdict,
+                        numeric_check_passed=audit.numeric_check_passed,
+                        relevance_score=diff.relevance_score,
+                        retry_count=audit.retry_count,
+                        fallback_to_master=diff.bullet_id in fallback_ids,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            await session.flush()
+
+            await transition_job_state(session, job_row.job_id, JobState.TAILORED, stage="tailor")
+            await transition_job_state(
+                session, job_row.job_id, JobState.VERIFIED, stage="nli_gatekeeper"
+            )
+            has_channel = job_row.channel is not None
+            next_state = JobState.AWAITING_APPROVAL if has_channel else JobState.NO_CHANNEL
+            await transition_job_state(
+                session, job_row.job_id, next_state, stage="tailor_route_channel"
+            )
         except BudgetExceededError as exc:
             if exc.scope in ("daily_hard", "monthly_hard"):
                 # Defer without incrementing retry_count toward FAILED.
                 defer_until = datetime.now(UTC) + timedelta(minutes=30)
-                await transition_job_state(
-                    session,
-                    job_row.job_id,
-                    JobState.RETRY,
-                    stage="tailoring_budget_defer",
-                    next_retry_at=defer_until,
-                )
+                if job_row.state == JobState.RETRY.value:
+                    locked = (
+                        (
+                            await session.execute(
+                                select(JobRow)
+                                .where(JobRow.job_id == job_row.job_id)
+                                .with_for_update()
+                            )
+                        ).scalar_one()
+                        if isinstance(session, AsyncSession)
+                        else job_row
+                    )
+                    locked.next_retry_at = defer_until
+                    locked.lease_owner = None
+                    locked.lease_expires_at = None
+                    locked.updated_at = datetime.now(UTC)
+                else:
+                    await transition_job_state(
+                        session,
+                        job_row.job_id,
+                        JobState.RETRY,
+                        stage="tailoring_budget_defer",
+                        next_retry_at=defer_until,
+                        clear_lease=True,
+                    )
                 logger.warning(
                     "tailoring_deferred_budget_cap",
                     trace_id=job_spec.trace_id,
@@ -351,6 +447,44 @@ class ResumeTailor:
                     deferred_for_budget=True,
                 )
             raise
+        except SQLAlchemyError as exc:
+            logger.error(
+                "tailoring_db_failure",
+                trace_id=job_spec.trace_id,
+                job_id=str(job_row.job_id),
+                error_type=type(exc).__name__,
+            )
+            if isinstance(session, AsyncSession):
+                await session.rollback()
+                if session.bind is not None:
+                    async with (
+                        AsyncSession(bind=session.bind, expire_on_commit=False) as rec_session,
+                        rec_session.begin(),
+                    ):
+                        updated_job = await retry_or_fail_job(
+                            rec_session, job_row.job_id, stage="tailoring_error"
+                        )
+                        spend = await self._budget.get_job_tailoring_spend(
+                            rec_session, job_row.job_id
+                        )
+                else:
+                    updated_job = await retry_or_fail_job(
+                        session, job_row.job_id, stage="tailoring_error"
+                    )
+                    spend = await self._budget.get_job_tailoring_spend(session, job_row.job_id)
+            else:
+                updated_job = await retry_or_fail_job(
+                    session, job_row.job_id, stage="tailoring_error"
+                )
+                spend = await self._budget.get_job_tailoring_spend(session, job_row.job_id)
+            return TailoringResult(
+                job_id=job_row.job_id,
+                final_state=JobState(updated_job.state),
+                diffs=(),
+                audits=(),
+                fallback_count=0,
+                total_cost_usd=spend,
+            )
         except Exception as exc:
             logger.error(
                 "tailoring_transient_failure",
@@ -367,39 +501,6 @@ class ResumeTailor:
                 fallback_count=0,
                 total_cost_usd=await self._budget.get_job_tailoring_spend(session, job_row.job_id),
             )
-
-        await session.execute(
-            delete(TailoringAuditRow).where(TailoringAuditRow.job_id == job_row.job_id)
-        )
-        now = datetime.now(UTC)
-        for diff, audit in zip(diffs, audits, strict=True):
-            session.add(
-                TailoringAuditRow(
-                    audit_id=uuid4(),
-                    job_id=job_row.job_id,
-                    bullet_id=diff.bullet_id,
-                    original_text=diff.original_text,
-                    tailored_text=diff.tailored_text,
-                    entailment_verdict=audit.verdict,
-                    numeric_check_passed=audit.numeric_check_passed,
-                    relevance_score=diff.relevance_score,
-                    retry_count=audit.retry_count,
-                    fallback_to_master=diff.bullet_id in fallback_ids,
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-        await session.flush()
-
-        await transition_job_state(session, job_row.job_id, JobState.TAILORED, stage="tailor")
-        await transition_job_state(
-            session, job_row.job_id, JobState.VERIFIED, stage="nli_gatekeeper"
-        )
-        has_channel = job_row.channel is not None
-        next_state = JobState.AWAITING_APPROVAL if has_channel else JobState.NO_CHANNEL
-        await transition_job_state(
-            session, job_row.job_id, next_state, stage="tailor_route_channel"
-        )
 
         logger.info(
             "tailoring_completed",

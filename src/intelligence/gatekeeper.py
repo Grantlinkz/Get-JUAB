@@ -51,7 +51,12 @@ def _parse_nli_response(
         if cleaned.lower().startswith("json"):
             cleaned = cleaned[4:].strip()
     parsed = _NLIJudgeResponse.model_validate(json.loads(cleaned))
-    return {item.source_bullet_id: item.verdict for item in parsed.audits}
+    verdicts: dict[str, Literal["ENTAILED", "EXAGGERATED", "UNSUPPORTED"]] = {}
+    for item in parsed.audits:
+        if item.source_bullet_id in verdicts:
+            raise ValueError(f"Duplicate source_bullet_id in NLI response: {item.source_bullet_id}")
+        verdicts[item.source_bullet_id] = item.verdict
+    return verdicts
 
 
 class DualGatekeeper:
@@ -104,6 +109,12 @@ class DualGatekeeper:
         if not candidates:
             return []
 
+        seen_ids: set[str] = set()
+        for cand in candidates:
+            if cand.bullet_id in seen_ids:
+                raise ValueError(f"Duplicate bullet_id in candidates: {cand.bullet_id}")
+            seen_ids.add(cand.bullet_id)
+
         numeric_results = {
             cand.bullet_id: validate_numeric_consistency(cand.source_text, cand.claim_text)
             for cand in candidates
@@ -135,12 +146,11 @@ class DualGatekeeper:
                 trace_id=trace_id,
                 temperature=0.0,
                 max_tokens=1024,
-                response_format={"type": "json_object"},
                 route="nli_judge",
             )
             try:
                 nli_verdicts = _parse_nli_response(result.content)
-            except (json.JSONDecodeError, ValidationError) as exc:
+            except (json.JSONDecodeError, ValidationError, ValueError) as exc:
                 logger.warning(
                     "nli_judge_parse_failed",
                     trace_id=trace_id,

@@ -55,7 +55,7 @@ def canonicalize_url(raw_url: str) -> str:
         if k.lower() not in _TRACKING_PARAMS
     ]
     query = urlencode(sorted(filtered_query))
-    return urlunparse((scheme, netloc, path, "", query, ""))
+    return urlunparse((scheme, netloc, path, parsed.params, query, ""))
 
 
 def normalize_role_title(role_title: str) -> str:

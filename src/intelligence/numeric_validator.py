@@ -8,17 +8,59 @@ from typing import Literal
 
 Dimension = Literal["count", "percent", "duration_ms", "storage_bytes"]
 Polarity = Literal["higher_is_better", "lower_is_better"]
+BoundKind = Literal["baseline", "target", "point"]
 
 _NUMBER_UNIT_RE = re.compile(
     r"(?<![A-Za-z_+-])"
     r"(?P<num>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
-    r"(?:\s*(?P<unit>%|percent|us|ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|s|kb|mb|gb|tb|bytes?|b)|(?P<scale>[kmb](?![A-Za-z])))?",
+    r"(?:\s*(?P<unit>%|(?:percent|us|ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|s|kb|mb|gb|tb|bytes?)(?![A-Za-z]))|(?P<scale>[kmb](?![A-Za-z])))?",
     re.IGNORECASE,
 )
 
+_BASELINE_FROM_RE = re.compile(r"\bfrom\s*$", re.IGNORECASE)
 _LOWER_IS_BETTER_CONTEXT_RE = re.compile(
     r"(?:\bto|\bunder|\bbelow|\bwithin|\bmax(?:imum)?|\bat\s+most|<=|<)\s*$",
     re.IGNORECASE,
+)
+_METRIC_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "as",
+        "at",
+        "by",
+        "for",
+        "from",
+        "in",
+        "into",
+        "of",
+        "on",
+        "or",
+        "over",
+        "per",
+        "the",
+        "to",
+        "under",
+        "up",
+        "with",
+        "within",
+        "below",
+        "above",
+        "than",
+        "reduced",
+        "cut",
+        "improved",
+        "increased",
+        "built",
+        "served",
+        "processed",
+        "ran",
+        "completed",
+    }
+)
+_CLAUSE_SPLIT_RE = re.compile(
+    r"[.,;!?]|\b(?:to|from|by|for|in|across|with|and|or|of|on|at)\b", re.IGNORECASE
 )
 
 _SCALE_MULTIPLIERS: dict[str, float] = {
@@ -65,6 +107,37 @@ class NumericClaim:
     normalized_value: float
     dimension: Dimension
     polarity: Polarity
+    bound: BoundKind = "point"
+    metric_tokens: frozenset[str] = frozenset()
+
+
+def _normalize_metric_token(word: str) -> str:
+    w = word.lower()
+    if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+        return w[:-1]
+    return w
+
+
+def _extract_metric_tokens(text: str, start: int, end: int) -> frozenset[str]:
+    trailing = text[end : min(len(text), end + 40)]
+    trailing_clause = _CLAUSE_SPLIT_RE.split(trailing, maxsplit=1)[0]
+    tokens = [
+        _normalize_metric_token(w)
+        for w in re.findall(r"[A-Za-z]{2,}", trailing_clause)
+        if w.lower() not in _METRIC_STOPWORDS
+    ]
+    if tokens:
+        return frozenset(tokens[:3])
+
+    preceding = text[max(0, start - 32) : start]
+    preceding_parts = _CLAUSE_SPLIT_RE.split(preceding)
+    last_part = preceding_parts[-1] if preceding_parts else ""
+    prev_tokens = [
+        _normalize_metric_token(w)
+        for w in re.findall(r"[A-Za-z]{2,}", last_part)
+        if w.lower() not in _METRIC_STOPWORDS
+    ]
+    return frozenset(prev_tokens[-2:])
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,14 +163,19 @@ def extract_numeric_claims(text: str) -> list[NumericClaim]:
         dimension: Dimension = "count"
         multiplier = 1.0
         polarity: Polarity = "higher_is_better"
+        prefix = text[max(0, match.start() - 32) : match.start()]
+        bound: BoundKind = "point"
+        if _BASELINE_FROM_RE.search(prefix):
+            bound = "baseline"
+        elif _LOWER_IS_BETTER_CONTEXT_RE.search(prefix):
+            bound = "target"
 
         if unit in ("%", "percent"):
             dimension = "percent"
         elif unit in _DURATION_TO_MS:
             dimension = "duration_ms"
             multiplier = _DURATION_TO_MS[unit]
-            prefix = text[max(0, match.start() - 32) : match.start()]
-            if _LOWER_IS_BETTER_CONTEXT_RE.search(prefix):
+            if bound == "target":
                 polarity = "lower_is_better"
         elif unit in _STORAGE_TO_BYTES:
             dimension = "storage_bytes"
@@ -112,6 +190,8 @@ def extract_numeric_claims(text: str) -> list[NumericClaim]:
                 normalized_value=value * multiplier,
                 dimension=dimension,
                 polarity=polarity,
+                bound=bound,
+                metric_tokens=_extract_metric_tokens(text, match.start(), match.end()),
             )
         )
     return claims
@@ -148,7 +228,7 @@ def validate_numeric_consistency(source_text: str, tailored_text: str) -> Numeri
         by_dim[sc.dimension].append(sc)
 
     for tc in tailored_claims:
-        candidates = by_dim[tc.dimension]
+        candidates = [sc for sc in by_dim[tc.dimension] if _claim_matches_metric_and_bound(sc, tc)]
         if not candidates:
             return NumericValidationResult(
                 passed=False,
@@ -184,3 +264,11 @@ def validate_numeric_consistency(source_text: str, tailored_text: str) -> Numeri
         source_claims=tuple(source_claims),
         tailored_claims=tuple(tailored_claims),
     )
+
+
+def _claim_matches_metric_and_bound(sc: NumericClaim, tc: NumericClaim) -> bool:
+    if tc.bound == "baseline" and sc.bound != "baseline":
+        return False
+    if tc.polarity == "lower_is_better" and sc.polarity != "lower_is_better":
+        return False
+    return not (tc.metric_tokens and sc.metric_tokens and not tc.metric_tokens & sc.metric_tokens)

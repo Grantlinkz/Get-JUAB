@@ -29,7 +29,7 @@ This document is the authoritative specification for all FastAPI operational/adm
 | `POST` | `/v1/leads/{job_id}/channel` | Supply a manual ATS URL or recruiter email for `NO_CHANNEL` leads and transition to `AWAITING_APPROVAL` | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/screening-answer` | Supply missing screening answer for `PAUSED_QUESTION`; when `persist_to_facts` is `true` (default), persists to `CandidateFacts.custom_screening_answers` (`seed/candidate_facts.json`), and when `false`, records the answer only for the current `job_id` | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/reconcile` | Reconcile `SUBMIT_UNKNOWN` or `CAPTCHA_PAUSED` lead (`SUBMITTED`, `CONFIRMED`, or `FAILED`) | Tailscale Admin |
-| `POST` | `/v1/webhooks/resend` | Signed Resend delivery/bounce/complaint webhook handler | Signed Webhook |
+| `POST` | `/v1/webhooks/resend` | Signed Resend delivery/bounce/complaint webhook handler (`401` on bad signature, `422` on invalid payload envelope) | Signed Webhook |
 | `GET` | `/v1/observability/summary` | Pipeline funnel, unit economics (`<= $50/mo`, daily spend), NLI/geo quality, and connector health (`ObservabilitySummary`) | Tailscale Admin |
 
 ---
@@ -44,8 +44,8 @@ All schema models enforce `ConfigDict(extra="forbid")` and are mirrored in `api/
 - **`EntailmentAudit`**: `verdict` (`Literal["ENTAILED", "EXAGGERATED", "UNSUPPORTED"]`), `claim_text` (`str`), `source_bullet_id` (`str`), `numeric_check_passed` (`bool`), `retry_count` (`int`, `0..2`).
 - **`TailoredBulletDiff`**: `bullet_id` (`str`), `original_text` (`str`), `tailored_text` (`str`), `entailment_verdict` (`Literal["ENTAILED", "EXAGGERATED", "UNSUPPORTED"]`), `relevance_score` (`float`).
 - **`AppliedLedgerEntry`**: `ledger_id` (`UUID`), `job_id` (`UUID`), `ats_req_id` (`str | None`), `employer_entity` (`str`), `canonical_url` (`AnyHttpUrl`), `role_title` (`str`), `email_company_title_key` (`str | None`), `channel` (`Literal["playwright_ats", "resend_email"]`), `applied_at` (`datetime`), `expires_at` (`datetime | None`, `None` = indefinite for `ats_req_id`, `applied_at + 90d` otherwise), `description_embedding` (`list[float] | None`).
-- **`EmailOutboxRecord`**: `outbox_id` (`UUID`), `job_id` (`UUID`), `idempotency_key` (`str`), `message_id` (`str`), `recipient_email` (`str`), `status` (`Literal["SENDING", "SENT", "CONFIRMED", "BOUNCED", "FAILED"]`), `sent_at` (`datetime | None`).
-- **`SpendLedgerEntry`**: `spend_id` (`UUID`), `job_id` (`UUID | None`), `service` (`Literal["llm_cloud", "llm_local", "serper", "resend", "vps_fixed"]`), `stage` (`str`), `model_or_provider` (`str`), `cost_usd` (`float`), `recorded_at` (`datetime`).
+- **`EmailOutboxRecord`**: `outbox_id` (`UUID`), `job_id` (`UUID`), `idempotency_key` (`str`), `message_id` (`str`), `recipient_email` (`str`), `payload_hash` (`str | None`), `attempt_id` (`UUID | None`), `status` (`Literal["SENDING", "SENT", "CONFIRMED", "BOUNCED", "FAILED"]`), `sent_at` (`datetime | None`).
+- **`SpendLedgerEntry`**: `spend_id` (`UUID`), `job_id` (`UUID | None`), `service` (`Literal["llm_cloud", "llm_local", "serper", "resend", "vps_fixed"]`), `stage` (`str`), `model_or_provider` (`str`), `cost_usd` (`float`), `status` (`Literal["reserved", "settled", "needs_reconciliation", "released"]`), `recorded_at` (`datetime`).
 - **`ObservabilitySummary`**: `funnel_counts` (`dict[str, int]`), `monthly_spend_usd` (`float`), `daily_spend_usd` (`float`), `daily_tier_b_throttled` (`bool`), `cost_per_confirmed_app_usd` (`float | None`), `nli_false_rejection_rate` (`float`), `fallback_to_master_rate` (`float`), `median_dwell_seconds` (`float | None`), `connector_health` (`dict[str, dict[str, float | int]]`).
 
 ### Layer-5 Operational & Fixture Schemas

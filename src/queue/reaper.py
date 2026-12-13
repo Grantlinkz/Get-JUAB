@@ -123,6 +123,7 @@ async def _reconcile_sending_job(
             .where(EmailOutboxRow.job_id == job.job_id)
             .order_by(EmailOutboxRow.created_at.desc())
             .limit(1)
+            .with_for_update()
         )
     ).scalar_one_or_none()
 

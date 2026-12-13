@@ -37,6 +37,10 @@ _KEY_PREFIX_RE = re.compile(
 )
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 _PHONE_RE = re.compile(r"\+\d{1,3}[\s\-]?\d{2,4}[\s\-]?\d{3,4}[\s\-]?\d{3,4}\b")
+_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:api_key|token|password|secret|authorization|auth|email|phone)=)([^&\s]+)",
+    re.IGNORECASE,
+)
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -56,6 +60,7 @@ def redact_value(value: Any) -> Any:
         sanitized = _KEY_PREFIX_RE.sub(REDACTED, sanitized)
         sanitized = _EMAIL_RE.sub(REDACTED, sanitized)
         sanitized = _PHONE_RE.sub(REDACTED, sanitized)
+        sanitized = _QUERY_SECRET_RE.sub(r"\1" + REDACTED, sanitized)
         return sanitized
     if isinstance(value, dict):
         return {
@@ -84,22 +89,51 @@ def redact_sensitive_fields(
 
 
 def configure_logging(log_level: str = "INFO") -> None:
-    """Configure structured JSON logging for juab-core and juab-playwright."""
+    """Configure structured JSON logging for structlog, stdlib, and Uvicorn."""
     level = getattr(logging, log_level.upper(), logging.INFO)
 
-    structlog.configure(
+    shared_processors: list[structlog.types.Processor] = [
+        structlog.contextvars.merge_contextvars,
+        structlog.stdlib.add_logger_name,
+        structlog.stdlib.add_log_level,
+        structlog.processors.TimeStamper(fmt="iso", utc=True),
+        structlog.processors.StackInfoRenderer(),
+        structlog.processors.format_exc_info,
+    ]
+
+    formatter = structlog.stdlib.ProcessorFormatter(
+        foreign_pre_chain=[
+            structlog.stdlib.ExtraAdder(),
+            *shared_processors,
+        ],
         processors=[
-            structlog.contextvars.merge_contextvars,
-            structlog.processors.add_log_level,
-            structlog.processors.TimeStamper(fmt="iso", utc=True),
-            structlog.processors.StackInfoRenderer(),
-            structlog.processors.format_exc_info,
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
             redact_sensitive_fields,
             structlog.processors.JSONRenderer(),
         ],
-        wrapper_class=structlog.make_filtering_bound_logger(level),
+    )
+
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(formatter)
+
+    root_logger = logging.getLogger()
+    root_logger.handlers = [handler]
+    root_logger.setLevel(level)
+
+    for logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        uv_logger = logging.getLogger(logger_name)
+        uv_logger.handlers = [handler]
+        uv_logger.setLevel(level)
+        uv_logger.propagate = False
+
+    structlog.configure(
+        processors=[
+            *shared_processors,
+            structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
+        ],
+        wrapper_class=structlog.stdlib.BoundLogger,
         context_class=dict,
-        logger_factory=structlog.PrintLoggerFactory(file=sys.stdout),
+        logger_factory=structlog.stdlib.LoggerFactory(),
         cache_logger_on_first_use=False,
     )
 

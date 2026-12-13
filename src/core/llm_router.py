@@ -51,20 +51,65 @@ def _extract_content(response: Any) -> str:
     return str(content) if content is not None else ""
 
 
-def _compute_cost_usd(response: Any, model: str) -> float:
+def _lookup_model_token_rates(model: str) -> tuple[float, float]:
+    """Return `(input_cost_per_token, output_cost_per_token)` or raise `ValueError` if unknown."""
+    candidates = [model]
+    if "/" in model:
+        candidates.append(model.split("/", 1)[1])
+
+    for candidate in candidates:
+        try:
+            info = litellm.get_model_info(candidate)
+        except Exception:
+            info = None
+        if isinstance(info, dict):
+            in_rate = info.get("input_cost_per_token")
+            out_rate = info.get("output_cost_per_token")
+            if (
+                isinstance(in_rate, (int, float))
+                and isinstance(out_rate, (int, float))
+                and in_rate >= 0.0
+                and out_rate >= 0.0
+            ):
+                return float(in_rate), float(out_rate)
+        mc_entry = litellm.model_cost.get(candidate)
+        if isinstance(mc_entry, dict):
+            in_rate = mc_entry.get("input_cost_per_token")
+            out_rate = mc_entry.get("output_cost_per_token")
+            if (
+                isinstance(in_rate, (int, float))
+                and isinstance(out_rate, (int, float))
+                and in_rate >= 0.0
+                and out_rate >= 0.0
+            ):
+                return float(in_rate), float(out_rate)
+
+    raise ValueError(f"Unknown pricing for cloud model '{model}'")
+
+
+def estimate_cloud_cost_usd(
+    *,
+    model: str,
+    messages: list[dict[str, str]],
+    max_tokens: int,
+) -> float:
+    """Compute a conservative upper-bound USD cost from input, output limit, and model rates."""
+    in_rate, out_rate = _lookup_model_token_rates(model)
+    total_chars = sum(len(str(m.get("content", ""))) for m in messages)
+    est_input_tokens = max(1, (total_chars // 3) + 64 * max(1, len(messages)))
+    est_output_tokens = max(0, int(max_tokens))
+    return (est_input_tokens * in_rate) + (est_output_tokens * out_rate)
+
+
+def _compute_settled_cost_usd(response: Any, model: str) -> float | None:
+    """Return exact LiteLLM completion cost, or `None` when settlement data is missing."""
     try:
         cost = litellm.completion_cost(completion_response=response, model=model)
         if isinstance(cost, (int, float)) and cost >= 0.0:
             return float(cost)
     except Exception:
-        pass
-    usage = getattr(response, "usage", None)
-    if usage is not None:
-        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-        completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-        # Conservative fallback pricing ($0.60 / 1M blended) when model is absent from litellm table.
-        return ((prompt_tokens + completion_tokens) / 1_000_000.0) * 0.60
-    return 0.0
+        return None
+    return None
 
 
 class LiteLLMRouter:
@@ -98,49 +143,21 @@ class LiteLLMRouter:
             else f"ollama/{self._settings.OLLAMA_MODEL}"
         )
         started = time.perf_counter()
-        try:
-            kwargs: dict[str, Any] = {
-                "model": ollama_model,
-                "messages": messages,
-                "api_base": self._settings.OLLAMA_TAILSCALE_URL,
-                "timeout": self._settings.OLLAMA_TIMEOUT_SECONDS,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-            }
-            if response_format is not None:
-                kwargs["response_format"] = response_format
+        kwargs: dict[str, Any] = {
+            "model": ollama_model,
+            "messages": messages,
+            "api_base": self._settings.OLLAMA_TAILSCALE_URL,
+            "timeout": self._settings.OLLAMA_TIMEOUT_SECONDS,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if response_format is not None:
+            kwargs["response_format"] = response_format
 
+        try:
             response = await asyncio.wait_for(
                 litellm.acompletion(**kwargs),
                 timeout=self._settings.OLLAMA_TIMEOUT_SECONDS,
-            )
-            duration_ms = (time.perf_counter() - started) * 1000.0
-            await self._budget.record_spend(
-                session,
-                service="llm_local",
-                stage=stage,
-                model_or_provider=ollama_model,
-                cost_usd=0.0,
-                job_id=job_id,
-                route="local_ollama",
-            )
-            logger.info(
-                "llm_call_completed",
-                trace_id=trace_id,
-                job_id=str(job_id) if job_id else None,
-                stage=stage,
-                route="local_ollama",
-                model=ollama_model,
-                cost_usd=0.0,
-                duration_ms=round(duration_ms, 2),
-            )
-            return LLMCallResult(
-                content=_extract_content(response),
-                model=ollama_model,
-                route="local_ollama",
-                cost_usd=0.0,
-                duration_ms=duration_ms,
-                used_fallback=False,
             )
         except Exception as exc:
             if (
@@ -170,6 +187,35 @@ class LiteLLMRouter:
                 used_fallback=True,
             )
 
+        duration_ms = (time.perf_counter() - started) * 1000.0
+        await self._budget.record_spend(
+            session,
+            service="llm_local",
+            stage=stage,
+            model_or_provider=ollama_model,
+            cost_usd=0.0,
+            job_id=job_id,
+            route="local_ollama",
+        )
+        logger.info(
+            "llm_call_completed",
+            trace_id=trace_id,
+            job_id=str(job_id) if job_id else None,
+            stage=stage,
+            route="local_ollama",
+            model=ollama_model,
+            cost_usd=0.0,
+            duration_ms=round(duration_ms, 2),
+        )
+        return LLMCallResult(
+            content=_extract_content(response),
+            model=ollama_model,
+            route="local_ollama",
+            cost_usd=0.0,
+            duration_ms=duration_ms,
+            used_fallback=False,
+        )
+
     async def call_cloud(
         self,
         session: AsyncSession,
@@ -187,7 +233,19 @@ class LiteLLMRouter:
         estimated_cost_usd: float = 0.0,
     ) -> LLMCallResult:
         """Execute a cloud LLM call guarded by `BudgetGovernor`."""
-        await self._budget.check_cloud_call_allowed(session, estimated_cost_usd=estimated_cost_usd)
+        computed_estimate = estimate_cloud_cost_usd(
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+        )
+        effective_estimate = max(float(estimated_cost_usd), computed_estimate)
+        spend_id = await self._budget.reserve_cloud_call(
+            session,
+            estimated_cost_usd=effective_estimate,
+            stage=stage,
+            model_or_provider=model,
+            job_id=job_id,
+        )
 
         started = time.perf_counter()
         kwargs: dict[str, Any] = {
@@ -199,19 +257,54 @@ class LiteLLMRouter:
         if response_format is not None:
             kwargs["response_format"] = response_format
 
-        response = await litellm.acompletion(**kwargs)
-        duration_ms = (time.perf_counter() - started) * 1000.0
-        cost_usd = _compute_cost_usd(response, model)
+        try:
+            response = await litellm.acompletion(**kwargs)
+        except Exception:
+            await self._budget.settle_reservation(
+                session,
+                spend_id=spend_id,
+                status="released",
+                stage=stage,
+                model_or_provider=model,
+                job_id=job_id,
+                route=route,
+            )
+            raise
 
-        await self._budget.record_spend(
-            session,
-            service="llm_cloud",
-            stage=stage,
-            model_or_provider=model,
-            cost_usd=cost_usd,
-            job_id=job_id,
-            route=route,
-        )
+        duration_ms = (time.perf_counter() - started) * 1000.0
+        settled_cost = _compute_settled_cost_usd(response, model)
+        if settled_cost is None:
+            logger.warning(
+                "cloud_spend_needs_reconciliation",
+                trace_id=trace_id,
+                job_id=str(job_id) if job_id else None,
+                stage=stage,
+                model=model,
+                reserved_usd=round(effective_estimate, 6),
+            )
+            await self._budget.settle_reservation(
+                session,
+                spend_id=spend_id,
+                status="needs_reconciliation",
+                stage=stage,
+                model_or_provider=model,
+                job_id=job_id,
+                route=route,
+            )
+            reported_cost = effective_estimate
+        else:
+            await self._budget.settle_reservation(
+                session,
+                spend_id=spend_id,
+                status="settled",
+                actual_cost_usd=settled_cost,
+                stage=stage,
+                model_or_provider=model,
+                job_id=job_id,
+                route=route,
+            )
+            reported_cost = settled_cost
+
         logger.info(
             "llm_call_completed",
             trace_id=trace_id,
@@ -219,14 +312,14 @@ class LiteLLMRouter:
             stage=stage,
             route=route,
             model=model,
-            cost_usd=round(cost_usd, 6),
+            cost_usd=round(reported_cost, 6),
             duration_ms=round(duration_ms, 2),
         )
         return LLMCallResult(
             content=_extract_content(response),
             model=model,
             route=route,
-            cost_usd=cost_usd,
+            cost_usd=reported_cost,
             duration_ms=duration_ms,
             used_fallback=used_fallback,
         )

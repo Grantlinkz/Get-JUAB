@@ -154,6 +154,8 @@ class EmailOutboxRow(Base):
     subject: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="SENDING")
     resend_email_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    payload_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    attempt_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
@@ -208,6 +210,7 @@ class SpendLedgerRow(Base):
     stage: Mapped[str] = mapped_column(String(64), nullable=False)
     model_or_provider: Mapped[str] = mapped_column(String(128), nullable=False)
     cost_usd: Mapped[float] = mapped_column(Double, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="settled")
     recorded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
@@ -216,6 +219,10 @@ class SpendLedgerRow(Base):
         CheckConstraint(
             "service IN ('llm_cloud', 'llm_local', 'serper', 'resend', 'vps_fixed')",
             name="ck_spend_ledger_service",
+        ),
+        CheckConstraint(
+            "status IN ('reserved', 'settled', 'needs_reconciliation', 'released')",
+            name="ck_spend_ledger_status",
         ),
         Index("ix_spend_ledger_recorded_at", "recorded_at"),
     )
@@ -301,14 +308,16 @@ async def check_postgres_health(session_factory: async_sessionmaker[AsyncSession
 
 async def check_wal_archiving_health(
     session_factory: async_sessionmaker[AsyncSession],
+    *,
+    allow_disabled: bool = False,
 ) -> WalHealthStatus:
-    """Check `archive_mode` and `pg_stat_archiver`, degrading gracefully if disabled."""
+    """Check `archive_mode` and `pg_stat_archiver`; `archive_mode=off` is healthy only in tests."""
     try:
         async with session_factory() as session:
             mode_res = await session.execute(text("SHOW archive_mode"))
             archive_mode = str(mode_res.scalar_one()).strip().lower()
             if archive_mode == "off":
-                return WalHealthStatus(ok=True, mode="disabled", failed_count=0)
+                return WalHealthStatus(ok=allow_disabled, mode="disabled", failed_count=0)
 
             stat_res = await session.execute(
                 text(

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
@@ -118,8 +119,13 @@ def create_app(
     async def get_ready(request: Request) -> JSONResponse:
         draining = bool(getattr(request.app.state, "draining", False))
         sf: async_sessionmaker[AsyncSession] = request.app.state.session_factory
+        allow_disabled = getattr(request.app.state, "settings", cfg).ENVIRONMENT == "test"
         postgres_ok = await check_postgres_health(sf)
-        wal_status = await check_wal_archiving_health(sf) if postgres_ok else None
+        wal_status = (
+            await check_wal_archiving_health(sf, allow_disabled=allow_disabled)
+            if postgres_ok
+            else None
+        )
         wal_ok = bool(wal_status.ok) if wal_status is not None else False
 
         ready_state: Literal["ready", "draining", "degraded"]
@@ -145,6 +151,19 @@ def create_app(
     @app.get("/metrics")
     async def get_metrics() -> Response:
         return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+    @app.get("/openapi.yaml")
+    async def get_openapi_yaml() -> Response:
+        spec_path = Path(__file__).resolve().parents[1] / "api" / "openapi" / "openapi.yaml"
+        if not spec_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="OpenAPI specification file not found",
+            )
+        return Response(
+            content=spec_path.read_text(encoding="utf-8"),
+            media_type="application/yaml",
+        )
 
     app.include_router(webhooks_router)
     return app

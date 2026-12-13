@@ -61,6 +61,7 @@ class Settings(BaseSettings):
 
     # --- Budget Governor (Hard Cap <= $50/month) ---
     BUDGET_MONTHLY_CAP_USD: float = Field(default=49.00, gt=0.0, le=50.0)
+    BUDGET_VPS_FIXED_MONTHLY_USD: float = Field(default=17.00, ge=0.0, le=50.0)
     BUDGET_DAILY_SOFT_USD: float = Field(default=1.10, gt=0.0, allow_inf_nan=False)
     BUDGET_DAILY_HARD_USD: float = Field(default=1.60, gt=0.0, allow_inf_nan=False)
     TAILORING_COST_CAP_PER_APP_USD: float = Field(default=0.10, gt=0.0, le=0.50)

@@ -9,11 +9,12 @@ import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.db import BounceSuppressionRow, EmailOutboxRow, JobRow
@@ -100,7 +101,7 @@ def verify_svix_signature(
             detail="Invalid webhook secret encoding",
         ) from exc
 
-    signed_content = f"{svix_id}.{svix_timestamp}.{body.decode('utf-8')}".encode()
+    signed_content = f"{svix_id}.{svix_timestamp}.".encode() + body
     expected_digest = hmac.new(secret_bytes, signed_content, hashlib.sha256).digest()
     expected_b64 = base64.b64encode(expected_digest).decode("ascii")
 
@@ -122,41 +123,70 @@ async def process_resend_webhook_event(
 ) -> None:
     """Apply a verified Resend webhook event to `email_outbox`, `bounce_suppression`, and `jobs`."""
     resend_email_id = event.data.email_id
-    outbox: EmailOutboxRow | None = None
+    outbox_ref: tuple[UUID, UUID] | None = None
     if resend_email_id:
-        outbox = (
+        row_ref = (
             await session.execute(
-                select(EmailOutboxRow)
-                .where(EmailOutboxRow.resend_email_id == resend_email_id)
-                .with_for_update()
+                select(EmailOutboxRow.outbox_id, EmailOutboxRow.job_id).where(
+                    EmailOutboxRow.resend_email_id == resend_email_id
+                )
             )
-        ).scalar_one_or_none()
+        ).first()
+        if row_ref is not None:
+            outbox_ref = (row_ref.outbox_id, row_ref.job_id)
 
     now = datetime.now(UTC)
     event_type = event.type.lower()
+    job: JobRow | None = None
+    outbox: EmailOutboxRow | None = None
 
     if event_type in {"email.sent", "email.delivered"}:
-        if outbox is not None:
-            outbox.status = "SENT"
-            outbox.sent_at = outbox.sent_at or now
-            outbox.updated_at = now
+        if outbox_ref is not None:
+            outbox_id, job_id = outbox_ref
             job = (
                 await session.execute(
-                    select(JobRow).where(JobRow.job_id == outbox.job_id).with_for_update()
+                    select(JobRow).where(JobRow.job_id == job_id).with_for_update()
                 )
             ).scalar_one_or_none()
-            if job is not None and job.state == JobState.SENDING.value:
-                await transition_job_state(
-                    session,
-                    job.job_id,
-                    JobState.SUBMITTED,
-                    stage="resend_webhook_delivered",
-                    clear_lease=True,
-                    channel="resend_email",
+            outbox = (
+                await session.execute(
+                    select(EmailOutboxRow)
+                    .where(EmailOutboxRow.outbox_id == outbox_id)
+                    .with_for_update()
                 )
+            ).scalar_one_or_none()
+            if outbox is not None:
+                if outbox.status != "CONFIRMED":
+                    outbox.status = "SENT"
+                outbox.sent_at = outbox.sent_at or now
+                outbox.updated_at = now
+                if job is not None and job.state == JobState.SENDING.value:
+                    await transition_job_state(
+                        session,
+                        job.job_id,
+                        JobState.SUBMITTED,
+                        stage="resend_webhook_delivered",
+                        clear_lease=True,
+                        channel="resend_email",
+                    )
         return
 
     if event_type in {"email.bounced", "email.complained"}:
+        if outbox_ref is not None:
+            outbox_id, job_id = outbox_ref
+            job = (
+                await session.execute(
+                    select(JobRow).where(JobRow.job_id == job_id).with_for_update()
+                )
+            ).scalar_one_or_none()
+            outbox = (
+                await session.execute(
+                    select(EmailOutboxRow)
+                    .where(EmailOutboxRow.outbox_id == outbox_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+
         recipients = [r.strip().lower() for r in event.data.to if r.strip()]
         if outbox is not None and not recipients:
             recipients = [outbox.recipient_email.strip().lower()]
@@ -166,34 +196,24 @@ async def process_resend_webhook_event(
         bounce_type = str(bounce_info.get("type") or event_type)
 
         for recipient in recipients:
-            existing_sup = (
-                await session.execute(
-                    select(BounceSuppressionRow).where(
-                        BounceSuppressionRow.recipient_email == recipient
-                    )
+            stmt = (
+                pg_insert(BounceSuppressionRow)
+                .values(
+                    suppression_id=uuid4(),
+                    recipient_email=recipient,
+                    reason=reason,
+                    bounce_type=bounce_type,
+                    source_job_id=outbox.job_id if outbox is not None else None,
+                    suppressed_at=now,
                 )
-            ).scalar_one_or_none()
-            if existing_sup is None:
-                session.add(
-                    BounceSuppressionRow(
-                        suppression_id=uuid4(),
-                        recipient_email=recipient,
-                        reason=reason,
-                        bounce_type=bounce_type,
-                        source_job_id=outbox.job_id if outbox is not None else None,
-                        suppressed_at=now,
-                    )
-                )
+                .on_conflict_do_nothing(index_elements=[BounceSuppressionRow.recipient_email])
+            )
+            await session.execute(stmt)
 
         if outbox is not None:
             outbox.status = "BOUNCED"
             outbox.last_error = event_type
             outbox.updated_at = now
-            job = (
-                await session.execute(
-                    select(JobRow).where(JobRow.job_id == outbox.job_id).with_for_update()
-                )
-            ).scalar_one_or_none()
             if job is not None and job.state in {JobState.SENDING.value, JobState.SUBMITTED.value}:
                 await transition_job_state(
                     session,
@@ -217,7 +237,13 @@ async def handle_resend_webhook(request: Request) -> ResendWebhookAck:
         body=body,
         secret=settings.RESEND_WEBHOOK_SECRET,
     )
-    event = ResendWebhookEvent.model_validate_json(body)
+    try:
+        event = ResendWebhookEvent.model_validate_json(body)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid Resend webhook payload",
+        ) from exc
     session_factory = request.app.state.session_factory
     async with session_factory() as session, session.begin():
         await process_resend_webhook_event(session, event)

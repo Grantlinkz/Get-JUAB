@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import Settings, get_settings
@@ -66,6 +66,12 @@ class BudgetGovernor:
     def __init__(self, settings: Settings | None = None) -> None:
         self._settings = settings or get_settings()
 
+    @staticmethod
+    def _new_ledger_session(session: AsyncSession) -> AsyncSession | None:
+        if not isinstance(session, AsyncSession) or session.bind is None:
+            return None
+        return AsyncSession(bind=session.bind, expire_on_commit=False)
+
     async def get_status(
         self,
         session: AsyncSession,
@@ -80,9 +86,21 @@ class BudgetGovernor:
         daily_stmt = select(func.coalesce(func.sum(SpendLedgerRow.cost_usd), 0.0)).where(
             SpendLedgerRow.recorded_at >= day_start,
             SpendLedgerRow.service.in_(VARIABLE_DAILY_SERVICES),
+            SpendLedgerRow.status != "released",
         )
-        monthly_stmt = select(func.coalesce(func.sum(SpendLedgerRow.cost_usd), 0.0)).where(
+        vps_count = func.coalesce(
+            func.sum(case((SpendLedgerRow.service == "vps_fixed", 1), else_=0)),
+            0,
+        )
+        monthly_stmt = select(
+            func.coalesce(func.sum(SpendLedgerRow.cost_usd), 0.0)
+            + case(
+                (vps_count == 0, self._settings.BUDGET_VPS_FIXED_MONTHLY_USD),
+                else_=0.0,
+            )
+        ).where(
             SpendLedgerRow.recorded_at >= month_start,
+            SpendLedgerRow.status != "released",
         )
 
         daily_res = await session.execute(daily_stmt)
@@ -99,15 +117,12 @@ class BudgetGovernor:
             monthly_hard_exceeded=monthly_total >= self._settings.BUDGET_MONTHLY_CAP_USD,
         )
 
-    async def check_cloud_call_allowed(
+    def _assert_caps(
         self,
-        session: AsyncSession,
+        status: BudgetStatus,
         *,
-        estimated_cost_usd: float = 0.0,
-        now: datetime | None = None,
-    ) -> BudgetStatus:
-        """Raise `BudgetExceededError` if daily variable hard cap or monthly cap is reached."""
-        status = await self.get_status(session, now=now)
+        estimated_cost_usd: float,
+    ) -> None:
         if (
             status.monthly_hard_exceeded
             or (status.monthly_total_spend_usd + estimated_cost_usd)
@@ -128,13 +143,119 @@ class BudgetGovernor:
                 spent_usd=status.daily_variable_spend_usd,
                 limit_usd=self._settings.BUDGET_DAILY_HARD_USD,
             )
+
+    async def check_cloud_call_allowed(
+        self,
+        session: AsyncSession,
+        *,
+        estimated_cost_usd: float = 0.0,
+        now: datetime | None = None,
+    ) -> BudgetStatus:
+        """Raise `BudgetExceededError` if daily variable hard cap or monthly cap is reached."""
+        status = await self.get_status(session, now=now)
+        self._assert_caps(status, estimated_cost_usd=estimated_cost_usd)
         return status
+
+    async def reserve_cloud_call(
+        self,
+        session: AsyncSession,
+        *,
+        estimated_cost_usd: float,
+        stage: str,
+        model_or_provider: str,
+        job_id: UUID | None = None,
+        now: datetime | None = None,
+    ) -> UUID | None:
+        """Atomically check caps and persist a `reserved` spend row in an independent tx."""
+        est_cost = max(0.0, float(estimated_cost_usd))
+        ledger_session = self._new_ledger_session(session)
+        if ledger_session is None:
+            await self.check_cloud_call_allowed(session, estimated_cost_usd=est_cost, now=now)
+            return None
+
+        spend_id = uuid4()
+        async with ledger_session, ledger_session.begin():
+            await ledger_session.execute(text("SELECT pg_advisory_xact_lock(748201)"))
+            status = await self.get_status(ledger_session, now=now)
+            self._assert_caps(status, estimated_cost_usd=est_cost)
+            ledger_session.add(
+                SpendLedgerRow(
+                    spend_id=spend_id,
+                    job_id=job_id,
+                    service="llm_cloud",
+                    stage=stage,
+                    model_or_provider=model_or_provider,
+                    cost_usd=est_cost,
+                    status="reserved",
+                    recorded_at=now or datetime.now(UTC),
+                )
+            )
+        return spend_id
+
+    async def settle_reservation(
+        self,
+        session: AsyncSession,
+        *,
+        spend_id: UUID | None,
+        status: Literal["settled", "needs_reconciliation", "released"],
+        stage: str,
+        model_or_provider: str,
+        actual_cost_usd: float | None = None,
+        job_id: UUID | None = None,
+        route: str = "cloud",
+    ) -> None:
+        """Settle, flag for reconciliation, or release a budget reservation independently."""
+        ledger_session = self._new_ledger_session(session)
+        if ledger_session is None or spend_id is None:
+            if status == "settled" and actual_cost_usd is not None:
+                await self.record_spend(
+                    session,
+                    service="llm_cloud",
+                    stage=stage,
+                    model_or_provider=model_or_provider,
+                    cost_usd=actual_cost_usd,
+                    job_id=job_id,
+                    route=route,
+                )
+            return
+
+        final_cost = 0.0
+        async with ledger_session, ledger_session.begin():
+            row = (
+                await ledger_session.execute(
+                    select(SpendLedgerRow)
+                    .where(SpendLedgerRow.spend_id == spend_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                return
+            row.status = status
+            if status == "released":
+                row.cost_usd = 0.0
+            elif status == "settled" and actual_cost_usd is not None:
+                row.cost_usd = max(0.0, float(actual_cost_usd))
+            final_cost = float(row.cost_usd)
+
+        if status != "released":
+            LLM_SPEND_USD_TOTAL.labels(route=route, stage=stage).inc(final_cost)
+            logger.info(
+                "spend_settled",
+                job_id=str(job_id) if job_id else None,
+                spend_id=str(spend_id),
+                status=status,
+                stage=stage,
+                route=route,
+                model_or_provider=model_or_provider,
+                cost_usd=round(final_cost, 6),
+            )
 
     async def get_job_tailoring_spend(self, session: AsyncSession, job_id: UUID) -> float:
         """Return total tailoring + gatekeeper spend recorded for `job_id`."""
         stmt = select(func.coalesce(func.sum(SpendLedgerRow.cost_usd), 0.0)).where(
             SpendLedgerRow.job_id == job_id,
             SpendLedgerRow.stage.in_(TAILORING_STAGES),
+            SpendLedgerRow.status != "released",
         )
         result = await session.execute(stmt)
         return float(result.scalar_one() or 0.0)
@@ -170,7 +291,7 @@ class BudgetGovernor:
         route: str | None = None,
         recorded_at: datetime | None = None,
     ) -> SpendLedgerRow:
-        """Persist a `spend_ledger` entry and increment Prometheus spend telemetry."""
+        """Persist a `spend_ledger` entry independently of the caller's job transaction."""
         actual_cost = 0.0 if service == "llm_local" else max(0.0, float(cost_usd))
         row = SpendLedgerRow(
             spend_id=uuid4(),
@@ -179,10 +300,16 @@ class BudgetGovernor:
             stage=stage,
             model_or_provider=model_or_provider,
             cost_usd=actual_cost,
+            status="settled",
             recorded_at=recorded_at or datetime.now(UTC),
         )
-        session.add(row)
-        await session.flush()
+        ledger_session = self._new_ledger_session(session)
+        if ledger_session is not None:
+            async with ledger_session, ledger_session.begin():
+                ledger_session.add(row)
+        else:
+            session.add(row)
+            await session.flush()
 
         metric_route = route or ("local" if service == "llm_local" else service)
         LLM_SPEND_USD_TOTAL.labels(route=metric_route, stage=stage).inc(actual_cost)

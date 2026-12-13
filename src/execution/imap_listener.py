@@ -39,15 +39,31 @@ class AsyncImapListener:
         self._sent_folder = sent_folder
         self._inbox_folder = inbox_folder
 
+    @staticmethod
+    def _close_client_transport(client: aioimaplib.IMAP4 | aioimaplib.IMAP4_SSL) -> None:
+        client_task = getattr(client, "_client_task", None)
+        if client_task is not None and not client_task.done():
+            client_task.cancel()
+        protocol = getattr(client, "protocol", None)
+        transport = getattr(protocol, "transport", None)
+        if transport is not None:
+            transport.close()
+
     async def _connect(self) -> aioimaplib.IMAP4 | aioimaplib.IMAP4_SSL:
         client: aioimaplib.IMAP4 | aioimaplib.IMAP4_SSL
         if self._use_ssl:
             client = aioimaplib.IMAP4_SSL(host=self._host, port=self._port)
         else:
             client = aioimaplib.IMAP4(host=self._host, port=self._port)
-        await client.wait_hello_from_server()
-        await client.login(self._user, self._password)
-        return client
+        try:
+            await client.wait_hello_from_server()
+            login_resp = await client.login(self._user, self._password)
+            if getattr(login_resp, "result", None) != "OK":
+                raise RuntimeError("IMAP authentication failed")
+            return client
+        except BaseException:
+            self._close_client_transport(client)
+            raise
 
     async def _search_header(
         self,

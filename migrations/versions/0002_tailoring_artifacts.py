@@ -48,7 +48,9 @@ def upgrade() -> None:
             "entailment_verdict IN ('ENTAILED', 'EXAGGERATED', 'UNSUPPORTED')",
             name="ck_tailoring_audits_verdict",
         ),
-        sa.CheckConstraint("retry_count >= 0 AND retry_count <= 2", name="ck_tailoring_audits_retry"),
+        sa.CheckConstraint(
+            "retry_count >= 0 AND retry_count <= 2", name="ck_tailoring_audits_retry"
+        ),
         sa.UniqueConstraint("job_id", "bullet_id", name="uq_tailoring_audits_job_bullet"),
     )
     op.create_index("ix_tailoring_audits_job_id", "tailoring_audits", ["job_id"])
