@@ -1,0 +1,269 @@
+name: Get JUAB CI
+
+on:
+  push:
+    branches: ["main", "Get-JUAB", "feat/**", "fix/**"]
+  pull_request:
+    branches: ["main", "Get-JUAB"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-typecheck:
+    name: Lint & Typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lint and typecheck tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff mypy
+          if [ -f pyproject.toml ]; then pip install -e ".[dev]" || pip install -e .; fi
+
+      - name: Run Ruff format & lint
+        run: |
+          TARGETS=""
+          for dir in src playwright_runner benchmarks tests; do
+            if [ -d "$dir" ]; then TARGETS="$TARGETS $dir"; fi
+          done
+          if [ -n "$TARGETS" ]; then
+            ruff format --check $TARGETS
+            ruff check $TARGETS
+          else
+            echo "Phase 0: No Python source directories present yet; skipping ruff."
+          fi
+
+      - name: Run Mypy strict typecheck
+        run: |
+          TARGETS=""
+          for dir in src playwright_runner benchmarks; do
+            if [ -d "$dir" ]; then TARGETS="$TARGETS $dir"; fi
+          done
+          if [ -n "$TARGETS" ]; then
+            mypy --strict $TARGETS
+          else
+            echo "Phase 0: No Python source directories present yet; skipping mypy."
+          fi
+
+      - name: Lint & Typecheck Web UI (Next.js)
+        if: hashFiles('web/package.json') != ''
+        working-directory: web
+        run: |
+          npm ci
+          npm run lint
+          npx tsc --noEmit
+
+  security-and-logging-audit:
+    name: Security & Secured Logging Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tasks/ is gitignored and untracked
+        run: |
+          if ! grep -qx "tasks/" .gitignore; then
+            echo "ERROR: tasks/ must be listed in .gitignore"
+            exit 1
+          fi
+          if [ -n "$(git ls-files tasks/)" ]; then
+            echo "ERROR: tasks/ files must not be tracked in git"
+            exit 1
+          fi
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install security audit tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install bandit pip-audit
+
+      - name: Run Bandit SAST
+        run: |
+          TARGETS=""
+          for dir in src playwright_runner benchmarks; do
+            if [ -d "$dir" ]; then TARGETS="$TARGETS $dir"; fi
+          done
+          if [ -n "$TARGETS" ]; then
+            bandit -r $TARGETS -ll
+          else
+            echo "Phase 0: No Python source directories present yet; skipping bandit."
+          fi
+
+      - name: Secured Logging Audit (No print(), no unredacted secrets/PII)
+        run: |
+          python - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          prod_dirs = [pathlib.Path("src"), pathlib.Path("playwright_runner")]
+          py_files = [
+              p for d in prod_dirs if d.exists() for p in d.rglob("*.py")
+          ]
+
+          if not py_files:
+              print("Phase 0: No production Python files present yet; secured logging audit passed.")
+              sys.exit(0)
+
+          violations: list[str] = []
+          print_re = re.compile(r"(?<![.\w])print\s*\(")
+          secret_log_re = re.compile(
+              r"(logger|log)\.\w+\([^)]*\b(api_key|password|secret|token|authorization|dsn|master_resume|candidate_facts)\s*=",
+              re.IGNORECASE,
+          )
+
+          for path in py_files:
+              text = path.read_text(encoding="utf-8")
+              for idx, line in enumerate(text.splitlines(), start=1):
+                  if line.lstrip().startswith("#"):
+                      continue
+                  if print_re.search(line):
+                      violations.append(f"{path}:{idx}: forbidden print() in production code")
+                  if secret_log_re.search(line):
+                      violations.append(f"{path}:{idx}: potential unredacted secret/PII in log call")
+
+          if violations:
+              print("\n".join(violations))
+              sys.exit(1)
+          print(f"Secured logging audit passed across {len(py_files)} files.")
+          PY
+
+      - name: Dependency Vulnerability Audit (pip-audit)
+        if: hashFiles('pyproject.toml') != ''
+        run: |
+          pip install -e .
+          pip-audit
+
+  openapi-and-doc-api-sync:
+    name: OpenAPI 3.1 & Doc API Contract Sync
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install OpenAPI validation tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyyaml openapi-spec-validator
+
+      - name: Verify .ai/doc-api.md exists and is populated
+        run: |
+          test -s .ai/doc-api.md
+
+      - name: Validate OpenAPI 3.1 specification (when present)
+        run: |
+          if [ -f api/openapi/openapi.yaml ]; then
+            python - <<'PY'
+          import pathlib
+          import yaml
+          from openapi_spec_validator import validate
+
+          spec_path = pathlib.Path("api/openapi/openapi.yaml")
+          spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+          version = str(spec.get("openapi", ""))
+          assert version.startswith("3.1."), f"Expected OpenAPI 3.1.x, got {version!r}"
+          validate(spec)
+          print(f"OpenAPI {version} specification validated successfully.")
+          PY
+          else
+            echo "Phase 0: api/openapi/openapi.yaml not created yet; skipping OpenAPI validation."
+          fi
+
+      - name: Check Doc API & OpenAPI sync on contract-touching PRs
+        if: github.event_name == 'pull_request'
+        run: |
+          CHANGED=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")
+          CONTRACT_TOUCHED=$(echo "$CHANGED" | grep -E '^(src/interfaces/|src/core/schemas|playwright_runner/server\.py|migrations/)' || true)
+          if [ -n "$CONTRACT_TOUCHED" ]; then
+            DOC_SYNCED=$(echo "$CHANGED" | grep -E '^(\.ai/doc-api\.md|api/openapi/openapi\.yaml)$' || true)
+            if [ -z "$DOC_SYNCED" ]; then
+              echo "ERROR: API/schema/migration files changed without updating .ai/doc-api.md or api/openapi/openapi.yaml:"
+              echo "$CONTRACT_TOUCHED"
+              exit 1
+            fi
+          fi
+          echo "Doc API & OpenAPI sync check passed."
+
+  test-suites:
+    name: Test Suites (Unit, Integration & Chaos)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: juab
+          POSTGRES_PASSWORD: juab_test_password
+          POSTGRES_DB: juab_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U juab -d juab_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pytest-asyncio
+          if [ -f pyproject.toml ]; then pip install -e ".[dev]" || pip install -e .; fi
+
+      - name: Run unit, integration, and chaos tests
+        env:
+          DATABASE_URL: postgresql+asyncpg://juab:juab_test_password@localhost:5432/juab_test
+          AUTO_SUBMIT: "false"
+        run: |
+          RAN_ANY=0
+          for suite in tests/unit tests/integration tests/chaos; do
+            if [ -d "$suite" ]; then
+              echo "Running $suite..."
+              pytest "$suite" -v
+              RAN_ANY=1
+            fi
+          done
+          if [ "$RAN_ANY" -eq 0 ]; then
+            echo "Phase 0: No test suites present yet under tests/; skipping pytest."
+          fi
+
+  playwright-egress-build:
+    name: Playwright Egress Container Build
+    if: hashFiles('playwright_runner/Dockerfile') != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build isolated playwright_runner image
+        run: docker build -t juab-playwright:ci ./playwright_runner
