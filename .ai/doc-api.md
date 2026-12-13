@@ -72,7 +72,7 @@ Called exclusively by `juab-core` over the internal Docker bridge (never exposed
 
 ## 4. PostgreSQL 16 State Machine & Queue Contracts (`migrations/versions/`)
 
-- **Schema Model**: Single `jobs` table holds both state and lease columns (`lease_expires_at`, `lease_owner`, `retry_count`, `next_retry_at`); separate tables for `applied_ledger`, `email_outbox`, and `spend_ledger` (no separate `leases` table to preserve single-transaction atomicity).
+- **Schema Model**: Single `jobs` table holds both state and lease columns (`lease_expires_at`, `lease_owner`, `retry_count`, `next_retry_at`); separate tables for `applied_ledger`, `email_outbox`, `bounce_suppression`, `spend_ledger`, and `tailoring_audits` (per-bullet `TailoredBulletDiff`, `EntailmentAudit`, `numeric_check_passed`, `retry_count`, and `fallback_to_master` records persisted by `0002_tailoring_artifacts.py` for `GET /v1/leads/{job_id}/diff` and `observability/summary`; no separate `leases` table to preserve single-transaction atomicity).
 - **Queue Claiming**: `SELECT ... FROM jobs WHERE state = ... AND (lease_expires_at IS NULL OR lease_expires_at < NOW()) AND (next_retry_at IS NULL OR next_retry_at <= NOW()) FOR UPDATE SKIP LOCKED LIMIT ...` inside a short ACID transaction setting `lease_expires_at = NOW() + interval`.
 - **Advisory Notification**: `LISTEN/NOTIFY` channel `juab_job_events` wakes idle workers without polling storms.
 - **21-State Machine & Transition Rules**: `DISCOVERED`, `DEDUPED`, `LIVE_VERIFIED`, `GEO_REVIEW`, `GEO_APPROVED`, `GEO_REJECTED`, `TAILORED`, `VERIFIED`, `AWAITING_APPROVAL`, `NO_CHANNEL`, `PAUSED_QUESTION`, `CAPTCHA_PAUSED`, `SUBMITTING`, `SUBMIT_UNKNOWN`, `SENDING`, `SUBMITTED`, `CONFIRMED`, `RETRY`, `FAILED`, `EXPIRED`, `DUPLICATE_APPLIED`.
