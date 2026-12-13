@@ -52,6 +52,7 @@ All schema models enforce `ConfigDict(extra="forbid")` and are mirrored in `api/
 - **`HealthResponse`**: `status` (`Literal["ok"]`), `service` (`str`), `version` (`str`), `timestamp` (`datetime`).
 - **`ReadyResponse`**: `status` (`Literal["ready", "draining", "degraded"]`), `postgres_ok` (`bool`), `wal_archiving_ok` (`bool`), `draining` (`bool`), `timestamp` (`datetime`).
 - **`ErrorResponse`**: `error_code` (`str`), `message` (`str`), `trace_id` (`str | None`).
+- **`PostTrimResumePayload` / `PostTrimRole` / `PostTrimBullet`** (`src/synthesis/renderer.py`): Exact post-trim JSON payload (`profile`, retained `roles`/`bullets` with `>= 2` bullets per `is_recent=True` role, `skills`, `education`) rendered to single-column WeasyPrint PDF and verified against `pdfminer.six` and `PyMuPDF`.
 - **Seed & Benchmark Contracts**: `MasterResume` (`>= 2` bullets per recent role, unique `bullet_id`s), `CandidateFacts` (low-stakes auto-fill + `human_gated_sensitive_fields` with FX-dated USD/NGN bands where `ngn_annual_min == round(usd_annual_min * fx_rate_ngn_per_usd)` and `ngn_annual_max == round(usd_annual_max * fx_rate_ngn_per_usd)` + `custom_screening_answers: dict[str, str]`), `ArchetypesConfig`, `GeoBenchmarkItem` (`4` strata), `TailoringBenchmarkItem` (`dev` / `holdout` split).
 
 ---
