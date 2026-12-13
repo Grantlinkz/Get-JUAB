@@ -198,9 +198,10 @@ jobs:
           CHANGED=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")
           CONTRACT_TOUCHED=$(echo "$CHANGED" | grep -E '^(src/interfaces/|src/core/schemas|playwright_runner/server\.py|migrations/)' || true)
           if [ -n "$CONTRACT_TOUCHED" ]; then
-            DOC_SYNCED=$(echo "$CHANGED" | grep -E '^(\.ai/doc-api\.md|api/openapi/openapi\.yaml)$' || true)
-            if [ -z "$DOC_SYNCED" ]; then
-              echo "ERROR: API/schema/migration files changed without updating .ai/doc-api.md or api/openapi/openapi.yaml:"
+            DOC_API_SYNCED=$(echo "$CHANGED" | grep -E '^\.ai/doc-api\.md$' || true)
+            OPENAPI_SYNCED=$(echo "$CHANGED" | grep -E '^api/openapi/openapi\.yaml$' || true)
+            if [ -z "$DOC_API_SYNCED" ] || [ -z "$OPENAPI_SYNCED" ]; then
+              echo "ERROR: API/schema/migration files changed without updating BOTH .ai/doc-api.md and api/openapi/openapi.yaml:"
               echo "$CONTRACT_TOUCHED"
               exit 1
             fi
