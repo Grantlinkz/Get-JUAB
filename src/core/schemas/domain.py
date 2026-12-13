@@ -115,7 +115,7 @@ class AppliedLedgerEntry(StrictModel):
     channel: Literal["playwright_ats", "resend_email"]
     applied_at: AwareDatetime
     expires_at: AwareDatetime | None = None
-    description_embedding: list[float] = Field(min_length=1)
+    description_embedding: list[float] | None = None
 
     @model_validator(mode="after")
     def _validate_expiry_policy(self) -> "AppliedLedgerEntry":
