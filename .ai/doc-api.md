@@ -48,6 +48,12 @@ All schema models enforce `ConfigDict(extra="forbid")` and are mirrored in `api/
 - **`SpendLedgerEntry`**: `spend_id` (`UUID`), `job_id` (`UUID | None`), `service` (`Literal["llm_cloud", "llm_local", "serper", "resend", "vps_fixed"]`), `stage` (`str`), `model_or_provider` (`str`), `cost_usd` (`float`), `recorded_at` (`datetime`).
 - **`ObservabilitySummary`**: `funnel_counts` (`dict[str, int]`), `monthly_spend_usd` (`float`), `daily_spend_usd` (`float`), `daily_tier_b_throttled` (`bool`), `cost_per_confirmed_app_usd` (`float | None`), `nli_false_rejection_rate` (`float`), `fallback_to_master_rate` (`float`), `median_dwell_seconds` (`float | None`), `connector_health` (`dict[str, dict[str, float | int]]`).
 
+### Layer-5 Operational & Fixture Schemas
+- **`HealthResponse`**: `status` (`Literal["ok"]`), `service` (`str`), `version` (`str`), `timestamp` (`datetime`).
+- **`ReadyResponse`**: `status` (`Literal["ready", "draining", "degraded"]`), `postgres_ok` (`bool`), `wal_archiving_ok` (`bool`), `draining` (`bool`), `timestamp` (`datetime`).
+- **`ErrorResponse`**: `error_code` (`str`), `message` (`str`), `trace_id` (`str | None`).
+- **Seed & Benchmark Contracts**: `MasterResume` (`>= 2` bullets per recent role, unique `bullet_id`s), `CandidateFacts` (low-stakes auto-fill + `human_gated_sensitive_fields` with FX-dated USD/NGN bands), `ArchetypesConfig`, `GeoBenchmarkItem` (`4` strata), `TailoringBenchmarkItem` (`dev` / `holdout` split).
+
 ---
 
 ## 3. Isolated `juab-playwright` Internal RPC Contract (`playwright_runner/server.py`)
