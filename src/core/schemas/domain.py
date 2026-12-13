@@ -1,11 +1,11 @@
 """Core domain Pydantic v2 contracts and 21-state machine enum."""
 
-from datetime import datetime
+from datetime import timedelta
 from enum import StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
+from pydantic import AnyHttpUrl, AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 
 class JobState(StrEnum):
@@ -53,7 +53,7 @@ class JobSpec(StrictModel):
     role_title: str = Field(min_length=1)
     raw_description_sanitized: str = Field(min_length=1)
     state: JobState = JobState.DISCOVERED
-    discovered_at: datetime
+    discovered_at: AwareDatetime
     trace_id: str = Field(min_length=1)
 
 
@@ -113,9 +113,22 @@ class AppliedLedgerEntry(StrictModel):
     role_title: str = Field(min_length=1)
     email_company_title_key: str | None = None
     channel: Literal["playwright_ats", "resend_email"]
-    applied_at: datetime
-    expires_at: datetime | None = None
+    applied_at: AwareDatetime
+    expires_at: AwareDatetime | None = None
     description_embedding: list[float] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_expiry_policy(self) -> "AppliedLedgerEntry":
+        if self.ats_req_id is not None:
+            if self.expires_at is not None:
+                raise ValueError("expires_at must be None when ats_req_id is present")
+        else:
+            expected = self.applied_at + timedelta(days=90)
+            if self.expires_at != expected:
+                raise ValueError(
+                    "expires_at must equal applied_at + 90 days when ats_req_id is absent"
+                )
+        return self
 
 
 class EmailOutboxRecord(StrictModel):
@@ -127,7 +140,7 @@ class EmailOutboxRecord(StrictModel):
     message_id: str = Field(min_length=1)
     recipient_email: str = Field(min_length=3)
     status: Literal["SENDING", "SENT", "CONFIRMED", "BOUNCED", "FAILED"]
-    sent_at: datetime | None = None
+    sent_at: AwareDatetime | None = None
 
 
 class SpendLedgerEntry(StrictModel):
@@ -138,19 +151,19 @@ class SpendLedgerEntry(StrictModel):
     service: Literal["llm_cloud", "llm_local", "serper", "resend", "vps_fixed"]
     stage: str = Field(min_length=1)
     model_or_provider: str = Field(min_length=1)
-    cost_usd: float = Field(ge=0.0)
-    recorded_at: datetime
+    cost_usd: float = Field(ge=0.0, allow_inf_nan=False)
+    recorded_at: AwareDatetime
 
 
 class ObservabilitySummary(StrictModel):
     """Pipeline funnel, unit economics, quality, and connector health summary."""
 
     funnel_counts: dict[str, int]
-    monthly_spend_usd: float = Field(ge=0.0)
-    daily_spend_usd: float = Field(ge=0.0)
+    monthly_spend_usd: float = Field(ge=0.0, allow_inf_nan=False)
+    daily_spend_usd: float = Field(ge=0.0, allow_inf_nan=False)
     daily_tier_b_throttled: bool
-    cost_per_confirmed_app_usd: float | None = Field(default=None, ge=0.0)
-    nli_false_rejection_rate: float = Field(ge=0.0, le=1.0)
-    fallback_to_master_rate: float = Field(ge=0.0, le=1.0)
-    median_dwell_seconds: float | None = Field(default=None, ge=0.0)
-    connector_health: dict[str, dict[str, float | int]]
+    cost_per_confirmed_app_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    nli_false_rejection_rate: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    fallback_to_master_rate: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    median_dwell_seconds: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    connector_health: dict[str, dict[str, Annotated[float, Field(allow_inf_nan=False)] | int]]

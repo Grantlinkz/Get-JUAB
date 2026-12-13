@@ -15,7 +15,7 @@ services:
       - "-c"
       - "archive_mode=on"
       - "-c"
-      - "archive_command=test ! -f /var/lib/postgresql/wal_archive/%f && cp %p /var/lib/postgresql/wal_archive/%f"
+      - "archive_command=if [ -f /var/lib/postgresql/wal_archive/%f ]; then cmp -s %p /var/lib/postgresql/wal_archive/%f; else cp %p /var/lib/postgresql/wal_archive/%f.tmp && sync /var/lib/postgresql/wal_archive/%f.tmp && mv /var/lib/postgresql/wal_archive/%f.tmp /var/lib/postgresql/wal_archive/%f && sync /var/lib/postgresql/wal_archive; fi"
       - "-c"
       - "max_wal_senders=3"
     volumes:
@@ -46,6 +46,7 @@ services:
     networks:
       - juab_internal
       - juab_playwright_bridge
+      - juab_core_egress
 
   juab-web:
     build:
@@ -83,6 +84,8 @@ networks:
     internal: true
   juab_playwright_bridge:
     internal: true
+  juab_core_egress:
+    driver: bridge
   juab_egress_only:
     driver: bridge
 

@@ -1,7 +1,8 @@
 """Layer-5 operational health, readiness, and sanitized error schemas."""
 
-from datetime import datetime
 from typing import Literal
+
+from pydantic import AwareDatetime
 
 from src.core.schemas.domain import StrictModel
 
@@ -12,7 +13,7 @@ class HealthResponse(StrictModel):
     status: Literal["ok"]
     service: str
     version: str
-    timestamp: datetime
+    timestamp: AwareDatetime
 
 
 class ReadyResponse(StrictModel):
@@ -22,7 +23,7 @@ class ReadyResponse(StrictModel):
     postgres_ok: bool
     wal_archiving_ok: bool
     draining: bool
-    timestamp: datetime
+    timestamp: AwareDatetime
 
 
 class ErrorResponse(StrictModel):

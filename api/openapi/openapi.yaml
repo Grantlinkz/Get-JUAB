@@ -35,13 +35,13 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ReadyResponse"
+                $ref: "#/components/schemas/ReadyOkResponse"
         "503":
           description: Service is draining or degraded
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ReadyResponse"
+                $ref: "#/components/schemas/ReadyUnavailableResponse"
 
   /metrics:
     get:
@@ -290,9 +290,22 @@ paths:
                 ats_url:
                   type: ["string", "null"]
                   format: uri
+                  pattern: "^https?://"
                 recruiter_email:
                   type: ["string", "null"]
                   format: email
+              anyOf:
+                - required: [ats_url]
+                  properties:
+                    ats_url:
+                      type: string
+                      format: uri
+                      pattern: "^https?://"
+                - required: [recruiter_email]
+                  properties:
+                    recruiter_email:
+                      type: string
+                      format: email
       responses:
         "200":
           description: Channel updated and transitioned to AWAITING_APPROVAL
@@ -306,6 +319,11 @@ paths:
   /v1/leads/{job_id}/screening-answer:
     post:
       summary: Supply missing screening answer for PAUSED_QUESTION
+      description: >
+        Records a missing screening answer for a PAUSED_QUESTION lead. When
+        persist_to_facts is true (default), the answer is persisted to
+        CandidateFacts.custom_screening_answers (seed/candidate_facts.json);
+        when false, it is stored only for the current job_id.
       operationId: supplyScreeningAnswer
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
@@ -489,6 +507,7 @@ components:
         canonical_url:
           type: string
           format: uri
+          pattern: "^https?://"
         ats_req_id:
           type: ["string", "null"]
         company_name:
@@ -623,6 +642,7 @@ components:
         canonical_url:
           type: string
           format: uri
+          pattern: "^https?://"
         role_title:
           type: string
           minLength: 1
@@ -642,6 +662,21 @@ components:
           minItems: 1
           items:
             type: number
+      if:
+        required: [ats_req_id]
+        properties:
+          ats_req_id:
+            type: string
+      then:
+        properties:
+          expires_at:
+            type: "null"
+      else:
+        required: [expires_at]
+        properties:
+          expires_at:
+            type: string
+            format: date-time
 
     EmailOutboxRecord:
       type: object
@@ -770,14 +805,35 @@ components:
           type: string
           format: date-time
 
-    ReadyResponse:
+    ReadyOkResponse:
       type: object
       additionalProperties: false
       required: [status, postgres_ok, wal_archiving_ok, draining, timestamp]
       properties:
         status:
           type: string
-          enum: [ready, draining, degraded]
+          enum: [ready]
+        postgres_ok:
+          type: boolean
+          const: true
+        wal_archiving_ok:
+          type: boolean
+          const: true
+        draining:
+          type: boolean
+          const: false
+        timestamp:
+          type: string
+          format: date-time
+
+    ReadyUnavailableResponse:
+      type: object
+      additionalProperties: false
+      required: [status, postgres_ok, wal_archiving_ok, draining, timestamp]
+      properties:
+        status:
+          type: string
+          enum: [draining, degraded]
         postgres_ok:
           type: boolean
         wal_archiving_ok:
@@ -787,6 +843,11 @@ components:
         timestamp:
           type: string
           format: date-time
+
+    ReadyResponse:
+      oneOf:
+        - $ref: "#/components/schemas/ReadyOkResponse"
+        - $ref: "#/components/schemas/ReadyUnavailableResponse"
 
     ErrorResponse:
       type: object

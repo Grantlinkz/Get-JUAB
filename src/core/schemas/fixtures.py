@@ -106,6 +106,18 @@ class DesiredSalaryRange(StrictModel):
             raise ValueError("usd_annual_min must not exceed usd_annual_max")
         if self.ngn_annual_min > self.ngn_annual_max:
             raise ValueError("ngn_annual_min must not exceed ngn_annual_max")
+        expected_ngn_min = round(self.usd_annual_min * self.fx_rate_ngn_per_usd)
+        expected_ngn_max = round(self.usd_annual_max * self.fx_rate_ngn_per_usd)
+        if self.ngn_annual_min != expected_ngn_min:
+            raise ValueError(
+                f"ngn_annual_min ({self.ngn_annual_min}) must equal "
+                f"round(usd_annual_min * fx_rate_ngn_per_usd) ({expected_ngn_min})"
+            )
+        if self.ngn_annual_max != expected_ngn_max:
+            raise ValueError(
+                f"ngn_annual_max ({self.ngn_annual_max}) must equal "
+                f"round(usd_annual_max * fx_rate_ngn_per_usd) ({expected_ngn_max})"
+            )
         return self
 
 
@@ -153,6 +165,7 @@ class CandidateFacts(StrictModel):
     updated_at: date
     low_stakes_autofill: LowStakesAutofill
     human_gated_sensitive_fields: HumanGatedSensitiveFields
+    custom_screening_answers: dict[str, str] = Field(default_factory=dict)
 
 
 class ArchetypeSpec(StrictModel):

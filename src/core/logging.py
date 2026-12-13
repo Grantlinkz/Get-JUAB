@@ -16,6 +16,7 @@ _SENSITIVE_KEY_FRAGMENTS: tuple[str, ...] = (
     "secret",
     "token",
     "authorization",
+    "auth_header",
     "dsn",
     "database_url",
     "master_resume",
@@ -31,7 +32,9 @@ _SENSITIVE_KEY_FRAGMENTS: tuple[str, ...] = (
 
 _DSN_RE = re.compile(r"(postgres(?:ql)?(?:\+\w+)?://)([^:@/\s]+):([^@/\s]+)@", re.IGNORECASE)
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
-_KEY_PREFIX_RE = re.compile(r"\b(?:sk|re|ghp|xoxb|AIza)[A-Za-z0-9_\-]{8,}\b")
+_KEY_PREFIX_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_\-]{8,}|re_[A-Za-z0-9_\-]{8,}|ghp_[A-Za-z0-9]{8,}|xoxb-[A-Za-z0-9\-]{8,}|AIza[A-Za-z0-9_\-]{8,})\b"
+)
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 _PHONE_RE = re.compile(r"\+\d{1,3}[\s\-]?\d{2,4}[\s\-]?\d{3,4}[\s\-]?\d{3,4}\b")
 
@@ -43,6 +46,10 @@ def _is_sensitive_key(key: str) -> bool:
 
 def redact_value(value: Any) -> Any:
     """Recursively redact secrets, DSNs, and PII from log event values."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, bytes):
+        return redact_value(value.decode("utf-8", errors="replace"))
     if isinstance(value, str):
         sanitized = _DSN_RE.sub(r"\1" + REDACTED + ":" + REDACTED + "@", value)
         sanitized = _BEARER_RE.sub(r"\1" + REDACTED, sanitized)
@@ -59,7 +66,7 @@ def redact_value(value: Any) -> Any:
         return [redact_value(item) for item in value]
     if isinstance(value, tuple):
         return tuple(redact_value(item) for item in value)
-    return value
+    return redact_value(repr(value))
 
 
 def redact_sensitive_fields(
@@ -85,9 +92,9 @@ def configure_logging(log_level: str = "INFO") -> None:
             structlog.contextvars.merge_contextvars,
             structlog.processors.add_log_level,
             structlog.processors.TimeStamper(fmt="iso", utc=True),
-            redact_sensitive_fields,
             structlog.processors.StackInfoRenderer(),
             structlog.processors.format_exc_info,
+            redact_sensitive_fields,
             structlog.processors.JSONRenderer(),
         ],
         wrapper_class=structlog.make_filtering_bound_logger(level),

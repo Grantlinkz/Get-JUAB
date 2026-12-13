@@ -260,11 +260,11 @@ jobs:
 
   playwright-egress-build:
     name: Playwright Egress Container Build
-    if: hashFiles('playwright_runner/Dockerfile') != ''
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Build isolated playwright_runner image
+        if: hashFiles('playwright_runner/Dockerfile') != ''
         run: docker build -t juab-playwright:ci ./playwright_runner
