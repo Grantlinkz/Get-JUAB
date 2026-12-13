@@ -22,7 +22,7 @@ Before planning, writing, or modifying any code, you MUST read and follow the ag
 3. **Crash-Recoverable PostgreSQL Queue & Ledger**: Use PostgreSQL 16 `FOR UPDATE SKIP LOCKED` + `lease_expires_at` + reaper; write `SENDING` / `SUBMITTING` before external dispatch; route interrupted Playwright RPCs to `SUBMIT_UNKNOWN` and check IMAP before email retries.
 4. **Prompt Sanitization & Dual Gatekeeper**: Strip hidden HTML/zero-width characters, wrap untrusted inputs in `<untrusted_job_description>` XML delimiters, and enforce both cross-family NLI entailment and deterministic numeric-consistency validation (`output <= source`).
 5. **Egress-Only Playwright & No CAPTCHA Bypass**: Isolate `juab-playwright` from internal containers and private/metadata IPs; route CAPTCHAs to `CAPTCHA_PAUSED` for manual human completion.
-6. **Quality Gates**: All code must pass `ruff format --check .`, `ruff check .`, `mypy --strict`, `bandit`, and `pytest`.
+6. **Quality Gates**: All code must pass `ruff format --check .`, `ruff check .`, `mypy --strict src benchmarks`, `bandit -r src benchmarks -ll`, and `pytest`.
 
 ---
 

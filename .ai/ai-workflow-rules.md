@@ -43,7 +43,7 @@ Build Get JUAB incrementally following a spec-driven, milestone-gated workflow:
 Before committing code, submitting changes, or marking a task complete:
 
 1. **Formatting & Linting**: Run `ruff format --check .` and `ruff check .`.
-2. **Type Checking**: Run `mypy --strict src playwright_runner benchmarks`.
+2. **Type Checking**: Run `mypy --strict` on existing target directories (matching CI: `for dir in src playwright_runner benchmarks; do [ -d "$dir" ] && TARGETS="$TARGETS $dir"; done; mypy --strict $TARGETS`).
 3. **Security & Secured Logging Audit**: Run `bandit -r src playwright_runner benchmarks -ll`, verify `tasks/` is gitignored and untracked, and verify no `print()`, API keys, tokens, DSNs, or candidate PII are logged.
 4. **Automated Tests**: Ensure unit, integration, and chaos tests pass (`pytest`).
 5. **Doc API & OpenAPI Sync**: Confirm [`.ai/doc-api.md`](doc-api.md) and `api/openapi/openapi.yaml` reflect any new or modified endpoints, schemas, state transitions, RPCs, or metrics.

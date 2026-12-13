@@ -27,7 +27,7 @@ This document is the authoritative specification for all FastAPI operational/adm
 | `POST` | `/v1/leads/{job_id}/reject` | Human rejection transitioning lead to `GEO_REJECTED` (if geo-stage) or `EXPIRED` / human-rejected terminal metadata (never `FAILED`, preserving technical failure telemetry) | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/geo-review` | Adjudicate `GEO_REVIEW` lead (`GEO_APPROVED` or `GEO_REJECTED`) | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/channel` | Supply a manual ATS URL or recruiter email for `NO_CHANNEL` leads and transition to `AWAITING_APPROVAL` | Tailscale Admin |
-| `POST` | `/v1/leads/{job_id}/screening-answer` | Supply missing screening answer for `PAUSED_QUESTION` and persist to `candidate_facts.json` | Tailscale Admin |
+| `POST` | `/v1/leads/{job_id}/screening-answer` | Supply missing screening answer for `PAUSED_QUESTION`; when `persist_to_facts` is `true` (default), persists to `CandidateFacts.custom_screening_answers` (`seed/candidate_facts.json`), and when `false`, records the answer only for the current `job_id` | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/reconcile` | Reconcile `SUBMIT_UNKNOWN` or `CAPTCHA_PAUSED` lead (`SUBMITTED`, `CONFIRMED`, or `FAILED`) | Tailscale Admin |
 | `POST` | `/v1/webhooks/resend` | Signed Resend delivery/bounce/complaint webhook handler | Signed Webhook |
 | `GET` | `/v1/observability/summary` | Pipeline funnel, unit economics (`<= $50/mo`, daily spend), NLI/geo quality, and connector health (`ObservabilitySummary`) | Tailscale Admin |
@@ -52,7 +52,7 @@ All schema models enforce `ConfigDict(extra="forbid")` and are mirrored in `api/
 - **`HealthResponse`**: `status` (`Literal["ok"]`), `service` (`str`), `version` (`str`), `timestamp` (`datetime`).
 - **`ReadyResponse`**: `status` (`Literal["ready", "draining", "degraded"]`), `postgres_ok` (`bool`), `wal_archiving_ok` (`bool`), `draining` (`bool`), `timestamp` (`datetime`).
 - **`ErrorResponse`**: `error_code` (`str`), `message` (`str`), `trace_id` (`str | None`).
-- **Seed & Benchmark Contracts**: `MasterResume` (`>= 2` bullets per recent role, unique `bullet_id`s), `CandidateFacts` (low-stakes auto-fill + `human_gated_sensitive_fields` with FX-dated USD/NGN bands), `ArchetypesConfig`, `GeoBenchmarkItem` (`4` strata), `TailoringBenchmarkItem` (`dev` / `holdout` split).
+- **Seed & Benchmark Contracts**: `MasterResume` (`>= 2` bullets per recent role, unique `bullet_id`s), `CandidateFacts` (low-stakes auto-fill + `human_gated_sensitive_fields` with FX-dated USD/NGN bands where `ngn_annual_min == round(usd_annual_min * fx_rate_ngn_per_usd)` and `ngn_annual_max == round(usd_annual_max * fx_rate_ngn_per_usd)` + `custom_screening_answers: dict[str, str]`), `ArchetypesConfig`, `GeoBenchmarkItem` (`4` strata), `TailoringBenchmarkItem` (`dev` / `holdout` split).
 
 ---
 

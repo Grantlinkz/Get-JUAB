@@ -4,7 +4,7 @@
 
 - **Untrusted Job Descriptions & Prompt Injection**:
   - Scraped JDs, company names, role titles, and forwarded emails may contain hidden HTML, zero-width characters, or adversarial prompt-injection instructions designed to hijack LLM tailoring or exfiltrate candidate data.
-  - **Defense**: First-pass sanitizer strips hidden HTML/zero-width characters and encapsulates all untrusted fields in `<untrusted_job_description>...</untrusted_job_description>` XML delimiters with explicit system instructions to treat contents as inert data.
+  - **Defense**: First-pass sanitizer strips hidden HTML/zero-width characters and escapes or rejects any text containing the `</untrusted_job_description>` closing delimiter (including case/whitespace variants) before encapsulating all untrusted fields in `<untrusted_job_description>...</untrusted_job_description>` XML delimiters with explicit system instructions to treat contents as inert data.
 - **LLM Hallucination & Metric Inflation**:
   - Tailoring models can invent tools or exaggerate numeric scope (e.g., "led 5" vs. "contributed to 5").
   - **Defense**: Dual Gatekeeper combining a cross-family NLI Entailment Validator (`ENTAILED`, `EXAGGERATED`, `UNSUPPORTED`) and a deterministic arithmetically aware numeric-consistency validator (`output <= source`) anchored to immutable `master_resume.json` bullet IDs.

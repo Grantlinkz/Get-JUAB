@@ -39,8 +39,9 @@ This roadmap tracks the milestones detailed in `tasks/Get JUAB Implementation Pl
 2. Complete the CAPTCHA manually in the handed-off session (never automate CAPTCHAs) and record the confirmation ID/screenshot.
 
 ### Runbook 3: WAL/PITR Restore & Post-Restore Ledger Reconciliation
-1. Restore PostgreSQL 16 from continuous WAL archives to the latest consistent point-in-time.
-2. Reconcile `email_outbox` against Resend sent logs and IMAP `Message-ID` records before resuming `juab-core` workers.
+1. Create and retain encrypted (`AES-256` / `age`) PostgreSQL 16 base backups (`pg_basebackup`) alongside the continuous WAL archive stream required to recover them.
+2. Restore the latest PostgreSQL 16 base backup first, then replay archived WAL to the latest consistent point-in-time (`recovery_target_timeline = 'latest'`).
+3. Reconcile all external submissions from the lost interval—both `email_outbox` (against Resend sent logs and IMAP `Message-ID` records) and external ATS submissions (checking ATS confirmation emails, Playwright screenshot artifacts, and ATS portals for any leads that may have been submitted before `SUBMITTING` was durably recorded, in addition to `SUBMIT_UNKNOWN` leads)—before restarting `juab-core` workers.
 
 ### Runbook 4: Monthly GlockApps Seed Tests & FX-Dated Compensation Updates
 1. Run monthly GlockApps inbox-placement seed tests on `apply.yourdomain.com` (`SPF`/`DKIM`/`DMARC`).
