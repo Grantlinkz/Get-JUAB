@@ -81,7 +81,7 @@ init_typed = true
 warn_required_dynamic_aliases = true
 
 [[tool.mypy.overrides]]
-module = ["asyncpg.*", "aioimaplib.*"]
+module = ["asyncpg.*", "aioimaplib.*", "weasyprint.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

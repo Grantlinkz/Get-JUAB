@@ -15,3 +15,9 @@ NLI_GATEKEEPER_OUTCOMES_TOTAL = Counter(
     "Dual Gatekeeper outcomes partitioned by verdict.",
     labelnames=("verdict",),
 )
+
+GEO_GATE_OUTCOMES_TOTAL = Counter(
+    "juab_geo_gate_outcomes_total",
+    "Calibrated Geo-Gate routing outcomes partitioned by verdict.",
+    labelnames=("verdict",),
+)

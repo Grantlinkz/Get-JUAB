@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>{{ payload.profile.full_name }} - Resume</title>
+  <style>
+    @page {
+      size: letter;
+      margin: 0.5in 0.55in;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      font-family: "Liberation Sans", "DejaVu Sans", Arial, Helvetica, sans-serif;
+      font-size: 10pt;
+      line-height: 1.32;
+      color: #111827;
+      margin: 0;
+      padding: 0;
+    }
+
+    header {
+      border-bottom: 1.5px solid #1f2937;
+      padding-bottom: 6pt;
+      margin-bottom: 8pt;
+    }
+
+    h1 {
+      font-size: 17pt;
+      font-weight: 700;
+      margin: 0 0 2pt 0;
+      letter-spacing: 0.2pt;
+    }
+
+    .headline {
+      font-size: 10.5pt;
+      font-weight: 600;
+      color: #374151;
+      margin: 0 0 4pt 0;
+    }
+
+    .contact-line {
+      font-size: 9pt;
+      color: #374151;
+      margin: 0;
+    }
+
+    section {
+      margin-bottom: 8pt;
+    }
+
+    h2 {
+      font-size: 11pt;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.5pt;
+      border-bottom: 1px solid #d1d5db;
+      padding-bottom: 2pt;
+      margin: 8pt 0 5pt 0;
+      color: #111827;
+    }
+
+    p.summary {
+      margin: 0;
+    }
+
+    .role {
+      margin-bottom: 7pt;
+      page-break-inside: avoid;
+    }
+
+    .role-title-line {
+      font-weight: 700;
+      font-size: 10pt;
+      margin: 0;
+    }
+
+    .role-meta-line {
+      font-size: 9pt;
+      color: #4b5563;
+      margin: 1pt 0 3pt 0;
+    }
+
+    ul.bullets {
+      margin: 0 0 0 14pt;
+      padding: 0;
+    }
+
+    ul.bullets li {
+      margin-bottom: 2.5pt;
+    }
+
+    .skills-line {
+      margin: 0;
+      font-size: 9.5pt;
+    }
+
+    .edu-item {
+      margin-bottom: 4pt;
+    }
+
+    .edu-degree {
+      font-weight: 700;
+      margin: 0;
+    }
+
+    .edu-meta {
+      font-size: 9pt;
+      color: #4b5563;
+      margin: 0;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>{{ payload.profile.full_name }}</h1>
+    <p class="headline">{{ payload.profile.headline }}</p>
+    <p class="contact-line">
+      {{ payload.profile.location }} | {{ payload.profile.email }} | {{ payload.profile.phone }} | {{ payload.profile.github_url }} | {{ payload.profile.linkedin_url }}
+    </p>
+  </header>
+
+  <section>
+    <h2>Summary</h2>
+    <p class="summary">{{ payload.profile.summary }}</p>
+  </section>
+
+  <section>
+    <h2>Experience</h2>
+    {% for role in payload.roles %}
+    <article class="role">
+      <p class="role-title-line">{{ role.title }} — {{ role.company }}</p>
+      <p class="role-meta-line">{{ role.location }} | {{ role.start_date }} to {{ role.end_date or "Present" }}</p>
+      <ul class="bullets">
+        {% for bullet in role.bullets %}
+        <li>{{ bullet.text }}</li>
+        {% endfor %}
+      </ul>
+    </article>
+    {% endfor %}
+  </section>
+
+  <section>
+    <h2>Skills</h2>
+    <p class="skills-line">{{ payload.skills | join(", ") }}</p>
+  </section>
+
+  <section>
+    <h2>Education</h2>
+    {% for edu in payload.education %}
+    <div class="edu-item">
+      <p class="edu-degree">{{ edu.degree }} — {{ edu.institution }}</p>
+      <p class="edu-meta">{{ edu.location }} | {{ edu.graduation_year }}</p>
+    </div>
+    {% endfor %}
+  </section>
+</body>
+</html>

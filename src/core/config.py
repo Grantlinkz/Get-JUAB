@@ -70,6 +70,7 @@ class Settings(BaseSettings):
     GEO_MIN_CONFIDENCE: float = Field(default=0.85, ge=0.0, le=1.0)
     GEO_MIN_UTC1_OVERLAP_HOURS: float = Field(default=3.0, ge=0.0, le=24.0)
     PREFILTER_ARCHETYPE_FLOOR: float = Field(default=0.55, ge=0.0, le=1.0)
+    HITL_PREAPPROVAL_GATE: float = Field(default=0.72, ge=0.0, le=1.0)
     HITL_MAX_DAILY_INTERRUPTS: int = Field(default=12, ge=1, le=50)
     EMPLOYER_COOLDOWN_DAYS: int = Field(default=14, ge=1, le=90)
 

@@ -323,3 +323,98 @@ class LiteLLMRouter:
             duration_ms=duration_ms,
             used_fallback=used_fallback,
         )
+
+    async def embed_cloud(
+        self,
+        session: AsyncSession,
+        *,
+        texts: list[str],
+        model: str | None = None,
+        stage: str = "prefilter_embedding",
+        job_id: UUID | None = None,
+        trace_id: str | None = None,
+        estimated_cost_usd: float = 0.0,
+    ) -> list[list[float]]:
+        """Compute cloud embeddings via LiteLLM guarded by `BudgetGovernor`."""
+        if not texts:
+            return []
+
+        embed_model = model or self._settings.EMBEDDING_MODEL
+        in_rate, _ = _lookup_model_token_rates(embed_model)
+        total_chars = sum(len(t) for t in texts)
+        est_input_tokens = max(1, (total_chars // 3) + 16 * len(texts))
+        computed_estimate = est_input_tokens * in_rate
+        effective_estimate = max(float(estimated_cost_usd), computed_estimate)
+
+        spend_id = await self._budget.reserve_cloud_call(
+            session,
+            estimated_cost_usd=effective_estimate,
+            stage=stage,
+            model_or_provider=embed_model,
+            job_id=job_id,
+        )
+
+        started = time.perf_counter()
+        try:
+            response = await litellm.aembedding(model=embed_model, input=texts)
+        except Exception:
+            await self._budget.settle_reservation(
+                session,
+                spend_id=spend_id,
+                status="released",
+                stage=stage,
+                model_or_provider=embed_model,
+                job_id=job_id,
+                route="llm_cloud",
+            )
+            raise
+
+        duration_ms = (time.perf_counter() - started) * 1000.0
+        settled_cost = _compute_settled_cost_usd(response, embed_model)
+        if settled_cost is None:
+            await self._budget.settle_reservation(
+                session,
+                spend_id=spend_id,
+                status="needs_reconciliation",
+                stage=stage,
+                model_or_provider=embed_model,
+                job_id=job_id,
+                route="llm_cloud",
+            )
+            reported_cost = effective_estimate
+        else:
+            await self._budget.settle_reservation(
+                session,
+                spend_id=spend_id,
+                status="settled",
+                actual_cost_usd=settled_cost,
+                stage=stage,
+                model_or_provider=embed_model,
+                job_id=job_id,
+                route="llm_cloud",
+            )
+            reported_cost = settled_cost
+
+        data = getattr(response, "data", None)
+        if not isinstance(data, list) or len(data) != len(texts):
+            raise ValueError("Embedding response data count does not match input texts")
+
+        vectors: list[list[float]] = []
+        for item in data:
+            emb = item["embedding"] if isinstance(item, dict) else getattr(item, "embedding", None)
+            if not isinstance(emb, list):
+                raise ValueError("Invalid embedding vector in LiteLLM response")
+            vectors.append([float(v) for v in emb])
+
+        logger.info(
+            "embedding_call_completed",
+            trace_id=trace_id,
+            job_id=str(job_id) if job_id else None,
+            stage=stage,
+            route="llm_cloud",
+            model=embed_model,
+            count=len(vectors),
+            cost_usd=round(reported_cost, 6),
+            duration_ms=round(duration_ms, 2),
+        )
+        return vectors
