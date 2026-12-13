@@ -626,7 +626,6 @@ components:
         - role_title
         - channel
         - applied_at
-        - description_embedding
       properties:
         ledger_id:
           type: string
@@ -658,8 +657,7 @@ components:
           type: ["string", "null"]
           format: date-time
         description_embedding:
-          type: array
-          minItems: 1
+          type: ["array", "null"]
           items:
             type: number
       if:

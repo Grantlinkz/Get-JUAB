@@ -1,0 +1,234 @@
+"""Real subprocess SIGKILL chaos tests for Postgres queue and Resend outbox."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from src.core.db import AppliedLedgerRow, EmailOutboxRow, JobRow
+from src.core.schemas.domain import JobState
+from src.execution.imap_listener import AsyncImapListener
+from src.intelligence.dedup import compute_content_hash
+from src.queue.reaper import reap_expired_leases
+from tests.doubles.email_double import MockImapServer, MockResendServer
+
+pytestmark = pytest.mark.chaos
+
+_WORKER_SCRIPT = """
+import asyncio
+import sys
+from uuid import UUID
+from src.core.config import Settings
+from src.core.db import create_db_engine, create_session_factory
+from src.execution.resend_outbox import ResendOutbox
+
+async def main() -> None:
+    db_url = sys.argv[1]
+    resend_url = sys.argv[2]
+    job_id = UUID(sys.argv[3])
+    mode = sys.argv[4]
+
+    engine = create_db_engine(Settings(DATABASE_URL=db_url, ENVIRONMENT="test"))
+    sf = create_session_factory(engine)
+    outbox = ResendOutbox(
+        session_factory=sf,
+        api_key="re_chaos_test",
+        from_email="apply@apply.yourdomain.com",
+        base_url=resend_url,
+    )
+    if mode == "mid_resend":
+        await outbox.dispatch(
+            job_id=job_id,
+            recipient_email="chaos@acme.com",
+            subject="Chaos Test",
+            text_body="Testing SIGKILL mid-dispatch",
+        )
+    elif mode == "mid_db_tx":
+        from src.queue.worker import claim_jobs
+        from src.core.schemas.domain import JobState
+        async with sf() as session, session.begin():
+            await claim_jobs(session, states=[JobState.DISCOVERED], lease_owner="chaos-worker")
+            print("CLAIMED_HOLDING_TX", flush=True)
+            await asyncio.sleep(30)
+
+asyncio.run(main())
+"""
+
+
+async def test_sigkill_mid_resend_dispatch_zero_duplicates_zero_drops(
+    session_factory: async_sessionmaker[AsyncSession],
+    test_database_url: str,
+    mock_resend: MockResendServer,
+    mock_imap: MockImapServer,
+) -> None:
+    """Kill worker mid-Resend HTTP response; reaper + IMAP recovery produces 1 send and 0 drops."""
+    job_id = uuid4()
+    now = datetime.now(UTC)
+    desc = f"Chaos test job {job_id}"
+    async with session_factory() as session, session.begin():
+        session.add(
+            JobRow(
+                job_id=job_id,
+                source_tier="tier_a",
+                connector="greenhouse",
+                canonical_url=f"https://boards.greenhouse.io/acme/jobs/{job_id}",
+                ats_req_id=f"REQ-CHAOS-{job_id.hex[:6]}",
+                content_hash=compute_content_hash(desc),
+                company_name="Acme Chaos",
+                employer_entity="acmechaos.com",
+                role_title="Backend Engineer",
+                normalized_role_title="backend engineer",
+                raw_description_sanitized=desc,
+                state=JobState.AWAITING_APPROVAL.value,
+                lease_expires_at=now + timedelta(seconds=60),
+                lease_owner="chaos-worker",
+                state_entered_at=now,
+                trace_id=f"trace-{job_id}",
+                discovered_at=now,
+                updated_at=now,
+            )
+        )
+
+    # Mock Resend receives & records the email, then delays response so we can kill the worker mid-flight.
+    mock_resend.state.response_delay_seconds = 3.0
+    repo_root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root)
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            _WORKER_SCRIPT,
+            test_database_url,
+            mock_resend.base_url,
+            str(job_id),
+            "mid_resend",
+        ],
+        cwd=str(repo_root),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert mock_resend.state.on_request_received.wait(timeout=10.0)
+        proc.kill()
+        proc.wait(timeout=5.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+    # Reset delay and age the lease so the reaper claims it.
+    mock_resend.state.response_delay_seconds = 0.0
+    async with session_factory() as session, session.begin():
+        row = await session.get(JobRow, job_id)
+        assert row is not None
+        assert row.state == JobState.SENDING.value
+        row.lease_expires_at = datetime.now(UTC) - timedelta(seconds=10)
+
+    imap_listener = AsyncImapListener(
+        host="127.0.0.1",
+        port=mock_imap.port,
+        user="apply@apply.yourdomain.com",
+        password="pw",
+        use_ssl=False,
+    )
+    async with session_factory() as session, session.begin():
+        reap_summary = await reap_expired_leases(session, imap_reconciler=imap_listener)
+
+    assert reap_summary["sending_reconciled"] == 1
+    assert len(mock_resend.state.sent_emails) == 1
+
+    async with session_factory() as session:
+        refreshed = await session.get(JobRow, job_id)
+        outbox = (
+            await session.execute(select(EmailOutboxRow).where(EmailOutboxRow.job_id == job_id))
+        ).scalar_one()
+        ledger = (
+            await session.execute(select(AppliedLedgerRow).where(AppliedLedgerRow.job_id == job_id))
+        ).scalar_one()
+
+    assert refreshed is not None and refreshed.state == JobState.SUBMITTED.value
+    assert outbox.status == "SENT"
+    assert ledger.job_id == job_id
+
+
+async def test_sigkill_mid_db_transaction_rolls_back_cleanly(
+    session_factory: async_sessionmaker[AsyncSession],
+    test_database_url: str,
+    mock_resend: MockResendServer,
+) -> None:
+    """Kill worker while holding an uncommitted claim transaction; job remains claimable."""
+    job_id = uuid4()
+    now = datetime.now(UTC)
+    desc = f"Chaos DB tx job {job_id}"
+    async with session_factory() as session, session.begin():
+        session.add(
+            JobRow(
+                job_id=job_id,
+                source_tier="tier_a",
+                connector="greenhouse",
+                canonical_url=f"https://boards.greenhouse.io/acme/jobs/{job_id}",
+                content_hash=compute_content_hash(desc),
+                company_name="Acme DB Chaos",
+                employer_entity="acmedbchaos.com",
+                role_title="Platform Engineer",
+                normalized_role_title="platform engineer",
+                raw_description_sanitized=desc,
+                state=JobState.DISCOVERED.value,
+                state_entered_at=now,
+                trace_id=f"trace-{job_id}",
+                discovered_at=now,
+                updated_at=now,
+            )
+        )
+
+    repo_root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root)
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            _WORKER_SCRIPT,
+            test_database_url,
+            mock_resend.base_url,
+            str(job_id),
+            "mid_db_tx",
+        ],
+        cwd=str(repo_root),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        line = proc.stdout.readline().strip()
+        assert line == "CLAIMED_HOLDING_TX"
+        proc.kill()
+        proc.wait(timeout=5.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+    # Give Postgres a brief moment to clean up the dead TCP socket & roll back.
+    time.sleep(0.2)
+    async with session_factory() as session:
+        refreshed = await session.get(JobRow, job_id)
+    assert refreshed is not None
+    assert refreshed.state == JobState.DISCOVERED.value
+    assert refreshed.lease_owner is None
+    assert refreshed.lease_expires_at is None
