@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
-import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -56,7 +56,16 @@ async def main() -> None:
         from src.queue.worker import claim_jobs
         from src.core.schemas.domain import JobState
         async with sf() as session, session.begin():
-            await claim_jobs(session, states=[JobState.DISCOVERED], lease_owner="chaos-worker")
+            claimed = await claim_jobs(
+                session, states=[JobState.DISCOVERED], lease_owner="chaos-worker"
+            )
+            if not any(
+                row.job_id == job_id
+                and row.lease_owner == "chaos-worker"
+                and row.lease_expires_at is not None
+                for row in claimed
+            ):
+                raise RuntimeError(f"Expected to claim {job_id}, got {len(claimed)} rows")
             print("CLAIMED_HOLDING_TX", flush=True)
             await asyncio.sleep(30)
 
@@ -224,11 +233,31 @@ async def test_sigkill_mid_db_transaction_rolls_back_cleanly(
             proc.kill()
             proc.wait(timeout=5.0)
 
-    # Give Postgres a brief moment to clean up the dead TCP socket & roll back.
-    time.sleep(0.2)
-    async with session_factory() as session:
-        refreshed = await session.get(JobRow, job_id)
-    assert refreshed is not None
-    assert refreshed.state == JobState.DISCOVERED.value
-    assert refreshed.lease_owner is None
-    assert refreshed.lease_expires_at is None
+    # Verify the dead worker's row lock is released and another worker can claim the job.
+    from src.queue.worker import claim_jobs
+
+    claimed_row: JobRow | None = None
+    pre_claim_row: JobRow | None = None
+    for _ in range(20):
+        async with session_factory() as session, session.begin():
+            pre_claim_row = await session.get(JobRow, job_id)
+            claimed = await claim_jobs(
+                session,
+                states=[JobState.DISCOVERED],
+                lease_owner="recovery-worker",
+                batch_size=10,
+            )
+            for row in claimed:
+                if row.job_id == job_id:
+                    claimed_row = row
+                    break
+        if claimed_row is not None:
+            break
+        await asyncio.sleep(0.05)
+
+    assert pre_claim_row is not None
+    assert pre_claim_row.state == JobState.DISCOVERED.value
+    assert pre_claim_row.lease_owner is None
+    assert pre_claim_row.lease_expires_at is None
+    assert claimed_row is not None
+    assert claimed_row.lease_owner == "recovery-worker"

@@ -54,3 +54,26 @@ def test_numeric_validator_rejects_invented_metrics_and_ignores_tech_tokens() ->
     res_no_nums = validate_numeric_consistency(src_no_nums, "Served 10000 users.")
     assert res_no_nums.passed is False
     assert res_no_nums.suggested_verdict == "UNSUPPORTED"
+
+
+def test_numeric_validator_metric_and_bound_matching_and_billion_disambiguation() -> None:
+    # Cross-metric mismatch must be rejected
+    assert (
+        validate_numeric_consistency("Processed 120000 daily events.", "Served 4 teams.").passed
+        is False
+    )
+    # Source target must not be used as rewrite baseline ("from")
+    assert (
+        validate_numeric_consistency(
+            "Reduced latency to 220 ms.", "Reduced latency from 220 ms to 220 ms."
+        ).passed
+        is False
+    )
+    # 2B must be treated as 2 billion count, not 2 bytes; 5 services must not match 5 s
+    assert (
+        validate_numeric_consistency(
+            "Processed 2B events across 5 services in 1.5 s on 4096 MB nodes.",
+            "Processed 2000000000 events across 5 services in 1500 ms on 4 GB nodes.",
+        ).passed
+        is True
+    )

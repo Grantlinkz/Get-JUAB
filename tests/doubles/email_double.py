@@ -56,7 +56,6 @@ class MockResendServer:
                 raw = self.rfile.read(length)
                 payload = json.loads(raw.decode("utf-8"))
                 idem_key = self.headers.get("Idempotency-Key", "")
-                state.on_request_received.set()
 
                 with state.lock:
                     delay = state.response_delay_seconds
@@ -64,8 +63,26 @@ class MockResendServer:
                     if should_fail:
                         state.fail_next_n_requests -= 1
                         fail_code = state.fail_status_code
+                        record = None
                     else:
                         fail_code = 200
+                        if idem_key and idem_key in state.sent_by_idempotency_key:
+                            record = state.sent_by_idempotency_key[idem_key]
+                        else:
+                            email_id = f"re_mock_{uuid4().hex[:12]}"
+                            headers = payload.get("headers") or {}
+                            record = {
+                                "id": email_id,
+                                "from": payload.get("from"),
+                                "to": payload.get("to"),
+                                "subject": payload.get("subject"),
+                                "message_id": headers.get("Message-ID", ""),
+                                "idempotency_key": idem_key,
+                            }
+                            if idem_key:
+                                state.sent_by_idempotency_key[idem_key] = record
+                            state.sent_emails.append(record)
+                    state.on_request_received.set()
 
                 if delay > 0:
                     threading.Event().wait(delay)
@@ -79,24 +96,7 @@ class MockResendServer:
                     self.wfile.write(body)
                     return
 
-                with state.lock:
-                    if idem_key and idem_key in state.sent_by_idempotency_key:
-                        record = state.sent_by_idempotency_key[idem_key]
-                    else:
-                        email_id = f"re_mock_{uuid4().hex[:12]}"
-                        headers = payload.get("headers") or {}
-                        record = {
-                            "id": email_id,
-                            "from": payload.get("from"),
-                            "to": payload.get("to"),
-                            "subject": payload.get("subject"),
-                            "message_id": headers.get("Message-ID", ""),
-                            "idempotency_key": idem_key,
-                        }
-                        if idem_key:
-                            state.sent_by_idempotency_key[idem_key] = record
-                        state.sent_emails.append(record)
-
+                assert record is not None
                 body = json.dumps({"id": record["id"]}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")

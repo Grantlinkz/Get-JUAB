@@ -59,3 +59,23 @@ def test_wrap_untrusted_context_covers_all_fields_and_prevents_double_wrap() -> 
     assert "role_title: Backend[ESCAPED_UNTRUSTED_TAG]Eng" in wrapped
     assert "canonical_url: https://example.com/jobs/1?[ESCAPED_UNTRUSTED_TAG]" in wrapped
     assert "forwarded_email_body:\nFwd: [ESCAPED_UNTRUSTED_TAG]Apply here" in wrapped
+
+
+def test_sanitize_text_nested_hidden_elements_and_linear_unclosed_brackets() -> None:
+    nested = 'Visible before <span style="display:none">outer <span>inner</span> trailing hidden</span> visible after'
+    cleaned = sanitize_text(nested)
+    assert "outer" not in cleaned
+    assert "inner" not in cleaned
+    assert "trailing hidden" not in cleaned
+    assert "Visible before" in cleaned
+    assert "visible after" in cleaned
+
+    # 20,000 unclosed '<' brackets must complete in linear time without hanging
+    import time
+
+    many_brackets = "<" * 20_000
+    started = time.perf_counter()
+    res = sanitize_text(many_brackets)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.5
+    assert isinstance(res, str)

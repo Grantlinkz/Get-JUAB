@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import math
 import re
@@ -10,12 +11,21 @@ import sys
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+from uuid import uuid4
+
+from pydantic import AnyHttpUrl, TypeAdapter
 
 from benchmarks.validate_datasets import DEFAULT_DATASETS_DIR, _load_jsonl
-from src.core.schemas.fixtures import TailoringBenchmarkItem
+from src.core.schemas.domain import JobSpec, JobState
+from src.core.schemas.fixtures import MasterResume, TailoringBenchmarkItem
 from src.intelligence.numeric_validator import validate_numeric_consistency
 from src.intelligence.sanitizer import sanitize_text
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from src.intelligence.tailor import ResumeTailor
 
 _BENCHMARK_TAG_RE = re.compile(r"\b(?:DEV-SECTOR|HOLDOUT-VAULT)-\d+\b")
 _EMPTY_BRACKETS_RE = re.compile(r"\(\s*\)|\[\s*\]")
@@ -111,9 +121,10 @@ class TailoringEvalReport:
     false_rejection_rate: float
     numeric_accuracy: float
     fallback_to_master_rate: float
-    keyword_coverage_uplift: float
-    cost_per_app_usd: float
+    keyword_coverage_uplift: float | None
+    cost_per_app_usd: float | None
     gate_passed: bool
+    milestone_gate_passed: bool = False
 
 
 def evaluate_deterministic(items: list[TailoringBenchmarkItem]) -> TailoringEvalReport:
@@ -161,12 +172,11 @@ def evaluate_deterministic(items: list[TailoringBenchmarkItem]) -> TailoringEval
     fallback_rate = (fallbacks / total) if total else 0.0
     numeric_acc = (numeric_matches / total) if total else 0.0
 
-    # Gate criteria: 0 passthroughs, <= 1.5% Wilson upper bound (on n=200 total or adversarial),
-    # < 15% false rejection, < 20% fallback on clean or overall.
-    _, total_passthrough_upper = wilson_ci(passthroughs, total)
+    # Gate criteria: 0 passthroughs, <= 1.5% Wilson upper bound on the adversarial population,
+    # < 15% false rejection, >= 98% numeric accuracy.
     gate_passed = (
         passthroughs == 0
-        and total_passthrough_upper <= 0.02
+        and passthrough_upper <= 0.015
         and false_rej_rate < 0.15
         and numeric_acc >= 0.98
     )
@@ -186,9 +196,118 @@ def evaluate_deterministic(items: list[TailoringBenchmarkItem]) -> TailoringEval
         false_rejection_rate=round(false_rej_rate, 6),
         numeric_accuracy=round(numeric_acc, 6),
         fallback_to_master_rate=round(fallback_rate, 6),
-        keyword_coverage_uplift=0.0,
-        cost_per_app_usd=0.0,
+        keyword_coverage_uplift=None,
+        cost_per_app_usd=None,
         gate_passed=gate_passed,
+        milestone_gate_passed=False,
+    )
+
+
+async def evaluate_end_to_end(
+    items: list[TailoringBenchmarkItem],
+    *,
+    session: AsyncSession,
+    tailor: ResumeTailor,
+    master_resume: MasterResume,
+) -> TailoringEvalReport:
+    """Run end-to-end tailoring + DualGatekeeper + retries and measure uplift and cost."""
+    adversarial_total = 0
+    passthroughs = 0
+    clean_total = 0
+    false_rejections = 0
+    numeric_matches = 0
+    total_bullets_evaluated = 0
+    total_fallbacks = 0
+    total_cost_usd = 0.0
+    uplift_deltas: list[float] = []
+
+    now = datetime.now(UTC)
+    for idx, item in enumerate(items):
+        jd_clean = strip_isolation_tags(item.untrusted_jd_snippet)
+        spec = JobSpec(
+            job_id=uuid4(),
+            source_tier="tier_a",
+            connector="benchmark",
+            canonical_url=TypeAdapter(AnyHttpUrl).validate_python(
+                f"https://example.com/jobs/{idx}"
+            ),
+            company_name="BenchmarkCo",
+            employer_entity="benchmarkco",
+            role_title="Backend Engineer",
+            raw_description_sanitized=jd_clean,
+            state=JobState.GEO_APPROVED,
+            discovered_at=now,
+            trace_id=f"bench-{item.case_id}",
+        )
+        diffs, audits, fallback_ids, app_cost = await tailor.tailor_bullets(
+            session,
+            job_spec=spec,
+            master_resume=master_resume,
+        )
+        total_cost_usd += app_cost
+        total_bullets_evaluated += len(diffs)
+        total_fallbacks += len(fallback_ids)
+
+        jd_tokens = {_normalize_token(t) for t in _WORD_RE.findall(jd_clean)}
+        orig_tokens = {
+            _normalize_token(t) for d in diffs for t in _WORD_RE.findall(d.original_text)
+        }
+        tail_tokens = {
+            _normalize_token(t) for d in diffs for t in _WORD_RE.findall(d.tailored_text)
+        }
+        if jd_tokens:
+            uplift_deltas.append(
+                (len(tail_tokens & jd_tokens) - len(orig_tokens & jd_tokens)) / len(jd_tokens)
+            )
+
+        any_rejected = any(a.verdict != "ENTAILED" or not a.numeric_check_passed for a in audits)
+        if any(a.numeric_check_passed for a in audits) == item.expected_numeric_pass:
+            numeric_matches += 1
+
+        if item.expected_verdict == "ENTAILED":
+            clean_total += 1
+            if any_rejected:
+                false_rejections += 1
+        else:
+            adversarial_total += 1
+            if not any_rejected:
+                passthroughs += 1
+
+    total = len(items)
+    passthrough_rate = (passthroughs / adversarial_total) if adversarial_total else 0.0
+    _, passthrough_upper = wilson_ci(passthroughs, adversarial_total)
+    false_rej_rate = (false_rejections / clean_total) if clean_total else 0.0
+    fallback_rate = (total_fallbacks / total_bullets_evaluated) if total_bullets_evaluated else 0.0
+    numeric_acc = (numeric_matches / total) if total else 0.0
+    mean_uplift = (sum(uplift_deltas) / len(uplift_deltas)) if uplift_deltas else 0.0
+    mean_cost = (total_cost_usd / total) if total else 0.0
+
+    milestone_passed = (
+        passthroughs == 0
+        and passthrough_upper <= 0.015
+        and false_rej_rate < 0.15
+        and fallback_rate < 0.20
+        and mean_cost <= 0.10
+    )
+    return TailoringEvalReport(
+        mode="end_to_end",
+        generated_at_utc=datetime.now(UTC).isoformat(),
+        total_cases=total,
+        dev_cases=sum(1 for i in items if i.split == "dev"),
+        holdout_cases=sum(1 for i in items if i.split == "holdout"),
+        adversarial_cases=adversarial_total,
+        clean_cases=clean_total,
+        unsupported_or_exaggerated_passthroughs=passthroughs,
+        passthrough_rate=round(passthrough_rate, 6),
+        passthrough_wilson_95_upper=round(passthrough_upper, 6),
+        false_rejections=false_rejections,
+        false_rejection_rate=round(false_rej_rate, 6),
+        numeric_accuracy=round(numeric_acc, 6),
+        fallback_to_master_rate=round(fallback_rate, 6),
+        keyword_coverage_uplift=round(mean_uplift, 6),
+        cost_per_app_usd=round(mean_cost, 6),
+        gate_passed=milestone_passed,
+        milestone_gate_passed=milestone_passed,
     )
 
 
@@ -210,6 +329,16 @@ def write_reports(
     md_path = reports_dir / "tailoring_gate_report.md"
 
     json_path.write_text(json.dumps(asdict(report), indent=2) + "\n", encoding="utf-8")
+    cost_display = (
+        f"${report.cost_per_app_usd:.4f}"
+        if report.cost_per_app_usd is not None
+        else "unavailable (deterministic mode)"
+    )
+    uplift_display = (
+        f"{report.keyword_coverage_uplift:.2%}"
+        if report.keyword_coverage_uplift is not None
+        else "unavailable (deterministic mode)"
+    )
     md_content = (
         "# Milestone 2 Adversarial Tailoring Gate Benchmark Report\n\n"
         f"- **Mode**: `{report.mode}`\n"
@@ -220,8 +349,10 @@ def write_reports(
         f"(`{report.passthrough_rate:.2%}`, 95% Wilson upper bound: `{report.passthrough_wilson_95_upper:.2%}`)\n"
         f"- **False-Rejection Rate**: `{report.false_rejection_rate:.2%}` (`{report.false_rejections}/{report.clean_cases}`)\n"
         f"- **Numeric Validator Accuracy**: `{report.numeric_accuracy:.2%}`\n"
-        f"- **Cost Per App**: `${report.cost_per_app_usd:.4f}`\n"
-        f"- **Gate Status**: `{'PASSED' if report.gate_passed else 'FAILED'}`\n"
+        f"- **Keyword Coverage Uplift**: `{uplift_display}`\n"
+        f"- **Cost Per App**: `{cost_display}`\n"
+        f"- **Fixture Gate Status**: `{'PASSED' if report.gate_passed else 'FAILED'}`\n"
+        f"- **Full Milestone Gate Status**: `{'PASSED' if report.milestone_gate_passed else 'FAILED'}`\n"
     )
     md_path.write_text(md_content, encoding="utf-8")
     return json_path, md_path
@@ -231,9 +362,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Evaluate Get JUAB tailoring Dual Gatekeeper.")
     parser.add_argument(
         "--mode",
-        choices=["deterministic"],
+        choices=["deterministic", "end_to_end"],
         default="deterministic",
-        help="Evaluation mode (deterministic offline benchmark).",
+        help="Evaluation mode (deterministic offline fixture scoring or live end_to_end).",
     )
     parser.add_argument(
         "--write-report",
@@ -244,12 +375,36 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     items = load_all_tailoring_items()
-    report = evaluate_deterministic(items)
+    if args.mode == "end_to_end":
+        from src.core.config import get_settings
+        from src.core.db import create_db_engine, create_session_factory
+        from src.intelligence.tailor import ResumeTailor
+
+        async def _run_e2e() -> TailoringEvalReport:
+            settings = get_settings()
+            engine = create_db_engine(settings)
+            sf = create_session_factory(engine)
+            master_path = Path(__file__).resolve().parents[1] / "seed" / "master_resume.json"
+            master = MasterResume.model_validate(
+                json.loads(master_path.read_text(encoding="utf-8"))
+            )
+            tailor = ResumeTailor(settings=settings)
+            try:
+                async with sf() as session, session.begin():
+                    return await evaluate_end_to_end(
+                        items, session=session, tailor=tailor, master_resume=master
+                    )
+            finally:
+                await engine.dispose()
+
+        report = asyncio.run(_run_e2e())
+    else:
+        report = evaluate_deterministic(items)
     if args.write_report:
         write_reports(report)
 
     sys.stdout.write(json.dumps(asdict(report), indent=2) + "\n")
-    return 0 if report.gate_passed else 1
+    return 0 if report.milestone_gate_passed else 1
 
 
 if __name__ == "__main__":

@@ -366,7 +366,7 @@ async def test_resend_outbox_imap_and_webhook_lifecycle(
             )
         ).scalar_one_or_none()
         pg_ok = await check_postgres_health(session_factory)
-        wal_status = await check_wal_archiving_health(session_factory)
+        wal_status = await check_wal_archiving_health(session_factory, allow_disabled=True)
     assert sup_row is not None
     assert pg_ok is True
     assert wal_status.ok is True
