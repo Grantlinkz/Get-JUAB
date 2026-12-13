@@ -1,0 +1,68 @@
+# Code Standards - Get JUAB (`get-juab` v1.1)
+
+## General Principles
+
+- **Modular-Monolith Discipline**: Keep all core pipeline logic (`ingestion`, `queue`, `intelligence`, `synthesis`, `execution`, `interfaces`) inside a single Python 3.12+ codebase (`src/`) backed by PostgreSQL 16 + `pgvector`. Only `playwright_runner/` runs as an isolated container due to its browser crash domain and egress-only SSRF boundary.
+- **No Dual-Write Queues**: Never split queue and state across Redis/Kafka and PostgreSQL. Claim work using short PostgreSQL `FOR UPDATE SKIP LOCKED` transactions with `lease_expires_at` and a reaper loop.
+- **Crash-Recoverable External Side Effects**: Write `SENDING` (with deterministic `Idempotency-Key` / `Message-ID`) or `SUBMITTING` in PostgreSQL *before* calling Resend or `juab-playwright`. On `SIGTERM` or RPC interruption, route uncertain Playwright submissions to `SUBMIT_UNKNOWN` and check IMAP for `Message-ID` before email retries.
+
+---
+
+## Python 3.12+ & Code Quality Standards
+
+- **Runtime Target**: Python 3.12+ (`FastAPI` + `AsyncIO`).
+- **Linter, Formatter & Typechecker**:
+  - Formatter: `ruff format --check .`
+  - Linter: `ruff check .`
+  - Typechecker: `mypy --strict src playwright_runner benchmarks`
+  - Security SAST: `bandit -r src playwright_runner benchmarks -ll`
+- **Asynchronous I/O Discipline**:
+  - All DB, HTTP, IMAP, and RPC calls MUST be non-blocking `async def` functions (`asyncpg`, `httpx.AsyncClient`). Never block the event loop with synchronous `requests` or `time.sleep`.
+  - Keep `src/main.py` `SIGTERM` graceful-drain bounded to `<= 30s`.
+- **Strict Schema Validation**:
+  - Validate all external inputs, LLM structured outputs (`GeoEvaluation`, `EntailmentAudit`), and RPC payloads with Pydantic v2 (`ConfigDict(extra="forbid")`).
+
+---
+
+## Domain & Pipeline Invariants
+
+1. **Three-Layer Deduplication & Cooldown (`src/intelligence/`, `src/queue/`)**:
+   - Normalize `employer_entity` across ATS slugs and direct domains.
+   - Enforce (1) 14-day discovery dedup (canonicalized URL / `ats_req_id` / content hash; ANN `> 0.88`), (2) 90-day `applied_ledger` (indefinite per `ats_req_id`, `email+company+title` for email), and (3) submitted-embedding agency-repost check + 14-day `employer_entity` cooldown.
+2. **Calibrated Geo & Timezone Gate (`src/intelligence/`)**:
+   - Multi-archetype pre-filter floor `> 0.55` (`nomic-embed-text` / `text-embedding-3-small`).
+   - Cloud `GeoEvaluation` outputs `authorization_verdict`, `timezone_overlap_hours`, `evidence_span`, `confidence_method`, `calibrated_score`.
+   - Route `calibrated_score < 0.85` or `timezone_overlap_hours < 3.0` to `GEO_REVIEW` (never silent discard).
+3. **XML-Delimited Prompt Sanitization & Dual Gatekeeper (`src/intelligence/`)**:
+   - Strip hidden HTML/zero-width characters and wrap all untrusted fields (JD, company, title, URL, forwarded email body) in `<untrusted_job_description>...</untrusted_job_description>`.
+   - Rewrite-constrained generator selects immutable `master_resume.json` bullet IDs only.
+   - **Dual Gatekeeper**: Cross-family NLI judge (`ENTAILED`, `EXAGGERATED`, `UNSUPPORTED`) + deterministic arithmetically aware numeric-consistency validator (`output <= source`). Max `2` retries before falling back to unedited `master_resume.json` bullets.
+4. **Deterministic WeasyPrint Synthesis & Fit Loop (`src/synthesis/`)**:
+   - Render single-column embedded-font HTML/CSS via `WeasyPrint`.
+   - Deterministically trim lowest-relevance bullets until cleanly `1–2` pages while preserving `>= 2` bullets per recent role.
+   - Verify `>= 95%` field-level parse accuracy via `pdfminer.six` and `PyMuPDF`.
+5. **Budget Governor & HITL Ergonomics (`src/core/`, `src/interfaces/`)**:
+   - Enforce `<= $50/month` total spend (`<= $0.10/app` tailoring); exceeding daily spend automatically throttles Tier B polling.
+   - Local Ollama (`qwen2.5:14b` over Tailscale) timeout `> 3s` fails over automatically to cloud-mini models.
+   - Cap daily human interrupts at `<= 12/day` (archetype similarity `> 0.72` pre-approval gate) and default `AUTO_SUBMIT=False`.
+
+---
+
+## Secured Logging Invariants
+
+- Use structured JSON logging (`structlog` or JSON `logging` formatter) with `trace_id`, `job_id`, `state`, and `stage`.
+- Never use `print()` in `src/` or `playwright_runner/`.
+- Never log API keys, Resend/IMAP/Telegram tokens, database DSNs, `Authorization` headers, candidate PII (email, phone, salary bands), or raw `master_resume.json` / `candidate_facts.json` payloads.
+
+---
+
+## Git Commit Standards
+
+- **Git Commit Frequency**: Commit code as you build. Every working session or phase must contain **at least two git commits**.
+- **Conventional Commit Patterns**: All git commit messages must strictly adhere to the following prefixes:
+  - `feat:` for new features 
+  - `fix:` for bug fixes
+  - `refactor:` for code refactoring
+  - `docs:` for documentation updates
+  - `tests:` for tests addition and modification
+  - `chore:` for maintenance tasks and environment setup

@@ -1,0 +1,60 @@
+# Progress Tracker & Implementation Roadmap - Get JUAB (`get-juab` v1.1)
+
+## 1. Calibrated Implementation Phases
+
+This roadmap tracks the milestones detailed in `tasks/Get JUAB Implementation Plan.pdf` and `tasks/Get JUAB Project Requirement.pdf`:
+
+| Phase / Milestone | Focus Area | Deliverables & Acceptance Gates | Status |
+| :--- | :--- | :--- | :--- |
+| **Phase 0: Repository & AI Spec Alignment** | Governance, CI/CD & Contracts | - `.gitignore` excluding `tasks/`, and GitHub Actions CI (`lint-and-typecheck`, `security-and-logging-audit`, `openapi-and-doc-api-sync`, `test-suites`, `playwright-egress-build`).<br>- Updated `.ai.md`, `.ai/*`, and `GEMINI.MD` aligned with `Get JUAB` and `Production Grade Backend Concepts.pdf`. | Completed |
+| **Milestone 0 (Week 0)** | Benchmarks, Fixtures & Infra Bootstrap | - Author `seed/master_resume.json`, date-stamped `seed/candidate_facts.json` (FX-dated USD/NGN bands), and `seed/archetypes.json`.<br>- Construct 300-JD geo dataset ($\kappa$ measured) and rotating 200-JD adversarial tailoring set (50 held out).<br>- Provision always-on VPS (4 GB RAM, 2 vCPU) and Tailscale link to workstation Ollama ($\le \$10$ cost line). | Pending |
+| **Milestone 1 (Week 1)** | Postgres Queue, Leases, State Machine & Resend Outbox | - Alembic migrations (`jobs`, `leases`, `applied_ledger`, `email_outbox`, `spend`), 21-state machine, 3-layer dedup, `employer_entity` extractor, `FOR UPDATE SKIP LOCKED` lease/reaper loop, Resend outbox (`Idempotency-Key` / `Message-ID`), bounce webhooks, and IMAP inbound listener.<br>- **Gate**: Chaos tests killing workers mid-DB-transaction and mid-Resend-dispatch verify `0` silent drops and `0` duplicate dispatches. | Pending |
+| **Milestone 2 (Weeks 2–3)** | Sanitizer, Rewrite Tailoring & Cross-Family Dual Gatekeeper | - `LiteLLM` router (Tailscale Ollama `qwen2.5:14b` + cloud-mini timeout fallback), XML-delimited sanitizer, rewrite-constrained generator, cross-family NLI judge, arithmetically aware numeric validator, and Budget Governor v1 (`<= $50/mo`).<br>- Parallel: Provision & start $\ge$ 14-day warm-up on `apply.yourdomain.com` (`SPF`/`DKIM`/`DMARC`).<br>- **Gate**: Held-out `n = 200` adversarial suite achieves `0` unsupported/exaggerated pass-throughs ($\le 1.5\%$ 95% upper bound), `< 15%` false-rejection, `< 20%` fallback, positive keyword uplift, and `<= $0.10`/app tailoring cost. | Pending |
+| **Milestone 3 (Week 4)** | Calibrated Geo-Gate & Post-Trim ATS Parse Harness | - Pinned embedding pre-filter (`> 0.55`), `GeoEvaluation` calibration (isotonic regression + reliability diagrams + drift monitor), WeasyPrint single-column template, and deterministic page-budget trimming (`>= 2` bullets/recent role).<br>- **Gate**: Auto-eligible subset ($\ge 0.85$ confidence, $\ge 3$h UTC+1 overlap) achieves `>= 95%` precision; post-trim PDFs achieve `>= 95%` accuracy on `pdfminer.six` and `PyMuPDF` (+ 25-doc Affinda spot-check). | Pending |
+| **Milestone 4A (Weeks 5–6)** | Tier A/B Connectors, Playwright Playbooks & SSRF Hardening | - Tier A ATS/board pollers, forwarded-email MIME parser, Tier B cached Serper + freshness verifier, egress-only `juab-playwright` container (blocking internal/RFC1918/metadata IPs), Greenhouse/Lever/Ashby playbooks with `SUBMITTING`/`SUBMIT_UNKNOWN` lease recovery, bot-block detection, and `PAUSED_QUESTION`/`CAPTCHA_PAUSED` handlers.<br>- **Gate**: Chaos test killing Playwright RPC mid-submit routes cleanly to `SUBMIT_UNKNOWN`; mock ATS suite passes all 3 playbooks with `AUTO_SUBMIT=False`. | Pending |
+| **Milestone 4B (Weeks 7–8)** | Web Per-Bullet Diff UI, Telegram Bot, Deliverability & Dry Run | - Next.js dashboard (per-bullet accept/reject/edit, sensitive-field approval, manual handoff, observability charts), PII-free Telegram summary bot, `SIGTERM` 30s drain, and WAL/PITR Postgres backups.<br>- **Gate**: `apply.yourdomain.com` passes GlockApps inbox-placement seed test; 7-day dry run (`AUTO_SUBMIT=False`) maintains `<= 12` interrupts/day and projected spend `<= $50/mo`. | Pending |
+
+---
+
+## 2. Architecture Decision Records (ADRs)
+
+- **ADR-001: Single-Transaction PostgreSQL Queue (`FOR UPDATE SKIP LOCKED`) over Redis/Kafka**: Eliminates dual-write gaps between queue and state on a 4 GB RAM VPS using short claim transactions, `lease_expires_at`, reaper recovery, and advisory `LISTEN/NOTIFY`.
+- **ADR-002: Cross-Family Dual Gatekeeper (NLI + Deterministic Numeric Validator)**: Separates generation from verification and anchors every bullet to immutable `master_resume.json` IDs, blocking invented skills and metric inflation.
+- **ADR-003: Calibrated Geo-Gate with Human Review Queue**: Routes uncertain geo/work-auth leads (`calibrated_score < 0.85` or `< 3h` UTC+1 overlap) to `GEO_REVIEW` rather than silent discard, preserving recall while achieving `>= 95%` auto-path precision.
+- **ADR-004: Isolated Egress-Only `juab-playwright` Container**: Isolates Chromium's crash domain and blocks `juab-core`, `juab-db`, `127.0.0.1`, RFC 1918, and `169.254.169.254` at the Docker network boundary.
+- **ADR-005: Deterministic `SUBMIT_UNKNOWN` & Transactional Outbox Safety**: Prioritizes zero unflagged duplicates over silent retries—interrupted Playwright RPCs route to `SUBMIT_UNKNOWN`, and email retries check IMAP for deterministic `Message-ID` first.
+- **ADR-006: Continuous PostgreSQL WAL Archiving (PITR) over Daily `pg_dump`**: Eliminates the 24-hour RPO duplicate-application risk on restore.
+
+---
+
+## 3. Operational Runbooks
+
+### Runbook 1: Triaging `SUBMIT_UNKNOWN`
+1. Inspect the lead in `juab-web` or `GET /v1/leads?state=SUBMIT_UNKNOWN`.
+2. Check ATS confirmation emails in the IMAP inbox and any captured screenshot artifacts.
+3. Reconcile via `POST /v1/leads/{job_id}/reconcile` (`SUBMITTED`, `CONFIRMED`, or `FAILED`) so `applied_ledger` stays accurate.
+
+### Runbook 2: Manual `CAPTCHA_PAUSED` Completion
+1. Follow the deep link from the PII-free Telegram summary or `juab-web`.
+2. Complete the CAPTCHA manually in the handed-off session (never automate CAPTCHAs) and record the confirmation ID/screenshot.
+
+### Runbook 3: WAL/PITR Restore & Post-Restore Ledger Reconciliation
+1. Restore PostgreSQL 16 from continuous WAL archives to the latest consistent point-in-time.
+2. Reconcile `email_outbox` against Resend sent logs and IMAP `Message-ID` records before resuming `juab-core` workers.
+
+### Runbook 4: Monthly GlockApps Seed Tests & FX-Dated Compensation Updates
+1. Run monthly GlockApps inbox-placement seed tests on `apply.yourdomain.com` (`SPF`/`DKIM`/`DMARC`).
+2. Update date-stamped USD/NGN compensation bands in `seed/candidate_facts.json`.
+
+---
+
+## 4. Git Commit Standards
+
+- **Git Commit Frequency**: Commit code as you build. Every working session or phase must contain **at least two git commits**.
+- **Conventional Commit Patterns**: All git commit messages must strictly adhere to the following prefixes:
+  - `feat:` for new features 
+  - `fix:` for bug fixes
+  - `refactor:` for code refactoring
+  - `docs:` for documentation updates
+  - `tests:` for tests addition and modification
+  - `chore:` for maintenance tasks and environment setup
