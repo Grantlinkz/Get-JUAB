@@ -8,8 +8,10 @@ from pydantic import ValidationError
 from src.core.config import Settings
 
 
-def test_settings_calibrated_defaults() -> None:
-    """Verify CI-safe calibrated defaults when .env is absent."""
+def test_settings_calibrated_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify CI-safe calibrated defaults when .env and process env overrides are absent."""
+    for key in Settings.model_fields:
+        monkeypatch.delenv(key, raising=False)
     settings = Settings(_env_file=None)
     assert settings.AUTO_SUBMIT is False
     assert settings.GEO_MIN_CONFIDENCE == 0.85
@@ -48,3 +50,31 @@ def test_env_example_keys_are_all_declared_in_settings() -> None:
     declared_fields = set(Settings.model_fields.keys())
     missing = keys - declared_fields
     assert not missing, f".env.example keys missing from Settings: {sorted(missing)}"
+
+
+def test_settings_drain_timeout_and_finite_daily_caps() -> None:
+    """DRAIN_TIMEOUT_SECONDS is capped at 30s and daily budget caps reject non-finite values."""
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, DRAIN_TIMEOUT_SECONDS=31)
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, BUDGET_DAILY_SOFT_USD=float("inf"))
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, BUDGET_DAILY_HARD_USD=float("nan"))
+
+
+def test_settings_rejects_unknown_dotenv_keys_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unknown keys in .env fail explicitly while unrelated process env vars are ignored."""
+    monkeypatch.setenv("UNRELATED_PROCESS_ENV_VAR", "ignored-value")
+    valid_env = tmp_path / ".env.valid"
+    valid_env.write_text("GEO_MIN_CONFIDENCE=0.9\n", encoding="utf-8")
+    loaded = Settings(_env_file=valid_env)
+    assert loaded.GEO_MIN_CONFIDENCE == 0.9
+
+    typo_env = tmp_path / ".env.typo"
+    typo_env.write_text("GEO_MIN_CONFIDNCE=0.9\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="GEO_MIN_CONFIDNCE"):
+        Settings(_env_file=typo_env)

@@ -1,19 +1,23 @@
 """Unit tests for Pydantic v2 domain and operational schemas."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
 
 from src.core.schemas import (
+    AppliedLedgerEntry,
+    DesiredSalaryRange,
     EntailmentAudit,
     ErrorResponse,
     GeoEvaluation,
     HealthResponse,
     JobSpec,
     JobState,
+    ObservabilitySummary,
     ReadyResponse,
+    SpendLedgerEntry,
 )
 
 
@@ -105,3 +109,85 @@ def test_entailment_audit_retry_bounds_and_operational_schemas() -> None:
 
     err = ErrorResponse(error_code="CONFLICT", message="Invalid transition", trace_id="t-1")
     assert err.error_code == "CONFLICT"
+
+
+def test_aware_datetimes_applied_ledger_expiry_and_finite_numbers() -> None:
+    """Schemas require timezone-aware datetimes, 90d expiry for non-req entries, and finite floats."""
+    naive_now = datetime(2026, 12, 13, 9, 0, 0)
+    with pytest.raises(ValidationError):
+        HealthResponse(status="ok", service="juab-core", version="1.1.0", timestamp=naive_now)
+
+    applied_at = datetime(2026, 12, 13, 9, 0, 0, tzinfo=UTC)
+    entry_email = AppliedLedgerEntry(
+        ledger_id=uuid4(),
+        job_id=uuid4(),
+        ats_req_id=None,
+        employer_entity="example.com",
+        canonical_url="https://example.com/jobs/1",
+        role_title="Backend Engineer",
+        channel="resend_email",
+        applied_at=applied_at,
+        expires_at=applied_at + timedelta(days=90),
+        description_embedding=[0.1, 0.2],
+    )
+    assert entry_email.expires_at == applied_at + timedelta(days=90)
+
+    with pytest.raises(ValidationError):
+        AppliedLedgerEntry(
+            ledger_id=uuid4(),
+            job_id=uuid4(),
+            ats_req_id=None,
+            employer_entity="example.com",
+            canonical_url="https://example.com/jobs/1",
+            role_title="Backend Engineer",
+            channel="resend_email",
+            applied_at=applied_at,
+            expires_at=None,
+            description_embedding=[0.1, 0.2],
+        )
+
+    entry_ats = AppliedLedgerEntry(
+        ledger_id=uuid4(),
+        job_id=uuid4(),
+        ats_req_id="REQ-42",
+        employer_entity="example.com",
+        canonical_url="https://example.com/jobs/1",
+        role_title="Backend Engineer",
+        channel="playwright_ats",
+        applied_at=applied_at,
+        expires_at=None,
+        description_embedding=[0.1, 0.2],
+    )
+    assert entry_ats.expires_at is None
+
+    with pytest.raises(ValidationError):
+        SpendLedgerEntry(
+            spend_id=uuid4(),
+            service="llm_cloud",
+            stage="tailor",
+            model_or_provider="gpt-4o-mini",
+            cost_usd=float("inf"),
+            recorded_at=applied_at,
+        )
+
+    with pytest.raises(ValidationError):
+        ObservabilitySummary(
+            funnel_counts={"DISCOVERED": 1},
+            monthly_spend_usd=1.0,
+            daily_spend_usd=float("nan"),
+            daily_tier_b_throttled=False,
+            nli_false_rejection_rate=0.0,
+            fallback_to_master_rate=0.0,
+            connector_health={"greenhouse": {"ok": 1}},
+        )
+
+    with pytest.raises(ValidationError):
+        DesiredSalaryRange(
+            as_of_date=applied_at.date(),
+            fx_rate_ngn_per_usd=1650.0,
+            usd_annual_min=65000,
+            usd_annual_max=95000,
+            ngn_annual_min=100000000,
+            ngn_annual_max=156750000,
+            currency_preference="USD",
+        )

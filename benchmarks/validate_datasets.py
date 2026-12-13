@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -16,6 +17,14 @@ from src.core.schemas.fixtures import (
 )
 
 DEFAULT_DATASETS_DIR = Path(__file__).resolve().parent / "datasets"
+_CASE_TAG_RE = re.compile(r"\b(?:DEV-SECTOR|HOLDOUT-VAULT)-\d+\b")
+
+
+def _normalize_tailoring_text(text: str) -> str:
+    """Strip dev/holdout case tags and collapse whitespace for isolation checks."""
+    stripped = _CASE_TAG_RE.sub("", text)
+    stripped = re.sub(r"\(\s*\)|\[\s*\]", "", stripped)
+    return re.sub(r"\s+", " ", stripped).strip()
 
 
 def compute_cohens_kappa(labels_a: list[str], labels_b: list[str]) -> float:
@@ -131,9 +140,19 @@ def validate_tailoring_datasets(dev_path: Path, holdout_path: Path) -> dict[str,
     if id_overlap:
         raise ValueError(f"Overlap in case_id between dev and holdout: {sorted(id_overlap)}")
 
-    dev_texts = {(item.untrusted_jd_snippet, item.candidate_tailored_text) for item in dev_items}
+    dev_texts = {
+        (
+            _normalize_tailoring_text(item.untrusted_jd_snippet),
+            _normalize_tailoring_text(item.candidate_tailored_text),
+        )
+        for item in dev_items
+    }
     holdout_texts = {
-        (item.untrusted_jd_snippet, item.candidate_tailored_text) for item in holdout_items
+        (
+            _normalize_tailoring_text(item.untrusted_jd_snippet),
+            _normalize_tailoring_text(item.candidate_tailored_text),
+        )
+        for item in holdout_items
     }
     if dev_texts & holdout_texts:
         raise ValueError("Content overlap detected between dev and holdout tailoring datasets")

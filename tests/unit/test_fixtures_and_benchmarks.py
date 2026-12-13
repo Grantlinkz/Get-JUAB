@@ -3,7 +3,13 @@
 import json
 from pathlib import Path
 
-from benchmarks.validate_datasets import compute_cohens_kappa, validate_all
+import pytest
+
+from benchmarks.validate_datasets import (
+    _normalize_tailoring_text,
+    compute_cohens_kappa,
+    validate_all,
+)
 from src.core.schemas import ArchetypesConfig, CandidateFacts, MasterResume
 
 
@@ -41,3 +47,15 @@ def test_benchmark_datasets_validate_end_to_end() -> None:
     assert report["tailoring"]["dev_count"] == 150
     assert report["tailoring"]["holdout_count"] == 50
     assert report["tailoring"]["zero_overlap_verified"] is True
+
+
+def test_tailoring_normalization_strips_case_tags() -> None:
+    """Case-tag-only differences must normalize to identical strings for overlap detection."""
+    dev_str = _normalize_tailoring_text(
+        "[DEV-SECTOR-001] Seeking Python engineer (DEV-SECTOR-001)."
+    )
+    holdout_str = _normalize_tailoring_text(
+        "[HOLDOUT-VAULT-042] Seeking Python engineer (HOLDOUT-VAULT-042)."
+    )
+    assert dev_str == holdout_str
+    assert pytest.approx(1.0) == compute_cohens_kappa(["A"], ["A"])

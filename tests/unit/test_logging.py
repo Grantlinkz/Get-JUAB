@@ -21,10 +21,12 @@ def test_structured_json_logging_redacts_secrets_and_pii() -> None:
         )
         logger = get_logger("juab.test")
         logger.info(
-            "pipeline_event",
+            "requirements_loaded",
             db_uri="postgresql+asyncpg://juab:supersecret@juab-db:5432/juab",
-            auth_header="Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+            auth_header="Basic dXNlcjpwYXNz",
             key_sample="sk-1234567890abcdef",
+            resend_key="re_1234567890abcdef",
+            raw_bytes=b"Bearer secret-bytes-token",
             candidate_email="user@example.com",
             phone_number="+234-800-123-4567",
             secret_payload="top-secret-value",
@@ -34,20 +36,41 @@ def test_structured_json_logging_redacts_secrets_and_pii() -> None:
     assert output, "Expected JSON log output"
     record = json.loads(output.splitlines()[-1])
 
-    assert record["event"] == "pipeline_event"
+    assert record["event"] == "requirements_loaded"
     assert record["trace_id"] == "trace-abc"
     assert record["job_id"] == "job-123"
     assert record["state"] == "GEO_APPROVED"
     assert record["stage"] == "geo_gate"
 
     assert "supersecret" not in output
-    assert "eyJhbGciOiJIUzI1NiJ9" not in output
+    assert "dXNlcjpwYXNz" not in output
     assert "sk-1234567890abcdef" not in output
+    assert "re_1234567890abcdef" not in output
+    assert "secret-bytes-token" not in output
     assert "user@example.com" not in output
     assert "+234-800-123-4567" not in output
     assert "top-secret-value" not in output
+    assert record["auth_header"] == REDACTED
     assert record["phone_number"] == REDACTED
     assert record["secret_payload"] == REDACTED
+
+
+def test_exception_traceback_and_skipped_job_event_redaction() -> None:
+    """Traceback text is redacted while ordinary event names like skipped_job remain intact."""
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        configure_logging("INFO")
+        logger = get_logger("juab.test")
+        try:
+            raise RuntimeError("Failed connecting to postgresql://juab:mysecret@db:5432/juab")
+        except RuntimeError:
+            logger.exception("skipped_job")
+
+    output = buf.getvalue().strip()
+    record = json.loads(output.splitlines()[-1])
+    assert record["event"] == "skipped_job"
+    assert "mysecret" not in output
+    assert REDACTED in record["exception"]
 
 
 def test_no_print_statements_in_src() -> None:
