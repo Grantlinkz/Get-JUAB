@@ -28,10 +28,12 @@
 1. **Structured JSON Telemetry Only**:
    - Emit machine-parseable JSON logs containing correlation metadata (`trace_id`, `job_id`, `state`, `stage`, `connector`, `duration_ms`). Never use `print()`.
 2. **Credentials, Tokens & Secret Redaction**:
-   - LLM API keys, Resend API keys, Serper/Tavily keys, IMAP credentials, Telegram bot tokens, Tailscale keys, PostgreSQL DSNs, and `Authorization` headers MUST be redacted before logging.
-3. **Candidate PII & Payload Redaction**:
+   - LLM API keys, Resend API keys, Serper/Tavily keys, Affinda API keys (`AFFINDA_API_KEY`), IMAP credentials, Telegram bot tokens, Tailscale keys, PostgreSQL DSNs, WAL backup encryption keys, and `Authorization` headers MUST be redacted before logging.
+3. **At-Rest & Off-Host Backup Encryption**:
+   - Off-host PostgreSQL WAL/PITR archives (which contain `candidate_facts` and `applied_ledger` PII) MUST be encrypted at rest (`AES-256` / `age`) before leaving the VPS.
+4. **Candidate PII & Payload Redaction**:
    - Never log raw `master_resume.json` content, `candidate_facts.json` answers (salary bands, phone, address, visa details), or full untrusted JD bodies in production `INFO`/`ERROR` logs; log `job_id`, `bullet_id` counts, `entailment_verdict`, and sanitized failure categories instead.
-4. **Sanitized Audit & Error Responses**:
+5. **Sanitized Audit & Error Responses**:
    - HTTP error responses and `SUBMIT_UNKNOWN` / `FAILED` records must sanitize internal stack traces and container paths.
 
 ---

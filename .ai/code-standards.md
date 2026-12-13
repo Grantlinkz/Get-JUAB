@@ -42,9 +42,13 @@
    - Deterministically trim lowest-relevance bullets until cleanly `1–2` pages while preserving `>= 2` bullets per recent role.
    - Verify `>= 95%` field-level parse accuracy via `pdfminer.six` and `PyMuPDF`.
 5. **Budget Governor & HITL Ergonomics (`src/core/`, `src/interfaces/`)**:
-   - Enforce `<= $50/month` total spend (`<= $0.10/app` tailoring); exceeding daily spend automatically throttles Tier B polling.
+   - Enforce `<= $50/month` total spend (`~$17/mo` fixed VPS + Serper/Resend/domain, leaving `~$33/mo` variable LLM budget; `<= $0.10/app` tailoring).
+   - Daily variable LLM soft-throttle at `$1.10/day` (automatically throttles Tier B polling); hard-stop at `$1.60/day` or `$49.00/month` (pauses non-essential cloud LLM calls and alerts via Telegram).
    - Local Ollama (`qwen2.5:14b` over Tailscale) timeout `> 3s` fails over automatically to cloud-mini models.
    - Cap daily human interrupts at `<= 12/day` (archetype similarity `> 0.72` pre-approval gate) and default `AUTO_SUBMIT=False`.
+   - **Phase 3 Selective Fast-Path Autonomy (`AUTO_SUBMIT=True` Opt-In, Day 22+)**: Permitted only after `>= 50` human-reviewed apps with `0` gate escapes, `0` duplicate sends, and `>= 5%` recruiter reply rate (or positive A/B uplift); auto-submits only leads with `calibrated_score >= 0.96`, `>= 4.0h` UTC+1 overlap, `100% ENTAILED` NLI audit, `0` numeric edits, and `0` sensitive/novel screening questions.
+6. **4 GB VPS Concurrency Discipline (`src/main.py`, `playwright_runner/`)**:
+   - Bound concurrent Playwright browser contexts (`asyncio.Semaphore(1)`) and concurrent WeasyPrint PDF renders (`asyncio.Semaphore(1)`) to prevent OOM kills alongside `juab-db` and `juab-web`.
 
 ---
 

@@ -24,12 +24,13 @@ This document is the authoritative specification for all FastAPI operational/adm
 | `GET` | `/v1/leads` | Paginated list of leads filterable by `state`, `channel`, and `archetype` | Tailscale Admin |
 | `GET` | `/v1/leads/{job_id}/diff` | Per-bullet diff (`master_resume.json` vs. tailored bullets), `GeoEvaluation`, `EntailmentAudit`, and PDF preview metadata | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/approve` | Human approval (with optional per-bullet edits & sensitive-field approval) transitioning `AWAITING_APPROVAL` $\rightarrow$ `SUBMITTING`/`SENDING` | Tailscale Admin |
-| `POST` | `/v1/leads/{job_id}/reject` | Human rejection transitioning lead to `FAILED` / `GEO_REJECTED` | Tailscale Admin |
+| `POST` | `/v1/leads/{job_id}/reject` | Human rejection transitioning lead to `GEO_REJECTED` (if geo-stage) or `EXPIRED` / human-rejected terminal metadata (never `FAILED`, preserving technical failure telemetry) | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/geo-review` | Adjudicate `GEO_REVIEW` lead (`GEO_APPROVED` or `GEO_REJECTED`) | Tailscale Admin |
+| `POST` | `/v1/leads/{job_id}/channel` | Supply a manual ATS URL or recruiter email for `NO_CHANNEL` leads and transition to `AWAITING_APPROVAL` | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/screening-answer` | Supply missing screening answer for `PAUSED_QUESTION` and persist to `candidate_facts.json` | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/reconcile` | Reconcile `SUBMIT_UNKNOWN` or `CAPTCHA_PAUSED` lead (`SUBMITTED`, `CONFIRMED`, or `FAILED`) | Tailscale Admin |
 | `POST` | `/v1/webhooks/resend` | Signed Resend delivery/bounce/complaint webhook handler | Signed Webhook |
-| `GET` | `/v1/observability/summary` | Pipeline funnel, unit economics (`<= $50/mo`), NLI/geo quality, and connector health | Tailscale Admin |
+| `GET` | `/v1/observability/summary` | Pipeline funnel, unit economics (`<= $50/mo`, daily spend), NLI/geo quality, and connector health (`ObservabilitySummary`) | Tailscale Admin |
 
 ---
 
@@ -42,26 +43,36 @@ All schema models enforce `ConfigDict(extra="forbid")` and are mirrored in `api/
 - **`GeoEvaluation`**: `eligible` (`bool`), `authorization_verdict` (`Literal["ELIGIBLE", "INELIGIBLE", "AMBIGUOUS"]`), `timezone_overlap_hours` (`float`), `evidence_span` (`str`), `confidence_method` (`str`), `calibrated_score` (`float`, `0.0..1.0`). Routing invariant: `calibrated_score < 0.85` or `timezone_overlap_hours < 3.0` $\rightarrow$ `GEO_REVIEW`.
 - **`EntailmentAudit`**: `verdict` (`Literal["ENTAILED", "EXAGGERATED", "UNSUPPORTED"]`), `claim_text` (`str`), `source_bullet_id` (`str`), `numeric_check_passed` (`bool`), `retry_count` (`int`, `0..2`).
 - **`TailoredBulletDiff`**: `bullet_id` (`str`), `original_text` (`str`), `tailored_text` (`str`), `entailment_verdict` (`Literal["ENTAILED", "EXAGGERATED", "UNSUPPORTED"]`), `relevance_score` (`float`).
-- **`AppliedLedgerEntry`**: `ledger_id` (`UUID`), `ats_req_id` (`str | None`), `employer_entity` (`str`), `email_company_title_key` (`str | None`), `channel` (`Literal["playwright_ats", "resend_email"]`), `applied_at` (`datetime`), `description_embedding` (`list[float]`).
+- **`AppliedLedgerEntry`**: `ledger_id` (`UUID`), `job_id` (`UUID`), `ats_req_id` (`str | None`), `employer_entity` (`str`), `canonical_url` (`AnyHttpUrl`), `role_title` (`str`), `email_company_title_key` (`str | None`), `channel` (`Literal["playwright_ats", "resend_email"]`), `applied_at` (`datetime`), `expires_at` (`datetime | None`, `None` = indefinite for `ats_req_id`, `applied_at + 90d` otherwise), `description_embedding` (`list[float]`).
 - **`EmailOutboxRecord`**: `outbox_id` (`UUID`), `job_id` (`UUID`), `idempotency_key` (`str`), `message_id` (`str`), `recipient_email` (`str`), `status` (`Literal["SENDING", "SENT", "CONFIRMED", "BOUNCED", "FAILED"]`), `sent_at` (`datetime | None`).
+- **`SpendLedgerEntry`**: `spend_id` (`UUID`), `job_id` (`UUID | None`), `service` (`Literal["llm_cloud", "llm_local", "serper", "resend", "vps_fixed"]`), `stage` (`str`), `model_or_provider` (`str`), `cost_usd` (`float`), `recorded_at` (`datetime`).
+- **`ObservabilitySummary`**: `funnel_counts` (`dict[str, int]`), `monthly_spend_usd` (`float`), `daily_spend_usd` (`float`), `daily_tier_b_throttled` (`bool`), `cost_per_confirmed_app_usd` (`float | None`), `nli_false_rejection_rate` (`float`), `fallback_to_master_rate` (`float`), `median_dwell_seconds` (`float | None`), `connector_health` (`dict[str, dict[str, float | int]]`).
 
 ---
 
 ## 3. Isolated `juab-playwright` Internal RPC Contract (`playwright_runner/server.py`)
 
 Called exclusively by `juab-core` over the internal Docker bridge (never exposed publicly):
+- **`POST /rpc/render`**:
+  - Request: `url` (`AnyHttpUrl`), `timeout_ms` (`int`, default `15000`), `wait_until` (`Literal["domcontentloaded", "networkidle"]`, default `"networkidle"`).
+  - Response: `status` (`"OK" | "EXPIRED_OR_404" | "BOT_BLOCKED" | "SSRF_BLOCKED" | "FAILED"`), `final_url` (`AnyHttpUrl | None`), `http_status` (`int | None`), `html_sanitized` (`str | None`).
+  - SSRF invariant: `juab-playwright` blocks `juab-core`, `juab-db`, `127.0.0.0/8`, `::1`, RFC 1918, and `169.254.0.0/16` before navigation and on HTTP redirects.
 - **`POST /rpc/submit`**:
   - Request: `job_id`, `ats_platform` (`"greenhouse" | "lever" | "ashby"`), `target_url`, `pdf_path`, `screening_answers` (`dict[str, str]`), `auto_submit` (`bool`, default `False`).
-  - Response: `status` (`"SUBMITTED" | "PAUSED_QUESTION" | "CAPTCHA_PAUSED" | "BOT_BLOCKED" | "FAILED"`), `missing_question` (`str | None`), `confirmation_screenshot_path` (`str | None`), `confirmation_id` (`str | None`).
+  - Response: `status` (`"SUBMITTED" | "READY_TO_SUBMIT" | "PAUSED_QUESTION" | "CAPTCHA_PAUSED" | "BOT_BLOCKED" | "FAILED"`), `missing_question` (`str | None`), `handoff_url` (`str | None`, Tailscale-only noVNC/CDP session link for manual CAPTCHA or final review when `auto_submit=False`), `confirmation_screenshot_path` (`str | None`), `confirmation_id` (`str | None`).
   - Crash invariant: Any RPC interrupted by timeout or `SIGTERM` MUST be marked `SUBMIT_UNKNOWN` in PostgreSQL by `juab-core`.
 
 ---
 
 ## 4. PostgreSQL 16 State Machine & Queue Contracts (`migrations/versions/`)
 
-- **Queue Claiming**: `SELECT ... FROM jobs WHERE state = ... AND (lease_expires_at IS NULL OR lease_expires_at < NOW()) FOR UPDATE SKIP LOCKED LIMIT ...` inside a short ACID transaction setting `lease_expires_at = NOW() + interval`.
+- **Schema Model**: Single `jobs` table holds both state and lease columns (`lease_expires_at`, `lease_owner`, `retry_count`, `next_retry_at`); separate tables for `applied_ledger`, `email_outbox`, and `spend_ledger` (no separate `leases` table to preserve single-transaction atomicity).
+- **Queue Claiming**: `SELECT ... FROM jobs WHERE state = ... AND (lease_expires_at IS NULL OR lease_expires_at < NOW()) AND (next_retry_at IS NULL OR next_retry_at <= NOW()) FOR UPDATE SKIP LOCKED LIMIT ...` inside a short ACID transaction setting `lease_expires_at = NOW() + interval`.
 - **Advisory Notification**: `LISTEN/NOTIFY` channel `juab_job_events` wakes idle workers without polling storms.
-- **21-State Machine**: `DISCOVERED`, `DEDUPED`, `LIVE_VERIFIED`, `GEO_REVIEW`, `GEO_APPROVED`, `GEO_REJECTED`, `TAILORED`, `VERIFIED`, `AWAITING_APPROVAL`, `NO_CHANNEL`, `PAUSED_QUESTION`, `CAPTCHA_PAUSED`, `SUBMITTING`, `SUBMIT_UNKNOWN`, `SENDING`, `SUBMITTED`, `CONFIRMED`, `RETRY`, `FAILED`, `EXPIRED`, `DUPLICATE_APPLIED`.
+- **21-State Machine & Transition Rules**: `DISCOVERED`, `DEDUPED`, `LIVE_VERIFIED`, `GEO_REVIEW`, `GEO_APPROVED`, `GEO_REJECTED`, `TAILORED`, `VERIFIED`, `AWAITING_APPROVAL`, `NO_CHANNEL`, `PAUSED_QUESTION`, `CAPTCHA_PAUSED`, `SUBMITTING`, `SUBMIT_UNKNOWN`, `SENDING`, `SUBMITTED`, `CONFIRMED`, `RETRY`, `FAILED`, `EXPIRED`, `DUPLICATE_APPLIED`.
+  - `NO_CHANNEL`: Entered when neither an ATS playbook nor a recruiter email is found; exits via `POST /v1/leads/{job_id}/channel` $\rightarrow$ `AWAITING_APPROVAL`, or expires to `EXPIRED` after 7 days.
+  - `RETRY`: Entered on transient network/LLM/SMTP errors with exponential backoff (`next_retry_at`); max `3` attempts before transitioning to `FAILED`.
+  - `EXPIRED`: Entered when live-URL freshness fails (`404`/closed posting) or `GEO_REVIEW` / `AWAITING_APPROVAL` / `NO_CHANNEL` TTL (`7d`) lapses.
 
 ---
 

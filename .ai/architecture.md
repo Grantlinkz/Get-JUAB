@@ -4,13 +4,13 @@
 
 | Component / Layer | Technology | Role & Operational Characteristics |
 | :--- | :--- | :--- |
-| **Core Monolith (`juab-core`)** | Python 3.12+ (`FastAPI` + `AsyncIO`) | Single codebase serving Tailscale-bound REST API, `FOR UPDATE SKIP LOCKED` lease workers, reaper, ingestion pollers, tailoring/gatekeeper, WeasyPrint synthesis, and Resend/IMAP execution. |
-| **Database & Queue (`juab-db`)** | PostgreSQL 16 + `pgvector` + WAL/PITR | Single source of truth for jobs, 21-state machine, leases, `applied_ledger`, `email_outbox`, `spend` ledger, and `pgvector` ANN embeddings. Continuous WAL archiving eliminates 24h RPO duplicate-apply risk. |
+| **Core Monolith (`juab-core`)** | Python 3.12+ (`FastAPI` + `AsyncIO`) | Single codebase (`768 MB` Docker `mem_limit`) serving Tailscale-bound REST API, `FOR UPDATE SKIP LOCKED` lease workers, reaper, ingestion pollers, tailoring/gatekeeper, WeasyPrint synthesis (`Semaphore(1)`), and Resend/IMAP execution. |
+| **Database & Queue (`juab-db`)** | PostgreSQL 16 + `pgvector` + WAL/PITR | Single source of truth (`768 MB` Docker `mem_limit`) for `jobs` (including `lease_expires_at`), `applied_ledger`, `email_outbox`, `spend_ledger`, and `pgvector` ANN embeddings. Continuous encrypted WAL archiving eliminates 24h RPO duplicate-apply risk. |
 | **LLM & Embedding Router** | `LiteLLM` + Workstation Ollama (`qwen2.5:14b`) + Cloud APIs | Local Ollama over Tailscale handles cheap triage/sanitization (timeout `> 3s` fails over to cloud-mini); Cloud LLMs handle high-stakes `GeoEvaluation`, tailoring, and cross-family NLI; `text-embedding-3-small` / `nomic-embed-text` for embeddings. |
 | **PDF Synthesis & Parse QA** | `Jinja2` + `WeasyPrint` + `pdfminer.six` + `PyMuPDF` | Single-column embedded-font HTML/CSS rendered to PDF with deterministic page-budget trimming and post-trim ATS parse verification. |
 | **Email Infrastructure** | `Resend` API + `IMAP` Listener | Warmed custom subdomain (`apply.yourdomain.com`, SPF/DKIM/DMARC) with deterministic `Idempotency-Key` / `Message-ID`, bounce webhooks, and IMAP reply/confirmation listener. |
-| **Isolated Browser (`juab-playwright`)** | Isolated Docker Container (1.5 GB RAM cap) | Egress-only Docker network blocking `juab-core`, `juab-db`, `127.0.0.1`, RFC 1918, and `169.254.169.254`. Runs deterministic Greenhouse/Lever/Ashby playbooks via internal RPC. |
-| **Human-in-the-Loop UI (`juab-web`)** | `Next.js` + PII-free Telegram Bot | Tailscale/Cloudflare-Access-protected web dashboard for per-bullet diffs, sensitive-field approval, `SUBMIT_UNKNOWN` reconciliation, and observability charts. |
+| **Isolated Browser (`juab-playwright`)** | Isolated Docker Container (`1.5 GB` RAM cap) | Egress-only Docker network blocking `juab-core`, `juab-db`, `127.0.0.1`, RFC 1918, and `169.254.169.254`. Runs deterministic Greenhouse/Lever/Ashby playbooks (`Semaphore(1)`) and Tier B SPA rendering via internal RPC, plus Tailscale-bound noVNC/CDP handoff for `CAPTCHA_PAUSED`. |
+| **Human-in-the-Loop UI (`juab-web`)** | `Next.js` + PII-free Telegram Bot | Tailscale/Cloudflare-Access-protected web dashboard (`384 MB` Docker `mem_limit`) for per-bullet diffs, sensitive-field approval, `SUBMIT_UNKNOWN` reconciliation, and observability charts. |
 
 ---
 
@@ -36,7 +36,7 @@ Aligned with `tasks/Production Grade Backend Concepts.pdf`:
 
 ### Layer 2: Data Persistence & State
 7. **Database Migrations (`migrations/versions/`)**:
-   - Version-controlled Alembic SQL migrations for `jobs`, `leases`, `applied_ledger`, `email_outbox`, `spend_ledger`, and `pgvector` indices.
+   - Version-controlled Alembic SQL migrations for `jobs` (including `lease_expires_at`, `lease_owner`, `retry_count`, `next_retry_at`), `applied_ledger`, `email_outbox`, `spend_ledger`, and `pgvector` indices.
 8. **Database Transactions (ACID)**:
    - Short claim transactions (`FOR UPDATE SKIP LOCKED`) set `lease_expires_at` and transition states atomically inside PostgreSQL, eliminating dual-write gaps between queue and state.
 9. **Connection Pooling**:
@@ -64,7 +64,7 @@ Aligned with `tasks/Production Grade Backend Concepts.pdf`:
 18. **Configuration & Secrets Management**:
     - 12-Factor environment variables (`.env.example` tracked; `.env` gitignored) for API keys, Tailscale Ollama URL, `AUTO_SUBMIT` flag (default `False`), and per-service spend caps.
 19. **Data Protection**:
-    - TLS for external APIs, isolated egress-only Docker network for `juab-playwright`, and strict PII/secret redaction in logs and Telegram notifications.
+    - TLS for external APIs, isolated egress-only Docker network for `juab-playwright`, client-side encrypted (`AES-256` / `age`) off-host PostgreSQL WAL/PITR backups, and strict PII/secret redaction in logs and Telegram notifications.
 
 ### Layer 5: Observability & Quality
 20. **Observability (Logging, Metrics, & Tracing)**:
