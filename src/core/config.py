@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: str = ""
     ANTHROPIC_API_KEY: str = ""
     EMBEDDING_MODEL: str = "text-embedding-3-small"
+    CLOUD_MINI_MODEL: str = "openai/gpt-4o-mini"
+    TAILOR_MODEL: str = "openai/gpt-4o-mini"
+    NLI_JUDGE_MODEL: str = "anthropic/claude-3-5-haiku-latest"
 
     # --- Budget Governor (Hard Cap <= $50/month) ---
     BUDGET_MONTHLY_CAP_USD: float = Field(default=49.00, gt=0.0, le=50.0)
@@ -117,6 +120,36 @@ class Settings(BaseSettings):
         if self.BUDGET_DAILY_SOFT_USD > self.BUDGET_DAILY_HARD_USD:
             raise ValueError("BUDGET_DAILY_SOFT_USD must not exceed BUDGET_DAILY_HARD_USD")
         return self
+
+    @model_validator(mode="after")
+    def _validate_cross_family_models(self) -> "Settings":
+        tailor_family = extract_model_family(self.TAILOR_MODEL)
+        judge_family = extract_model_family(self.NLI_JUDGE_MODEL)
+        if tailor_family == judge_family:
+            raise ValueError(
+                "ADR-002 violation: TAILOR_MODEL and NLI_JUDGE_MODEL must belong to "
+                f"distinct model families (both resolved to '{tailor_family}')"
+            )
+        return self
+
+
+def extract_model_family(model_id: str) -> str:
+    """Extract normalized provider/model family from a LiteLLM model identifier."""
+    cleaned = model_id.strip().lower()
+    if "/" in cleaned:
+        provider, _ = cleaned.split("/", 1)
+        return provider.strip()
+    if cleaned.startswith(("gpt-", "o1", "o3", "o4")):
+        return "openai"
+    if cleaned.startswith("claude-"):
+        return "anthropic"
+    if cleaned.startswith("gemini-"):
+        return "google"
+    if cleaned.startswith("qwen"):
+        return "ollama"
+    if cleaned.startswith("llama"):
+        return "meta"
+    return cleaned.split("-", 1)[0].split(":", 1)[0]
 
 
 @lru_cache(maxsize=1)

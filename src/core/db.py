@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     Double,
@@ -16,6 +17,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -216,6 +218,44 @@ class SpendLedgerRow(Base):
             name="ck_spend_ledger_service",
         ),
         Index("ix_spend_ledger_recorded_at", "recorded_at"),
+    )
+
+
+class TailoringAuditRow(Base):
+    """Persisted per-bullet tailoring diff, Dual Gatekeeper audit, and fallback state."""
+
+    __tablename__ = "tailoring_audits"
+
+    audit_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    job_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("jobs.job_id", ondelete="CASCADE"), nullable=False
+    )
+    bullet_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    original_text: Mapped[str] = mapped_column(Text, nullable=False)
+    tailored_text: Mapped[str] = mapped_column(Text, nullable=False)
+    entailment_verdict: Mapped[str] = mapped_column(String(32), nullable=False)
+    numeric_check_passed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    relevance_score: Mapped[float] = mapped_column(Double, nullable=False)
+    retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    fallback_to_master: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "entailment_verdict IN ('ENTAILED', 'EXAGGERATED', 'UNSUPPORTED')",
+            name="ck_tailoring_audits_verdict",
+        ),
+        CheckConstraint("retry_count >= 0 AND retry_count <= 2", name="ck_tailoring_audits_retry"),
+        UniqueConstraint("job_id", "bullet_id", name="uq_tailoring_audits_job_bullet"),
+        Index("ix_tailoring_audits_job_id", "job_id"),
     )
 
 
