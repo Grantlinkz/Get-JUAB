@@ -266,6 +266,24 @@ class TailoringAuditRow(Base):
     )
 
 
+class SerperCacheRow(Base):
+    """24-hour TTL cache for Tier B Serper search dork responses."""
+
+    __tablename__ = "serper_cache"
+
+    cache_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    normalized_query: Mapped[str] = mapped_column(Text, nullable=False)
+    locale: Mapped[str] = mapped_column(String(16), nullable=False)
+    page: Mapped[int] = mapped_column(Integer, nullable=False)
+    results_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_serper_cache_expires_at", "expires_at"),)
+
+
 @dataclass(frozen=True, slots=True)
 class WalHealthStatus:
     """Result of PostgreSQL WAL archiving health check."""

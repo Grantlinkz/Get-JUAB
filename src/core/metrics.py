@@ -21,3 +21,9 @@ GEO_GATE_OUTCOMES_TOTAL = Counter(
     "Calibrated Geo-Gate routing outcomes partitioned by verdict.",
     labelnames=("verdict",),
 )
+
+CONNECTOR_YIELD_TOTAL = Counter(
+    "juab_connector_yield_total",
+    "Tier A/B connector health, errors, and unique-lead yield.",
+    labelnames=("connector", "status"),
+)

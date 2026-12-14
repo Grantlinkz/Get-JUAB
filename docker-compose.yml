@@ -43,6 +43,8 @@ services:
         condition: service_healthy
     ports:
       - "${TAILSCALE_BIND_HOST:-127.0.0.1}:8000:8000"
+    volumes:
+      - ./artifacts:/app/artifacts
     networks:
       - juab_internal
       - juab_playwright_bridge
@@ -75,6 +77,15 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    expose:
+      - "8100"
+    volumes:
+      - ./artifacts:/app/artifacts
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/healthz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     networks:
       - juab_playwright_bridge
       - juab_egress_only
@@ -88,6 +99,10 @@ networks:
     driver: bridge
   juab_egress_only:
     driver: bridge
+    driver_opts:
+      # Host iptables / DOCKER-USER egress firewall rules must block RFC1918, 100.64.0.0/10, and 169.254.0.0/16:
+      # iptables -I DOCKER-USER -i br-juab_egress -d 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,169.254.0.0/16 -j DROP
+      com.docker.network.bridge.name: br-juab_egress
 
 volumes:
   pgdata:

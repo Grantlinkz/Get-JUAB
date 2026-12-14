@@ -10,7 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.db import EmailOutboxRow, JobRow
 from src.core.logging import get_logger
-from src.core.schemas.domain import JobState
+from src.core.schemas.domain import JobSpec, JobState
+from src.ingestion.email_ingestion import parse_forwarded_job_email
+from src.ingestion.health import ConnectorHealthMonitor
 from src.queue.reaper import ImapMessageStatus
 from src.queue.state_machine import transition_job_state
 
@@ -30,6 +32,7 @@ class AsyncImapListener:
         use_ssl: bool = True,
         sent_folder: str = "Sent",
         inbox_folder: str = "INBOX",
+        forwarded_leads_folder: str = "JobLeads",
     ) -> None:
         self._host = host
         self._port = port
@@ -38,6 +41,8 @@ class AsyncImapListener:
         self._use_ssl = use_ssl
         self._sent_folder = sent_folder
         self._inbox_folder = inbox_folder
+        self._forwarded_leads_folder = forwarded_leads_folder
+        self._processed_lead_uids: set[str] = set()
 
     @staticmethod
     def _close_client_transport(client: aioimaplib.IMAP4 | aioimaplib.IMAP4_SSL) -> None:
@@ -167,3 +172,72 @@ class AsyncImapListener:
                 stage="imap_listener",
             )
         return confirmed_count
+
+    async def poll_forwarded_leads(
+        self,
+        *,
+        session: AsyncSession | None = None,
+        health_monitor: ConnectorHealthMonitor | None = None,
+    ) -> list[JobSpec]:
+        """Fetch unseen forwarded job-lead emails without consuming ATS replies."""
+        known_outbox_ids: set[str] = set()
+        if session is not None:
+            rows = (await session.execute(select(EmailOutboxRow.message_id))).scalars().all()
+            known_outbox_ids = {mid.strip() for mid in rows if mid}
+
+        extracted: list[JobSpec] = []
+        client = await self._connect()
+        try:
+            sel_status, _ = await client.select(self._forwarded_leads_folder)
+            if sel_status != "OK":
+                return []
+
+            criteria = (
+                'UNSEEN HEADER Subject "[JUAB-LEAD]"'
+                if self._forwarded_leads_folder == self._inbox_folder
+                else "UNSEEN"
+            )
+            status, data = await client.search(criteria)
+            if status != "OK" or not data:
+                return []
+
+            raw_line = data[0]
+            uid_text = (
+                raw_line.decode("utf-8", errors="ignore").strip()
+                if isinstance(raw_line, bytes)
+                else str(raw_line).strip()
+            )
+            uids = [tok for tok in uid_text.split() if tok and tok not in self._processed_lead_uids]
+
+            for uid in uids:
+                fetch_status, msg_data = await client.fetch(uid, "(RFC822)")
+                if fetch_status != "OK" or not msg_data:
+                    continue
+                raw_bytes = next(
+                    (
+                        part
+                        for part in msg_data
+                        if isinstance(part, (bytes, bytearray)) and len(part) > 0
+                    ),
+                    None,
+                )
+                if raw_bytes is None:
+                    continue
+
+                raw_str = bytes(raw_bytes)
+                # Coordinate with ATS reply reconciliation: never consume an ATS reply.
+                if known_outbox_ids and any(
+                    mid.encode("utf-8", errors="ignore") in raw_str for mid in known_outbox_ids
+                ):
+                    continue
+
+                specs = parse_forwarded_job_email(raw_str, health_monitor=health_monitor)
+                extracted.extend(specs)
+                self._processed_lead_uids.add(uid)
+        finally:
+            try:
+                await client.logout()
+            except Exception as exc:
+                logger.debug("imap_logout_ignored", error=type(exc).__name__)
+
+        return extracted
