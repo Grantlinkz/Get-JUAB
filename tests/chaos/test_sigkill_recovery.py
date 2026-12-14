@@ -20,6 +20,7 @@ from src.execution.imap_listener import AsyncImapListener
 from src.intelligence.dedup import compute_content_hash
 from src.queue.reaper import reap_expired_leases
 from tests.doubles.email_double import MockImapServer, MockResendServer
+from tests.doubles.mock_ats import MockAtsServer
 
 pytestmark = pytest.mark.chaos
 
@@ -68,6 +69,18 @@ async def main() -> None:
                 raise RuntimeError(f"Expected to claim {job_id}, got {len(claimed)} rows")
             print("CLAIMED_HOLDING_TX", flush=True)
             await asyncio.sleep(30)
+    elif mode == "mid_playwright_submit":
+        from src.execution.ats_rpc_client import AtsRpcClient
+        rpc = AtsRpcClient(settings=Settings(DATABASE_URL=db_url, ENVIRONMENT="test"), base_url=resend_url)
+        await rpc.submit_application(
+            sf,
+            job_id=job_id,
+            ats_platform="greenhouse",
+            target_url="https://boards.greenhouse.io/acme/jobs/1",
+            pdf_path="resumes/chaos.pdf",
+            screening_answers={"full_name": "Ada"},
+            auto_submit=False,
+        )
 
 asyncio.run(main())
 """
@@ -261,3 +274,98 @@ async def test_sigkill_mid_db_transaction_rolls_back_cleanly(
     assert pre_claim_row.lease_expires_at is None
     assert claimed_row is not None
     assert claimed_row.lease_owner == "recovery-worker"
+
+
+async def test_sigkill_mid_playwright_submit_routes_to_submit_unknown_zero_duplicates(
+    session_factory: async_sessionmaker[AsyncSession],
+    test_database_url: str,
+) -> None:
+    """Kill worker mid-Playwright RPC; reaper routes expired SUBMITTING lease to SUBMIT_UNKNOWN."""
+    mock_ats = MockAtsServer()
+    mock_ats.start()
+    try:
+        job_id = uuid4()
+        now = datetime.now(UTC)
+        desc = f"Chaos Playwright job {job_id}"
+        async with session_factory() as session, session.begin():
+            session.add(
+                JobRow(
+                    job_id=job_id,
+                    source_tier="tier_a",
+                    connector="greenhouse",
+                    canonical_url=f"https://boards.greenhouse.io/acme/jobs/{job_id}",
+                    ats_req_id=f"REQ-PW-{job_id.hex[:6]}",
+                    content_hash=compute_content_hash(desc),
+                    company_name="Acme Chaos PW",
+                    employer_entity="acmechaospw.com",
+                    role_title="Backend Engineer",
+                    normalized_role_title="backend engineer",
+                    raw_description_sanitized=desc,
+                    state=JobState.AWAITING_APPROVAL.value,
+                    lease_expires_at=now + timedelta(seconds=60),
+                    lease_owner="chaos-worker",
+                    state_entered_at=now,
+                    trace_id=f"trace-{job_id}",
+                    discovered_at=now,
+                    updated_at=now,
+                )
+            )
+
+        mock_ats.state.response_delay_seconds = 3.0
+        repo_root = Path(__file__).resolve().parents[2]
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(repo_root)
+
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _WORKER_SCRIPT,
+                test_database_url,
+                mock_ats.base_url,
+                str(job_id),
+                "mid_playwright_submit",
+            ],
+            cwd=str(repo_root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            assert mock_ats.state.on_request_received.wait(timeout=10.0)
+            proc.kill()
+            proc.wait(timeout=5.0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+
+        async with session_factory() as session, session.begin():
+            job_mid = await session.get(JobRow, job_id)
+            assert job_mid is not None
+            assert job_mid.state == JobState.SUBMITTING.value
+
+        async with session_factory() as session, session.begin():
+            counts = await reap_expired_leases(
+                session,
+                now=datetime.now(UTC) + timedelta(minutes=10),
+            )
+        assert counts["submit_unknown"] >= 1
+
+        async with session_factory() as session:
+            job_after = await session.get(JobRow, job_id)
+            ledger_rows = (
+                (
+                    await session.execute(
+                        select(AppliedLedgerRow).where(AppliedLedgerRow.job_id == job_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert job_after is not None
+        assert job_after.state == JobState.SUBMIT_UNKNOWN.value
+        assert job_after.lease_expires_at is None
+        assert len(ledger_rows) == 0
+    finally:
+        mock_ats.stop()
