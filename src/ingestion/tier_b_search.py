@@ -16,7 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.budget import BudgetGovernor
+from src.core.budget import BudgetExceededError, BudgetGovernor
 from src.core.config import Settings, get_settings
 from src.core.db import SerperCacheRow
 from src.core.logging import get_logger
@@ -151,19 +151,26 @@ class TierBSearchClient:
             )
             return jobs
 
-        # 2. Enforce Tier B soft-throttle ($1.10/day) and hard caps on uncached calls.
-        budget_status = await self._budget.get_status(session, now=reference)
-        if (
-            budget_status.tier_b_throttled
-            or budget_status.daily_hard_exceeded
-            or budget_status.monthly_hard_exceeded
-        ):
+        # 2. Atomically reserve query cost under the shared budget lock before POST.
+        try:
+            spend_id = await self._budget.reserve_cloud_call(
+                session,
+                estimated_cost_usd=self._cost_per_query_usd,
+                stage="tier_b_search",
+                model_or_provider="serper",
+                job_id=None,
+                now=reference,
+                service="serper",
+                check_tier_b_throttle=True,
+            )
+        except BudgetExceededError as exc:
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             self._health.record_fetch("serper_dork", status="throttled", latency_ms=elapsed_ms)
             logger.info(
                 "tier_b_search_throttled",
                 connector="serper_dork",
-                daily_variable_spend_usd=round(budget_status.daily_variable_spend_usd, 4),
+                scope=exc.scope,
+                spent_usd=round(exc.spent_usd, 4),
                 stage="tier_b_search",
             )
             return []
@@ -185,6 +192,16 @@ class TierBSearchClient:
             resp.raise_for_status()
             body = resp.json()
         except (httpx.HTTPError, ValueError) as exc:
+            await self._budget.settle_reservation(
+                session,
+                spend_id=spend_id,
+                status="released",
+                stage="tier_b_search",
+                model_or_provider="serper",
+                job_id=None,
+                route="serper",
+                service="serper",
+            )
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             self._health.record_fetch("serper_dork", status="http_error", latency_ms=elapsed_ms)
             logger.warning(
@@ -199,15 +216,17 @@ class TierBSearchClient:
         if not isinstance(organic_results, list):
             organic_results = []
 
-        # 4. Record spend and upsert 24h cache entry.
-        await self._budget.record_spend(
+        # 4. Settle reservation and upsert 24h cache entry.
+        await self._budget.settle_reservation(
             session,
-            service="serper",
+            spend_id=spend_id,
+            status="settled",
             stage="tier_b_search",
             model_or_provider="serper",
-            cost_usd=self._cost_per_query_usd,
+            actual_cost_usd=self._cost_per_query_usd,
             job_id=None,
             route="serper",
+            service="serper",
         )
         expires_at = reference + timedelta(hours=_CACHE_TTL_HOURS)
         stmt = (

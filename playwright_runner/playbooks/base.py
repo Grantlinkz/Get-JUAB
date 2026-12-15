@@ -53,6 +53,10 @@ class PlaybookResult:
     confirmation_screenshot_path: str | None = None
 
 
+def _escape_css_attr(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def detect_bot_block(html_text: str, http_status: int | None = None) -> bool:
     """Return True if HTTP status or HTML indicates a Cloudflare/bot block."""
     if http_status in {403, 429}:
@@ -109,7 +113,10 @@ async def execute_ats_playbook(
     for key, val in screening_answers.items():
         if key.lower() in config.field_selectors:
             continue
-        custom_sel = f'[name="{key}"], [id="{key}"], [data-question-key="{key}"]'
+        escaped_key = _escape_css_attr(key)
+        custom_sel = (
+            f'[name="{escaped_key}"], [id="{escaped_key}"], [data-question-key="{escaped_key}"]'
+        )
         el = await page.query_selector(custom_sel)
         if el is not None:
             await el.fill(str(val))

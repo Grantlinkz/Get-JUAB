@@ -43,7 +43,7 @@ def _compute_payload_hash(
 ) -> str:
     canonical = json.dumps(
         {
-            "from": from_email.strip().lower(),
+            "from": from_email,
             "to": recipient_email,
             "subject": subject,
             "text_body": text_body,
@@ -65,7 +65,9 @@ def _extract_valid_provider_id(response: httpx.Response) -> str | None:
     if not isinstance(raw_id, str):
         return None
     cleaned = raw_id.strip()
-    return cleaned or None
+    if not cleaned or len(cleaned) > 255:
+        return None
+    return cleaned
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +77,7 @@ class OutboxDispatchResult:
     outcome: Literal[
         "sent",
         "reconciled",
+        "superseded",
         "suppressed",
         "retry_scheduled",
         "submit_unknown",
@@ -204,10 +207,24 @@ class ResendOutbox:
                         outbox_id=outbox.outbox_id,
                         resend_email_id=outbox.resend_email_id,
                     )
+                if outbox.payload_hash is None:
+                    outbox.last_error = "ambiguous_legacy_payload_hash"
+                    outbox.updated_at = now
+                    await transition_job_state(
+                        session,
+                        job_id,
+                        JobState.SUBMIT_UNKNOWN,
+                        stage="resend_outbox_legacy_unverified",
+                        clear_lease=True,
+                        channel="resend_email",
+                    )
+                    return OutboxDispatchResult(
+                        outcome="submit_unknown",
+                        outbox_id=outbox.outbox_id,
+                        resend_email_id=outbox.resend_email_id,
+                    )
                 outbox.status = "SENDING"
                 outbox.attempt_id = attempt_id
-                if outbox.payload_hash is None:
-                    outbox.payload_hash = payload_hash
                 outbox.updated_at = now
 
             job.recipient_email = normalized_recipient
@@ -507,9 +524,6 @@ class ResendOutbox:
         async with self._session_factory() as session, session.begin():
             now = datetime.now(UTC)
             job, ob = await self._lock_job_and_outbox(session, job_id, outbox_id)
-            if ob.status not in {"SENT", "CONFIRMED"}:
-                ob.last_error = error_summary
-                ob.updated_at = now
             if job.state != JobState.SENDING.value or ob.attempt_id != attempt_id:
                 if job.state == JobState.FAILED.value:
                     return OutboxDispatchResult(outcome="failed", outbox_id=outbox_id)
@@ -519,7 +533,21 @@ class ResendOutbox:
                         outbox_id=outbox_id,
                         resend_email_id=ob.resend_email_id,
                     )
-                return OutboxDispatchResult(outcome="retry_scheduled", outbox_id=outbox_id)
+                if job.state == JobState.SUBMIT_UNKNOWN.value:
+                    return OutboxDispatchResult(
+                        outcome="submit_unknown",
+                        outbox_id=outbox_id,
+                        resend_email_id=ob.resend_email_id,
+                    )
+                return OutboxDispatchResult(
+                    outcome="superseded",
+                    outbox_id=outbox_id,
+                    resend_email_id=ob.resend_email_id,
+                )
+
+            if ob.status not in {"SENT", "CONFIRMED"}:
+                ob.last_error = error_summary
+                ob.updated_at = now
 
             updated = await retry_or_fail_job(session, job_id, stage="resend_outbox_retry")
             if updated.state == JobState.FAILED.value:

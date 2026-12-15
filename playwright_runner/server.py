@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import os
-import re
 import sys
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -25,12 +24,91 @@ from playwright_runner.playbooks import (
     run_lever_playbook,
 )
 from playwright_runner.playbooks.base import detect_bot_block
-from playwright_runner.ssrf import attach_ssrf_route_interceptor, validate_target_url
+from playwright_runner.ssrf import async_validate_target_url, attach_ssrf_route_interceptor
 
 _URL_ADAPTER = TypeAdapter(AnyHttpUrl)
-_SCRIPT_STYLE_RE = re.compile(
-    r"<(?:script|style|noscript)[^>]*>.*?</(?:script|style|noscript)>", re.I | re.S
-)
+_STRIPPED_TAGS: frozenset[str] = frozenset({"script", "style", "noscript"})
+_CANONICAL_SENSITIVE_ALIASES: dict[str, frozenset[str]] = {
+    "desired_salary": frozenset(
+        {
+            "desired_salary",
+            "salary",
+            "salary_expectation",
+            "expected_salary",
+            "compensation",
+            "comp",
+            "desired_compensation",
+            "salary_range",
+        }
+    ),
+    "visa_sponsorship_required": frozenset(
+        {
+            "visa_sponsorship_required",
+            "visa",
+            "visa_sponsorship",
+            "sponsorship",
+            "work_auth",
+            "work_authorization",
+        }
+    ),
+    "notice_period_days": frozenset(
+        {
+            "notice_period_days",
+            "notice_period",
+            "notice",
+        }
+    ),
+    "willingness_to_relocate": frozenset(
+        {
+            "willingness_to_relocate",
+            "relocate",
+            "relocation",
+            "open_to_relocation",
+        }
+    ),
+}
+
+
+def _normalize_field_name(field_name: str) -> str:
+    return field_name.strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def _canonical_sensitive_field(field_name: str) -> str | None:
+    norm = _normalize_field_name(field_name)
+    if not norm:
+        return None
+    for canonical, aliases in _CANONICAL_SENSITIVE_ALIASES.items():
+        if norm == canonical or norm in aliases:
+            return canonical
+    tokens = {tok for tok in norm.split("_") if tok}
+    if tokens & {"salary", "compensation"}:
+        return "desired_salary"
+    if tokens & {"visa", "sponsorship"} or (
+        "work" in tokens and bool(tokens & {"auth", "authorization"})
+    ):
+        return "visa_sponsorship_required"
+    if "notice" in tokens:
+        return "notice_period_days"
+    if tokens & {"relocate", "relocation"}:
+        return "willingness_to_relocate"
+    return None
+
+
+def _is_sensitive_approved(field_name: str, approved_fields: list[str]) -> bool:
+    canon = _canonical_sensitive_field(field_name)
+    if canon is None:
+        return True
+    approved_raw = {_normalize_field_name(f) for f in approved_fields if f and f.strip()}
+    if not approved_raw:
+        return False
+    if _normalize_field_name(field_name) in approved_raw:
+        return True
+    approved_canonicals = {
+        c for f in approved_raw if (c := _canonical_sensitive_field(f)) is not None
+    }
+    return canon in approved_canonicals
+
+
 _EXPIRED_MARKERS: tuple[str, ...] = (
     "no longer accepting applications",
     "job has expired",
@@ -104,6 +182,7 @@ class SubmitRequest(StrictRpcModel):
     pdf_path: str = Field(min_length=1)
     screening_answers: dict[str, str] = Field(default_factory=dict)
     auto_submit: bool = False
+    approved_sensitive_fields: list[str] = Field(default_factory=list)
 
 
 class SubmitResponse(StrictRpcModel):
@@ -123,23 +202,77 @@ class SubmitResponse(StrictRpcModel):
     confirmation_id: str | None = None
 
 
-class _HiddenStripParser(HTMLParser):
+class _ScriptStyleStripParser(HTMLParser):
+    """Single-pass HTML tokenizer stripping `<script>`, `<style>`, and `<noscript>` blocks."""
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
-        self._parts: list[str] = []
+        self._out: list[str] = []
+        self._skip_stack: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        if tag_l in _STRIPPED_TAGS:
+            self._skip_stack.append(tag_l)
+            return
+        if not self._skip_stack:
+            raw = self.get_starttag_text()
+            if raw is not None:
+                self._out.append(raw)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in _STRIPPED_TAGS:
+            return
+        if not self._skip_stack:
+            raw = self.get_starttag_text()
+            if raw is not None:
+                self._out.append(raw)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_l = tag.lower()
+        if self._skip_stack:
+            if tag_l in self._skip_stack:
+                idx = len(self._skip_stack) - 1 - self._skip_stack[::-1].index(tag_l)
+                del self._skip_stack[idx:]
+            return
+        self._out.append(f"</{tag}>")
 
     def handle_data(self, data: str) -> None:
-        self._parts.append(data)
+        if not self._skip_stack:
+            self._out.append(data)
 
-    def get_text(self) -> str:
-        return " ".join(" ".join(self._parts).split())
+    def handle_entityref(self, name: str) -> None:
+        if not self._skip_stack:
+            self._out.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        if not self._skip_stack:
+            self._out.append(f"&#{name};")
+
+    def handle_comment(self, data: str) -> None:
+        if not self._skip_stack:
+            self._out.append(f"<!--{data}-->")
+
+    def handle_decl(self, decl: str) -> None:
+        if not self._skip_stack:
+            self._out.append(f"<!{decl}>")
+
+    def handle_pi(self, data: str) -> None:
+        if not self._skip_stack:
+            self._out.append(f"<?{data}>")
+
+    def get_html(self) -> str:
+        return "".join(self._out).strip()
 
 
 def sanitize_rendered_html(raw_html: str) -> str:
-    """Strip script/style blocks from rendered HTML while preserving structure."""
+    """Strip script/style/noscript blocks from rendered HTML in a single pass."""
     if not raw_html:
         return ""
-    return _SCRIPT_STYLE_RE.sub("", raw_html).strip()
+    parser = _ScriptStyleStripParser()
+    parser.feed(raw_html)
+    parser.close()
+    return parser.get_html()
 
 
 def resolve_artifact_path(raw_path: str, *, artifacts_dir: Path | None = None) -> Path:
@@ -159,17 +292,49 @@ def _build_handoff_url(job_id: UUID) -> str:
     return f"{base}/leads/{job_id}/handoff"
 
 
+async def _close_browser_resources(
+    context: Any,
+    browser: Any,
+    pw: Any,
+    *,
+    stage: str,
+) -> None:
+    """Independently close context, browser, and Playwright driver without masking errors."""
+    for name, obj, method in (
+        ("context", context, "close"),
+        ("browser", browser, "close"),
+        ("playwright", pw, "stop"),
+    ):
+        if obj is not None and hasattr(obj, method):
+            try:
+                await getattr(obj, method)()
+            except Exception as exc:
+                _log_event(
+                    logging.WARNING,
+                    "browser_cleanup_failed",
+                    stage=stage,
+                    resource=name,
+                    error=type(exc).__name__,
+                )
+
+
 async def _default_browser_context(app: FastAPI) -> tuple[Any, Any, Any]:
     """Launch an isolated Chromium context if no test backend is injected."""
     from playwright.async_api import async_playwright
 
     pw = await async_playwright().start()
-    browser = await pw.chromium.launch(
-        headless=True,
-        args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
-    )
-    context = await browser.new_context()
-    return pw, browser, context
+    browser = None
+    context = None
+    try:
+        browser = await pw.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+        )
+        context = await browser.new_context()
+        return pw, browser, context
+    except BaseException:
+        await _close_browser_resources(context, browser, pw, stage="browser_startup")
+        raise
 
 
 def create_playwright_app(
@@ -211,7 +376,9 @@ def create_playwright_app(
     @app.post("/rpc/render", response_model=RenderResponse)
     async def rpc_render(payload: RenderRequest) -> RenderResponse:
         target = str(payload.url)
-        allowed, reason = validate_target_url(target, dns_resolver=app.state.dns_resolver)
+        allowed, reason = await async_validate_target_url(
+            target, dns_resolver=app.state.dns_resolver
+        )
         if not allowed:
             _log_event(logging.WARNING, "render_ssrf_blocked", reason=reason)
             return RenderResponse(status="SSRF_BLOCKED")
@@ -234,7 +401,7 @@ def create_playwright_app(
                     target, timeout=payload.timeout_ms, wait_until=payload.wait_until
                 )
                 final_url = str(getattr(page, "url", target) or target)
-                final_allowed, final_reason = validate_target_url(
+                final_allowed, final_reason = await async_validate_target_url(
                     final_url, dns_resolver=app.state.dns_resolver
                 )
                 if not final_allowed:
@@ -246,9 +413,7 @@ def create_playwright_app(
                 sanitized_html = sanitize_rendered_html(raw_html)
                 final_parsed = _URL_ADAPTER.validate_python(final_url)
 
-                if http_status in {404, 410} or any(
-                    m in sanitized_html.lower() for m in _EXPIRED_MARKERS
-                ):
+                if http_status in {404, 410}:
                     return RenderResponse(
                         status="EXPIRED_OR_404",
                         final_url=final_parsed,
@@ -258,6 +423,20 @@ def create_playwright_app(
                 if detect_bot_block(sanitized_html, http_status=http_status):
                     return RenderResponse(
                         status="BOT_BLOCKED",
+                        final_url=final_parsed,
+                        http_status=http_status,
+                        html_sanitized=sanitized_html,
+                    )
+                if http_status >= 400:
+                    return RenderResponse(
+                        status="FAILED",
+                        final_url=final_parsed,
+                        http_status=http_status,
+                        html_sanitized=sanitized_html,
+                    )
+                if any(m in sanitized_html.lower() for m in _EXPIRED_MARKERS):
+                    return RenderResponse(
+                        status="EXPIRED_OR_404",
                         final_url=final_parsed,
                         http_status=http_status,
                         html_sanitized=sanitized_html,
@@ -273,17 +452,29 @@ def create_playwright_app(
                 _log_event(logging.WARNING, "render_failed", error=type(exc).__name__)
                 return RenderResponse(status="FAILED")
             finally:
-                if context is not None and hasattr(context, "close"):
-                    await context.close()
-                if browser is not None and hasattr(browser, "close"):
-                    await browser.close()
-                if pw is not None and hasattr(pw, "stop"):
-                    await pw.stop()
+                await _close_browser_resources(context, browser, pw, stage="rpc_render")
 
     @app.post("/rpc/submit", response_model=SubmitResponse)
     async def rpc_submit(payload: SubmitRequest) -> SubmitResponse:
+        if payload.auto_submit:
+            unapproved = [
+                key
+                for key in payload.screening_answers
+                if not _is_sensitive_approved(key, payload.approved_sensitive_fields)
+            ]
+            if unapproved:
+                _log_event(
+                    logging.WARNING,
+                    "submit_unapproved_sensitive_field",
+                    job_id=str(payload.job_id),
+                    unapproved_count=len(unapproved),
+                )
+                return SubmitResponse(status="FAILED")
+
         target = str(payload.target_url)
-        allowed, reason = validate_target_url(target, dns_resolver=app.state.dns_resolver)
+        allowed, reason = await async_validate_target_url(
+            target, dns_resolver=app.state.dns_resolver
+        )
         if not allowed:
             _log_event(
                 logging.WARNING,
@@ -324,7 +515,7 @@ def create_playwright_app(
                 page = await context.new_page()
                 response = await page.goto(target, timeout=20000, wait_until="domcontentloaded")
                 final_url = str(getattr(page, "url", target) or target)
-                final_allowed, _ = validate_target_url(
+                final_allowed, _ = await async_validate_target_url(
                     final_url, dns_resolver=app.state.dns_resolver
                 )
                 if not final_allowed:
@@ -377,12 +568,7 @@ def create_playwright_app(
                 )
                 return SubmitResponse(status="FAILED")
             finally:
-                if context is not None and hasattr(context, "close"):
-                    await context.close()
-                if browser is not None and hasattr(browser, "close"):
-                    await browser.close()
-                if pw is not None and hasattr(pw, "stop"):
-                    await pw.stop()
+                await _close_browser_resources(context, browser, pw, stage="rpc_submit")
 
     return app
 

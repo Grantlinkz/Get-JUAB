@@ -77,7 +77,8 @@ class _JobCardHTMLParser(HTMLParser):
         if not self._in_card and is_card_root:
             self._in_card = True
             self._card_depth = 1
-            self._current_href = attr_map.get("data-url", "")
+            raw_data_url = attr_map.get("data-url", "")
+            self._current_href = urljoin(self._base_url, raw_data_url) if raw_data_url else ""
             self._current_title_parts = []
             self._current_company_parts = []
             self._current_desc_parts = []
@@ -205,14 +206,29 @@ class PoliteBoardCrawler:
         self._last_host_fetch: dict[str, float] = {}
         self._host_locks: dict[str, asyncio.Lock] = {}
 
-    async def _fetch_text(self, url: str) -> tuple[int, str]:
+    async def _fetch_once(self, url: str) -> tuple[int, str, str | None]:
         headers = {"User-Agent": self._user_agent}
         if self._external_client is not None:
-            resp = await self._external_client.get(url, headers=headers, timeout=self._timeout)
+            resp = await self._external_client.get(
+                url, headers=headers, timeout=self._timeout, follow_redirects=False
+            )
         else:
-            async with httpx.AsyncClient(timeout=self._timeout, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=self._timeout, follow_redirects=False) as client:
                 resp = await client.get(url, headers=headers)
-        return resp.status_code, resp.text
+        location = (
+            resp.headers.get("location") if resp.status_code in {301, 302, 303, 307, 308} else None
+        )
+        return resp.status_code, resp.text, location
+
+    async def _fetch_text(self, url: str) -> tuple[int, str]:
+        current_url = url
+        for _ in range(10):
+            status_code, text, location = await self._fetch_once(current_url)
+            if location:
+                current_url = urljoin(current_url, location)
+                continue
+            return status_code, text
+        return status_code, text
 
     async def _get_robot_parser(self, url: str) -> RobotFileParser:
         parsed = urlparse(url)
@@ -262,22 +278,36 @@ class PoliteBoardCrawler:
             raise ValueError(f"Unknown board connector: {connector}")
 
         started = time.perf_counter()
-        rp = await self._get_robot_parser(target_url)
-        if not rp.can_fetch(self._user_agent, target_url):
-            elapsed_ms = (time.perf_counter() - started) * 1000.0
-            self._health.record_fetch(connector, status="robots_blocked", latency_ms=elapsed_ms)
-            logger.info(
-                "crawler_robots_disallowed",
-                connector=connector,
-                stage="ingestion_tier_a",
-            )
-            return []
-
-        host = urlparse(target_url).netloc.lower()
-        await self._respect_rate_limit(host, rp)
-
+        current_url = target_url
+        status_code = 0
+        html_text = ""
         try:
-            status_code, html_text = await self._fetch_text(target_url)
+            for _ in range(10):
+                rp = await self._get_robot_parser(current_url)
+                if not rp.can_fetch(self._user_agent, current_url):
+                    elapsed_ms = (time.perf_counter() - started) * 1000.0
+                    self._health.record_fetch(
+                        connector, status="robots_blocked", latency_ms=elapsed_ms
+                    )
+                    logger.info(
+                        "crawler_robots_disallowed",
+                        connector=connector,
+                        stage="ingestion_tier_a",
+                    )
+                    return []
+
+                host = urlparse(current_url).netloc.lower()
+                await self._respect_rate_limit(host, rp)
+                status_code, html_text, next_location = await self._fetch_once(current_url)
+                if next_location:
+                    current_url = urljoin(current_url, next_location)
+                    continue
+                break
+            else:
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                self._health.record_fetch(connector, status="http_error", latency_ms=elapsed_ms)
+                return []
+
             if status_code >= 400:
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
                 self._health.record_fetch(connector, status="http_error", latency_ms=elapsed_ms)
@@ -295,17 +325,22 @@ class PoliteBoardCrawler:
 
         jobs = parse_board_html(
             html_text,
-            base_url=target_url,
+            base_url=current_url,
             connector=connector,
             trace_id=trace_id,
         )
 
         if not jobs and _looks_js_heavy(html_text) and self._render_client is not None:
-            rendered = await self._render_client.render_page(target_url)
-            if rendered.status == "OK" and rendered.html_sanitized:
+            rendered = await self._render_client.render_page(current_url)
+            if rendered.status != "OK":
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                self._health.record_fetch(connector, status="http_error", latency_ms=elapsed_ms)
+                return []
+            if rendered.html_sanitized:
+                rendered_base = str(getattr(rendered, "final_url", None) or current_url)
                 jobs = parse_board_html(
                     rendered.html_sanitized,
-                    base_url=target_url,
+                    base_url=rendered_base,
                     connector=connector,
                     trace_id=trace_id,
                 )

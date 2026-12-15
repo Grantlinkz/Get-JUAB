@@ -27,7 +27,7 @@ class BudgetExceededError(RuntimeError):
     def __init__(
         self,
         *,
-        scope: Literal["daily_hard", "monthly_hard", "per_app"],
+        scope: Literal["daily_hard", "monthly_hard", "per_app", "tier_b_soft"],
         spent_usd: float,
         limit_usd: float,
         message: str | None = None,
@@ -122,6 +122,7 @@ class BudgetGovernor:
         status: BudgetStatus,
         *,
         estimated_cost_usd: float,
+        check_tier_b_throttle: bool = False,
     ) -> None:
         if (
             status.monthly_hard_exceeded
@@ -143,6 +144,16 @@ class BudgetGovernor:
                 spent_usd=status.daily_variable_spend_usd,
                 limit_usd=self._settings.BUDGET_DAILY_HARD_USD,
             )
+        if check_tier_b_throttle and (
+            status.tier_b_throttled
+            or (status.daily_variable_spend_usd + estimated_cost_usd)
+            > self._settings.BUDGET_DAILY_SOFT_USD
+        ):
+            raise BudgetExceededError(
+                scope="tier_b_soft",
+                spent_usd=status.daily_variable_spend_usd,
+                limit_usd=self._settings.BUDGET_DAILY_SOFT_USD,
+            )
 
     async def check_cloud_call_allowed(
         self,
@@ -150,10 +161,15 @@ class BudgetGovernor:
         *,
         estimated_cost_usd: float = 0.0,
         now: datetime | None = None,
+        check_tier_b_throttle: bool = False,
     ) -> BudgetStatus:
         """Raise `BudgetExceededError` if daily variable hard cap or monthly cap is reached."""
         status = await self.get_status(session, now=now)
-        self._assert_caps(status, estimated_cost_usd=estimated_cost_usd)
+        self._assert_caps(
+            status,
+            estimated_cost_usd=estimated_cost_usd,
+            check_tier_b_throttle=check_tier_b_throttle,
+        )
         return status
 
     async def reserve_cloud_call(
@@ -165,24 +181,35 @@ class BudgetGovernor:
         model_or_provider: str,
         job_id: UUID | None = None,
         now: datetime | None = None,
+        service: Literal["llm_cloud", "llm_local", "serper", "resend", "vps_fixed"] = "llm_cloud",
+        check_tier_b_throttle: bool = False,
     ) -> UUID | None:
         """Atomically check caps and persist a `reserved` spend row in an independent tx."""
         est_cost = max(0.0, float(estimated_cost_usd))
         ledger_session = self._new_ledger_session(session)
         if ledger_session is None:
-            await self.check_cloud_call_allowed(session, estimated_cost_usd=est_cost, now=now)
+            await self.check_cloud_call_allowed(
+                session,
+                estimated_cost_usd=est_cost,
+                now=now,
+                check_tier_b_throttle=check_tier_b_throttle,
+            )
             return None
 
         spend_id = uuid4()
         async with ledger_session, ledger_session.begin():
             await ledger_session.execute(text("SELECT pg_advisory_xact_lock(748201)"))
             status = await self.get_status(ledger_session, now=now)
-            self._assert_caps(status, estimated_cost_usd=est_cost)
+            self._assert_caps(
+                status,
+                estimated_cost_usd=est_cost,
+                check_tier_b_throttle=check_tier_b_throttle,
+            )
             ledger_session.add(
                 SpendLedgerRow(
                     spend_id=spend_id,
                     job_id=job_id,
-                    service="llm_cloud",
+                    service=service,
                     stage=stage,
                     model_or_provider=model_or_provider,
                     cost_usd=est_cost,
@@ -203,6 +230,7 @@ class BudgetGovernor:
         actual_cost_usd: float | None = None,
         job_id: UUID | None = None,
         route: str = "cloud",
+        service: Literal["llm_cloud", "llm_local", "serper", "resend", "vps_fixed"] = "llm_cloud",
     ) -> None:
         """Settle, flag for reconciliation, or release a budget reservation independently."""
         ledger_session = self._new_ledger_session(session)
@@ -210,7 +238,7 @@ class BudgetGovernor:
             if status == "settled" and actual_cost_usd is not None:
                 await self.record_spend(
                     session,
-                    service="llm_cloud",
+                    service=service,
                     stage=stage,
                     model_or_provider=model_or_provider,
                     cost_usd=actual_cost_usd,

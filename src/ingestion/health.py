@@ -67,6 +67,8 @@ class ConnectorHealthMonitor:
         elif status == "empty" or (status in {"ok", "cache_hit"} and yielded == 0):
             stats.empty_runs_total += 1
             stats.consecutive_empty_runs += 1
+        elif status == "throttled":
+            pass
         else:
             stats.consecutive_empty_runs = 0
 

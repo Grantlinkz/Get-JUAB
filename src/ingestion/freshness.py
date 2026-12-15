@@ -107,7 +107,14 @@ async def check_url_freshness(
     is_inconclusive = resp.status_code >= 400 or (
         _contains_any(body, _SPA_INCONCLUSIVE_MARKERS) and len(body.strip()) < 2000
     )
-    if is_inconclusive and render_client is not None:
+    if is_inconclusive:
+        if render_client is None:
+            return FreshnessResult(
+                status="FAILED",
+                final_url=final_url,
+                http_status=resp.status_code,
+                next_state=JobState.RETRY,
+            )
         rendered = await render_client.render_page(final_url)
         rendered_final = canonicalize_url(str(getattr(rendered, "final_url", None) or final_url))
         rendered_code = getattr(rendered, "http_status", None)
@@ -126,6 +133,13 @@ async def check_url_freshness(
                 next_state=JobState.RETRY,
             )
         if rendered.status == "OK":
+            if rendered_code is not None and int(rendered_code) >= 400:
+                return FreshnessResult(
+                    status="FAILED",
+                    final_url=rendered_final,
+                    http_status=rendered_code,
+                    next_state=JobState.RETRY,
+                )
             html_clean = rendered.html_sanitized or ""
             if _contains_any(html_clean, _CLOSED_MARKERS):
                 return FreshnessResult(

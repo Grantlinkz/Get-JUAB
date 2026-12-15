@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID, uuid4
@@ -13,9 +14,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.core.config import Settings, get_settings
-from src.core.db import AppliedLedgerRow, JobRow
+from src.core.db import JobRow
 from src.core.logging import get_logger
 from src.core.schemas.domain import JobState, StrictModel
+from src.execution.screening_guard import is_sensitive_field, is_sensitive_field_approved
 from src.queue.state_machine import retry_or_fail_job, transition_job_state
 
 logger = get_logger(__name__)
@@ -124,8 +126,30 @@ class AtsRpcClient:
         *,
         job_id: UUID,
         reason: str,
+        attempt_lease_owner: str,
     ) -> AtsSubmissionOutcome:
         async with session_factory() as session, session.begin():
+            job = (
+                await session.execute(
+                    select(JobRow).where(JobRow.job_id == job_id).with_for_update()
+                )
+            ).scalar_one_or_none()
+            if job is None:
+                raise ValueError(f"Job {job_id} not found")
+            if job.state != JobState.SUBMITTING.value or job.lease_owner != attempt_lease_owner:
+                current_state = JobState(job.state)
+                logger.warning(
+                    "ats_rpc_interrupt_attempt_ownership_lost",
+                    job_id=str(job_id),
+                    current_state=current_state.value,
+                    reason=reason,
+                    stage="ats_rpc_submit",
+                )
+                return AtsSubmissionOutcome(
+                    job_id=job_id,
+                    rpc_status="INTERRUPTED",
+                    job_state=current_state,
+                )
             await transition_job_state(
                 session,
                 job_id,
@@ -156,12 +180,27 @@ class AtsRpcClient:
         pdf_path: str,
         screening_answers: dict[str, str],
         auto_submit: bool = False,
+        approved_sensitive_fields: Collection[str] | None = None,
         lease_owner: str = "juab-core-ats-rpc",
         max_retries: int = 3,
     ) -> AtsSubmissionOutcome:
         """Persist `SUBMITTING`, call `POST /rpc/submit`, and reconcile PostgreSQL state."""
-        now = datetime.now(UTC)
-        lease_expires = now + timedelta(seconds=max(60, int(self._timeout) + 30))
+        approved_list = sorted(
+            {f.strip() for f in (approved_sensitive_fields or ()) if f and f.strip()}
+        )
+        if auto_submit:
+            unapproved = [
+                key
+                for key in screening_answers
+                if is_sensitive_field(key) and not is_sensitive_field_approved(key, approved_list)
+            ]
+            if unapproved:
+                raise ValueError(
+                    "Unapproved sensitive screening answers cannot be auto-submitted: "
+                    + ", ".join(sorted(unapproved))
+                )
+
+        attempt_lease_owner = f"{lease_owner}:{uuid4().hex[:12]}"
 
         # 1. Commit SUBMITTING + lease BEFORE external RPC dispatch (crash-recoverability invariant).
         async with session_factory() as session, session.begin():
@@ -172,7 +211,13 @@ class AtsRpcClient:
             ).scalar_one_or_none()
             if job is None:
                 raise ValueError(f"Job {job_id} not found")
-            job.lease_owner = lease_owner
+            if job.state == JobState.SUBMITTING.value:
+                raise ValueError(
+                    f"Job {job_id} already has an active or unreconciled SUBMITTING attempt"
+                )
+            now = datetime.now(UTC)
+            lease_expires = now + timedelta(seconds=max(60, int(self._timeout) + 30))
+            job.lease_owner = attempt_lease_owner
             job.lease_expires_at = lease_expires
             await transition_job_state(
                 session,
@@ -194,6 +239,7 @@ class AtsRpcClient:
                     "pdf_path": pdf_path,
                     "screening_answers": screening_answers,
                     "auto_submit": auto_submit,
+                    "approved_sensitive_fields": approved_list,
                 },
             )
             resp.raise_for_status()
@@ -203,12 +249,14 @@ class AtsRpcClient:
                 session_factory,
                 job_id=job_id,
                 reason=type(exc).__name__,
+                attempt_lease_owner=attempt_lease_owner,
             )
         except asyncio.CancelledError:
             await self._mark_submit_unknown(
                 session_factory,
                 job_id=job_id,
                 reason="CancelledError",
+                attempt_lease_owner=attempt_lease_owner,
             )
             raise
 
@@ -221,14 +269,41 @@ class AtsRpcClient:
                 )
             ).scalar_one()
 
+            if job.state != JobState.SUBMITTING.value or job.lease_owner != attempt_lease_owner:
+                current_state = JobState(job.state)
+                logger.warning(
+                    "ats_rpc_attempt_ownership_lost",
+                    job_id=str(job_id),
+                    current_state=current_state.value,
+                    rpc_status=rpc_result.status,
+                    stage="ats_rpc_submit",
+                )
+                return AtsSubmissionOutcome(
+                    job_id=job_id,
+                    rpc_status=rpc_result.status,
+                    job_state=current_state,
+                    handoff_url=rpc_result.handoff_url,
+                    missing_question=rpc_result.missing_question,
+                    confirmation_id=rpc_result.confirmation_id,
+                    confirmation_screenshot_path=rpc_result.confirmation_screenshot_path,
+                    ledger_written=False,
+                )
+
             if rpc_result.status == "SUBMITTED":
-                if not auto_submit:
-                    # Safety guard: never accept SUBMITTED when auto_submit=False.
+                has_confirmation = bool(
+                    rpc_result.confirmation_id and rpc_result.confirmation_id.strip()
+                )
+                if not auto_submit or not has_confirmation:
+                    # Safety guard: auto_submit authorizes the attempt; require positive ATS evidence.
                     await transition_job_state(
                         session,
                         job_id,
                         JobState.SUBMIT_UNKNOWN,
-                        stage="ats_rpc_auto_submit_guard",
+                        stage=(
+                            "ats_rpc_missing_confirmation"
+                            if auto_submit
+                            else "ats_rpc_auto_submit_guard"
+                        ),
                         clear_lease=True,
                         channel="playwright_ats",
                     )
@@ -241,23 +316,6 @@ class AtsRpcClient:
                         stage="ats_rpc_submitted",
                         clear_lease=True,
                         channel="playwright_ats",
-                    )
-                    applied_at = datetime.now(UTC)
-                    expires_at = None if job.ats_req_id else applied_at + timedelta(days=90)
-                    session.add(
-                        AppliedLedgerRow(
-                            ledger_id=uuid4(),
-                            job_id=job.job_id,
-                            ats_req_id=job.ats_req_id,
-                            employer_entity=job.employer_entity,
-                            canonical_url=job.canonical_url,
-                            role_title=job.role_title,
-                            email_company_title_key=None,
-                            channel="playwright_ats",
-                            applied_at=applied_at,
-                            expires_at=expires_at,
-                            description_embedding=job.description_embedding,
-                        )
                     )
                     ledger_written = True
                     final_state = JobState.SUBMITTED

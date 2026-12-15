@@ -156,7 +156,7 @@ async def process_resend_webhook_event(
                 )
             ).scalar_one_or_none()
             if outbox is not None:
-                if outbox.status != "CONFIRMED":
+                if outbox.status not in {"CONFIRMED", "BOUNCED"}:
                     outbox.status = "SENT"
                 outbox.sent_at = outbox.sent_at or now
                 outbox.updated_at = now

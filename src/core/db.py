@@ -240,6 +240,7 @@ class TailoringAuditRow(Base):
     bullet_id: Mapped[str] = mapped_column(String(128), nullable=False)
     original_text: Mapped[str] = mapped_column(Text, nullable=False)
     tailored_text: Mapped[str] = mapped_column(Text, nullable=False)
+    rejected_claim_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     entailment_verdict: Mapped[str] = mapped_column(String(32), nullable=False)
     numeric_check_passed: Mapped[bool] = mapped_column(Boolean, nullable=False)
     relevance_score: Mapped[float] = mapped_column(Double, nullable=False)

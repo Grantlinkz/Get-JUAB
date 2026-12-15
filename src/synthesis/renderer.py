@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,7 @@ logger = get_logger(__name__)
 _DEFAULT_TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 _DEFAULT_TEMPLATE_NAME = "resume.html.j2"
 _WEASYPRINT_SEMAPHORE = asyncio.Semaphore(1)
+_WEASYPRINT_THREAD_LOCK = threading.Lock()
 
 
 class PostTrimBullet(StrictModel):
@@ -128,6 +130,7 @@ class ResumeSynthesizer:
         max_pages: int = 2,
         min_recent_bullets: int = 2,
         semaphore: asyncio.Semaphore | None = None,
+        render_lock: threading.Lock | None = None,
     ) -> None:
         if max_pages < 1:
             raise ValueError("max_pages must be >= 1")
@@ -139,6 +142,7 @@ class ResumeSynthesizer:
         self._max_pages = max_pages
         self._min_recent_bullets = min_recent_bullets
         self._semaphore = semaphore or _WEASYPRINT_SEMAPHORE
+        self._render_lock = render_lock or _WEASYPRINT_THREAD_LOCK
         self._jinja_env = Environment(
             loader=FileSystemLoader(str(self._templates_dir)),
             autoescape=select_autoescape(enabled_extensions=("html", "j2")),
@@ -256,11 +260,15 @@ class ResumeSynthesizer:
         trimmed_ids: list[str] = []
         floor_reached = False
 
+        def _render_sync(rendered_html: str) -> RenderedPDF:
+            with self._render_lock:
+                return self._pdf_renderer.render_pdf(rendered_html)
+
         async with self._semaphore:
             while True:
                 payload = self._to_payload(resume, working_roles)
                 html = self.render_html(payload)
-                rendered = await asyncio.to_thread(self._pdf_renderer.render_pdf, html)
+                rendered = await asyncio.to_thread(_render_sync, html)
                 if rendered.page_count <= self._max_pages:
                     break
 

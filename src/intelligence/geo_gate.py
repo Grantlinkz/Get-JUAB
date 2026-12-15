@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from bisect import bisect_right
+from bisect import bisect_left
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -147,12 +147,10 @@ class IsotonicCalibrator:
     def predict(self, score: float) -> float:
         """Map a raw score in `[0, 1]` to its calibrated probability."""
         clamped = max(0.0, min(1.0, float(score)))
-        idx = bisect_right(self._x, clamped)
-        if idx == 0:
-            return self._y[0]
+        idx = bisect_left(self._x, clamped)
         if idx >= len(self._x):
             return self._y[-1]
-        return self._y[idx - 1]
+        return self._y[idx]
 
     def predict_batch(self, scores: Sequence[float]) -> list[float]:
         """Calibrate a sequence of raw scores."""
@@ -369,6 +367,7 @@ class GeoGate:
             {"role": "user", "content": untrusted_block},
         ]
 
+        llm_cost_usd = 0.0
         try:
             llm_res = await self._llm_router.call_cloud(
                 session,
@@ -381,6 +380,7 @@ class GeoGate:
                 max_tokens=512,
                 response_format={"type": "json_object"},
             )
+            llm_cost_usd = llm_res.cost_usd
             parsed = _parse_geo_response(llm_res.content)
         except BudgetExceededError:
             logger.warning(
@@ -412,7 +412,7 @@ class GeoGate:
                 evaluation=None,
                 target_state=next_state,
                 raw_confidence=0.0,
-                cost_usd=0.0,
+                cost_usd=llm_cost_usd,
             )
 
         if self._calibrator is not None:

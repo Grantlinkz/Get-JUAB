@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import socket
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 DENIED_HOSTS: frozenset[str] = frozenset(
     {
@@ -127,19 +128,113 @@ def validate_target_url(
     return True, None
 
 
+async def async_validate_target_url(
+    url: str,
+    *,
+    dns_resolver: DnsResolver | None = None,
+    dns_timeout_seconds: float = 2.0,
+) -> tuple[bool, str | None]:
+    """Validate URL asynchronously with bounded DNS resolution off the event loop."""
+    parsed = urlparse(url.strip())
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False, "disallowed_scheme"
+
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if is_hostname_denied(hostname):
+        return False, "denied_host"
+
+    try:
+        ipaddress.ip_address(hostname)
+        is_literal_ip = True
+    except ValueError:
+        is_literal_ip = False
+
+    if is_literal_ip:
+        if is_ip_blocked(hostname):
+            return False, "blocked_ip_cidr"
+        return True, None
+
+    resolver = dns_resolver or _default_dns_resolver
+    try:
+        resolved_ips = await asyncio.wait_for(
+            asyncio.to_thread(resolver, hostname),
+            timeout=dns_timeout_seconds,
+        )
+    except TimeoutError:
+        return False, "dns_timeout"
+    except OSError:
+        return False, "dns_resolution_failed"
+
+    if not resolved_ips:
+        return False, "dns_empty"
+
+    for ip_str in resolved_ips:
+        if is_ip_blocked(ip_str):
+            return False, "blocked_resolved_ip"
+
+    return True, None
+
+
 async def attach_ssrf_route_interceptor(
     context: Any,
     *,
     dns_resolver: DnsResolver | None = None,
+    dns_timeout_seconds: float = 2.0,
 ) -> None:
-    """Attach Playwright `context.route('**/*', ...)` blocking subresources to denied targets."""
+    """Attach Playwright `context.route('**/*', ...)` validating every hop before connection."""
 
     async def _route_handler(route: Any) -> None:
         req_url = str(route.request.url)
-        allowed, _reason = validate_target_url(req_url, dns_resolver=dns_resolver)
+        allowed, _reason = await async_validate_target_url(
+            req_url,
+            dns_resolver=dns_resolver,
+            dns_timeout_seconds=dns_timeout_seconds,
+        )
         if not allowed:
             await route.abort("accessdenied")
             return
-        await route.continue_()
+
+        if not hasattr(route, "fetch") or not hasattr(route, "fulfill"):
+            await route.continue_()
+            return
+
+        current_url = req_url
+        method = str(getattr(route.request, "method", "GET") or "GET")
+        raw_headers = dict(getattr(route.request, "headers", {}) or {})
+        headers = {k: v for k, v in raw_headers.items() if k.lower() != "host"}
+        post_data = getattr(route.request, "post_data_buffer", None)
+
+        response = None
+        for _ in range(10):
+            response = await route.fetch(
+                url=current_url,
+                method=method,
+                headers=headers,
+                post_data=post_data,
+                max_redirects=0,
+            )
+            status = int(response.status)
+            if status in {301, 302, 303, 307, 308}:
+                location = response.headers.get("location")
+                if not location:
+                    break
+                next_url = urljoin(current_url, location)
+                hop_allowed, _hop_reason = await async_validate_target_url(
+                    next_url,
+                    dns_resolver=dns_resolver,
+                    dns_timeout_seconds=dns_timeout_seconds,
+                )
+                if not hop_allowed:
+                    await route.abort("accessdenied")
+                    return
+                if status == 303 or (status in {301, 302} and method.upper() == "POST"):
+                    method = "GET"
+                    post_data = None
+                current_url = next_url
+                continue
+            await route.fulfill(response=response)
+            return
+
+        await route.abort("failed")
 
     await context.route("**/*", _route_handler)

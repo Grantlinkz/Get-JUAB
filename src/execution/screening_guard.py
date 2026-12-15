@@ -2,26 +2,104 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Literal
 
 from src.core.schemas.fixtures import CandidateFacts
 
-SENSITIVE_FIELD_TOKENS: tuple[str, ...] = (
-    "comp",
-    "salary",
-    "visa",
-    "sponsorship",
-    "work_auth",
-    "notice",
-    "relocat",
-)
+CANONICAL_SENSITIVE_ALIASES: dict[str, frozenset[str]] = {
+    "desired_salary": frozenset(
+        {
+            "desired_salary",
+            "salary",
+            "salary_expectation",
+            "expected_salary",
+            "compensation",
+            "comp",
+            "desired_compensation",
+            "salary_range",
+        }
+    ),
+    "visa_sponsorship_required": frozenset(
+        {
+            "visa_sponsorship_required",
+            "visa",
+            "visa_sponsorship",
+            "sponsorship",
+            "work_auth",
+            "work_authorization",
+        }
+    ),
+    "notice_period_days": frozenset(
+        {
+            "notice_period_days",
+            "notice_period",
+            "notice",
+        }
+    ),
+    "willingness_to_relocate": frozenset(
+        {
+            "willingness_to_relocate",
+            "relocate",
+            "relocation",
+            "open_to_relocation",
+        }
+    ),
+}
+
+
+def _normalize_field_name(field_name: str) -> str:
+    return field_name.strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def canonical_sensitive_field(field_name: str) -> str | None:
+    """Map a normalized field name or explicit alias to its canonical sensitive identity."""
+    norm = _normalize_field_name(field_name)
+    if not norm:
+        return None
+    for canonical, aliases in CANONICAL_SENSITIVE_ALIASES.items():
+        if norm == canonical or norm in aliases:
+            return canonical
+    tokens = {tok for tok in norm.split("_") if tok}
+    if tokens & {"salary", "compensation"}:
+        return "desired_salary"
+    if tokens & {"visa", "sponsorship"} or (
+        "work" in tokens and bool(tokens & {"auth", "authorization"})
+    ):
+        return "visa_sponsorship_required"
+    if "notice" in tokens:
+        return "notice_period_days"
+    if tokens & {"relocate", "relocation"}:
+        return "willingness_to_relocate"
+    return None
 
 
 def is_sensitive_field(field_name: str) -> bool:
     """Return True if a screening field touches comp, visa, notice, or relocation."""
-    lowered = field_name.strip().lower()
-    return any(tok in lowered for tok in SENSITIVE_FIELD_TOKENS)
+    return canonical_sensitive_field(field_name) is not None
+
+
+def is_sensitive_field_approved(
+    field_name: str,
+    approved_fields: Collection[str] | None,
+) -> bool:
+    """Return True if `field_name` is explicitly approved by canonical identity or alias."""
+    if not approved_fields:
+        return False
+    approved_raw = {_normalize_field_name(f) for f in approved_fields if f and f.strip()}
+    if not approved_raw:
+        return False
+    field_norm = _normalize_field_name(field_name)
+    if field_norm in approved_raw:
+        return True
+    canon = canonical_sensitive_field(field_norm)
+    if canon is None:
+        return False
+    approved_canonicals = {
+        c for f in approved_raw if (c := canonical_sensitive_field(f)) is not None
+    }
+    return canon in approved_canonicals
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,20 +143,23 @@ class ScreeningGuard:
     ) -> dict[str, str]:
         sens = self._facts.human_gated_sensitive_fields
         values: dict[str, str] = {}
-        approved_lower = {f.strip().lower() for f in approved_fields}
-
-        if any(tok in approved_lower for tok in ("comp", "salary", "desired_salary")):
+        approved_canonicals = {
+            c
+            for f in approved_fields
+            if f and f.strip() and (c := canonical_sensitive_field(f)) is not None
+        }
+        if "desired_salary" in approved_canonicals:
             sal = sens.desired_salary_range
             values["desired_salary"] = (
                 f"{sal.currency_preference} {sal.usd_annual_min}-{sal.usd_annual_max}"
                 if sal.currency_preference == "USD"
                 else f"{sal.ngn_annual_min}-{sal.ngn_annual_max} NGN"
             )
-        if any(tok in approved_lower for tok in ("visa", "sponsorship", "work_auth")):
+        if "visa_sponsorship_required" in approved_canonicals:
             values["visa_sponsorship_required"] = "Yes" if sens.visa_sponsorship_required else "No"
-        if any(tok in approved_lower for tok in ("notice", "notice_period")):
+        if "notice_period_days" in approved_canonicals:
             values["notice_period_days"] = str(sens.notice_period.days)
-        if any(tok in approved_lower for tok in ("relocat", "relocation")):
+        if "willingness_to_relocate" in approved_canonicals:
             rel = sens.willingness_to_relocate
             values["willing_to_relocate"] = (
                 "Yes (with sponsorship)"
@@ -96,7 +177,11 @@ class ScreeningGuard:
         auto_submit: bool = False,
     ) -> ScreeningDecision:
         """Merge answers and enforce human approval for sensitive fields and missing questions."""
-        approved = {f.strip().lower() for f in (approved_sensitive_fields or set())}
+        approved = {
+            _normalize_field_name(f)
+            for f in (approved_sensitive_fields or set())
+            if f and f.strip()
+        }
         merged = self._base_low_stakes_answers()
         merged.update(self._facts.custom_screening_answers)
         if ephemeral_answers:
@@ -107,21 +192,17 @@ class ScreeningGuard:
         required = list(required_questions or [])
         unapproved_sensitive: list[str] = []
         for q in required:
-            if is_sensitive_field(q):
-                q_l = q.strip().lower()
-                if q_l not in approved and not any(a in q_l or q_l in a for a in approved):
-                    unapproved_sensitive.append(q)
+            if is_sensitive_field(q) and not is_sensitive_field_approved(q, approved):
+                unapproved_sensitive.append(q)
 
         # Also block auto_submit if any ephemeral/custom answer key is sensitive and unapproved.
         for key in list(merged.keys()):
-            if is_sensitive_field(key):
-                k_l = key.strip().lower()
-                if (
-                    k_l not in approved
-                    and not any(a in k_l or k_l in a for a in approved)
-                    and key not in unapproved_sensitive
-                ):
-                    unapproved_sensitive.append(key)
+            if (
+                is_sensitive_field(key)
+                and not is_sensitive_field_approved(key, approved)
+                and key not in unapproved_sensitive
+            ):
+                unapproved_sensitive.append(key)
 
         if unapproved_sensitive and auto_submit:
             return ScreeningDecision(

@@ -246,7 +246,8 @@ async def _run_affinda_spotcheck(
     score = score_extracted_text(parser_name="affinda", extracted_text=raw_text, payload=payload)
     return {
         "status": "completed",
-        "document_count": len(manifest_ids),
+        "document_count": 1,
+        "manifest_count": len(manifest_ids),
         "sample_accuracy": round(score.accuracy, 4),
     }
 
@@ -306,9 +307,10 @@ async def run_ats_parse_benchmark(
     )
 
     min_accuracy = min(pdfminer_res.accuracy, pymupdf_res.accuracy)
-    gate_passed = (
+    checks_passed = (
         1 <= synthesized.page_count <= 2 and min_accuracy >= 0.95 and not synthesized.floor_reached
     )
+    gate_passed = renderer_mode == "weasyprint" and checks_passed
 
     return {
         "renderer_mode": renderer_mode,
@@ -321,6 +323,7 @@ async def run_ats_parse_benchmark(
         "pymupdf_accuracy": round(pymupdf_res.accuracy, 4),
         "pymupdf_missing": list(pymupdf_res.missing_fields),
         "affinda_spotcheck": affinda_result,
+        "fallback_checks_passed": checks_passed if renderer_mode != "weasyprint" else None,
         "gate_passed": gate_passed,
     }
 

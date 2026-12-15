@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from email.parser import BytesHeaderParser
 
 import aioimaplib
 from sqlalchemy import select
@@ -225,11 +226,16 @@ class AsyncImapListener:
                     continue
 
                 raw_str = bytes(raw_bytes)
-                # Coordinate with ATS reply reconciliation: never consume an ATS reply.
-                if known_outbox_ids and any(
-                    mid.encode("utf-8", errors="ignore") in raw_str for mid in known_outbox_ids
-                ):
-                    continue
+                # Coordinate with ATS reply reconciliation: check top-level reply headers only.
+                if known_outbox_ids:
+                    msg_headers = BytesHeaderParser().parsebytes(raw_str)
+                    reply_header_text = " ".join(
+                        str(val)
+                        for header_name in ("In-Reply-To", "References")
+                        for val in msg_headers.get_all(header_name, ())
+                    )
+                    if any(mid in reply_header_text for mid in known_outbox_ids):
+                        continue
 
                 specs = parse_forwarded_job_email(raw_str, health_monitor=health_monitor)
                 extracted.extend(specs)
@@ -239,5 +245,7 @@ class AsyncImapListener:
                 await client.logout()
             except Exception as exc:
                 logger.debug("imap_logout_ignored", error=type(exc).__name__)
+            finally:
+                self._close_client_transport(client)
 
         return extracted

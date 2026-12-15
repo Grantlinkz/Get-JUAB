@@ -111,11 +111,22 @@ class NumericClaim:
     metric_tokens: frozenset[str] = frozenset()
 
 
+_METRIC_SYNONYMS: dict[str, str] = {
+    "client": "customer",
+    "subscriber": "user",
+    "req": "request",
+    "query": "request",
+    "microservice": "service",
+    "engineer": "developer",
+    "dev": "developer",
+}
+
+
 def _normalize_metric_token(word: str) -> str:
     w = word.lower()
     if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
-        return w[:-1]
-    return w
+        w = w[:-1]
+    return _METRIC_SYNONYMS.get(w, w)
 
 
 def _extract_metric_tokens(text: str, start: int, end: int) -> frozenset[str]:

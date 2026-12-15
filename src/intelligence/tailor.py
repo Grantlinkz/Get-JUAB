@@ -371,6 +371,11 @@ class ResumeTailor:
             )
             now = datetime.now(UTC)
             for diff, audit in zip(diffs, audits, strict=True):
+                is_rejected = (
+                    diff.bullet_id in fallback_ids
+                    or audit.verdict != "ENTAILED"
+                    or not audit.numeric_check_passed
+                )
                 session.add(
                     TailoringAuditRow(
                         audit_id=uuid4(),
@@ -378,6 +383,7 @@ class ResumeTailor:
                         bullet_id=diff.bullet_id,
                         original_text=diff.original_text,
                         tailored_text=diff.tailored_text,
+                        rejected_claim_text=audit.claim_text if is_rejected else None,
                         entailment_verdict=audit.verdict,
                         numeric_check_passed=audit.numeric_check_passed,
                         relevance_score=diff.relevance_score,

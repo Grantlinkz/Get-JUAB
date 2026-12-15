@@ -25,6 +25,14 @@ _URL_RE = re.compile(r"https?://[^\s<>\"'\)\]]+", re.IGNORECASE)
 _SUBJECT_PREFIX_RE = re.compile(r"^(?:(?:fwd?|re)\s*:\s*|\[juab-lead\]\s*)+", re.IGNORECASE)
 
 
+def _decode_mime_bytes(raw_payload: bytes, charset: str | None) -> str:
+    effective_charset = charset or "utf-8"
+    try:
+        return raw_payload.decode(effective_charset, errors="replace")
+    except LookupError:
+        return raw_payload.decode("utf-8", errors="replace")
+
+
 def _extract_body_and_attachments(msg: Message) -> tuple[str, list[str]]:
     text_parts: list[str] = []
     html_parts: list[str] = []
@@ -40,8 +48,7 @@ def _extract_body_and_attachments(msg: Message) -> tuple[str, list[str]]:
             if not isinstance(raw_payload, bytes):
                 continue
 
-            charset = part.get_content_charset() or "utf-8"
-            decoded = raw_payload.decode(charset, errors="replace")
+            decoded = _decode_mime_bytes(raw_payload, part.get_content_charset())
 
             if disposition == "attachment":
                 if ctype in {"text/plain", "text/html", "message/rfc822"}:
@@ -53,8 +60,7 @@ def _extract_body_and_attachments(msg: Message) -> tuple[str, list[str]]:
     else:
         raw_payload = msg.get_payload(decode=True)
         if isinstance(raw_payload, bytes):
-            charset = msg.get_content_charset() or "utf-8"
-            decoded = raw_payload.decode(charset, errors="replace")
+            decoded = _decode_mime_bytes(raw_payload, msg.get_content_charset())
             if (msg.get_content_type() or "").lower() == "text/html":
                 html_parts.append(decoded)
             else:
