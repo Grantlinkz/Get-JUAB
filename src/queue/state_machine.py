@@ -267,7 +267,7 @@ async def transition_job_state(
     if next_retry_at is not None or target_state != JobState.RETRY:
         job.next_retry_at = next_retry_at
 
-    if target_state == JobState.SUBMITTED:
+    if target_state in {JobState.SUBMITTED, JobState.CONFIRMED}:
         await _ensure_applied_ledger_entry(session, job, applied_at=now)
 
     await session.flush()

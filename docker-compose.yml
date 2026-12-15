@@ -59,6 +59,7 @@ services:
     mem_limit: 384m
     environment:
       NEXT_PUBLIC_API_BASE_URL: http://${TAILSCALE_BIND_HOST:-127.0.0.1}:8000
+      INTERNAL_API_BASE_URL: http://juab-core:8000
     depends_on:
       - juab-core
     ports:

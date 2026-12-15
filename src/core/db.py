@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from typing import Any
 from uuid import UUID, uuid4
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     Double,
     ForeignKey,
@@ -20,6 +22,7 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -75,6 +78,18 @@ class JobRow(Base):
     human_reject_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     channel: Mapped[str | None] = mapped_column(String(32), nullable=True)
     recipient_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    archetype: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    geo_evaluation: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    pdf_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pdf_page_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ats_parse_accuracy: Mapped[float | None] = mapped_column(Double, nullable=True)
+    approve_sensitive_fields: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    dwell_seconds: Mapped[float | None] = mapped_column(Double, nullable=True)
+    screening_answers_override: Mapped[dict[str, str] | None] = mapped_column(JSONB, nullable=True)
+    missing_question: Mapped[str | None] = mapped_column(Text, nullable=True)
+    handoff_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    confirmation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    reconcile_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     trace_id: Mapped[str] = mapped_column(String(128), nullable=False)
     discovered_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
@@ -98,6 +113,7 @@ class JobRow(Base):
         Index("ix_jobs_canonical_url", "canonical_url"),
         Index("ix_jobs_ats_req_id", "ats_req_id"),
         Index("ix_jobs_content_hash", "content_hash"),
+        Index("ix_jobs_archetype", "archetype"),
         Index(
             "ix_jobs_dedup_composite",
             "employer_entity",
@@ -283,6 +299,33 @@ class SerperCacheRow(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     __table_args__ = (Index("ix_serper_cache_expires_at", "expires_at"),)
+
+
+class TelegramInterruptLogRow(Base):
+    """Durable daily interrupt log keyed by Africa/Lagos (UTC+1) date for <= 12/day cap."""
+
+    __tablename__ = "telegram_interrupt_log"
+
+    interrupt_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), primary_key=True, default=uuid4
+    )
+    lagos_date: Mapped[date] = mapped_column(Date, nullable=False)
+    job_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("jobs.job_id", ondelete="SET NULL"), nullable=True
+    )
+    priority: Mapped[str] = mapped_column(String(32), nullable=False)
+    message_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    sent_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "priority IN ('high', 'digest')",
+            name="ck_telegram_interrupt_priority",
+        ),
+        Index("ix_telegram_interrupt_log_lagos_date", "lagos_date"),
+    )
 
 
 @dataclass(frozen=True, slots=True)

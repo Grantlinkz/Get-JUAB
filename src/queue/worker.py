@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 import asyncpg
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.core.db import JobRow
 from src.core.logging import get_logger
 from src.core.schemas.domain import JobState
+from src.queue.state_machine import transition_job_state
 
 logger = get_logger(__name__)
 
@@ -131,10 +133,16 @@ class LeaseWorker:
         """Stop claiming and wait up to `timeout_seconds` for in-flight tasks."""
         self.stop()
         if self._active_tasks:
-            await asyncio.wait(self._active_tasks, timeout=timeout_seconds)
+            _, pending = await asyncio.wait(list(self._active_tasks), timeout=timeout_seconds)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
     async def run_once(self) -> int:
-        """Claim one batch of jobs and execute the handler for each."""
+        """Claim one batch of jobs and execute each handler as a tracked active task."""
+        if self._stop_event.is_set():
+            return 0
         self._wake_event.clear()
         async with self._session_factory() as session, session.begin():
             jobs = await claim_jobs(
@@ -144,8 +152,19 @@ class LeaseWorker:
                 lease_seconds=self._lease_seconds,
                 batch_size=self._batch_size,
             )
+        if not jobs:
+            return 0
+
+        async def _run_job(target: JobRow) -> None:
+            await self._handler(target)
+
+        batch_tasks: list[asyncio.Task[None]] = []
         for job in jobs:
-            await self._handler(job)
+            task: asyncio.Task[None] = asyncio.create_task(_run_job(job))
+            self._active_tasks.add(task)
+            task.add_done_callback(self._active_tasks.discard)
+            batch_tasks.append(task)
+        await asyncio.gather(*batch_tasks, return_exceptions=True)
         return len(jobs)
 
     async def run(self) -> None:
@@ -190,3 +209,68 @@ class LeaseWorker:
             finally:
                 if conn is not None:
                     await conn.close()
+
+
+class DrainCoordinator:
+    """Coordinates graceful 30s SIGTERM drain and marks uncompleted `SUBMITTING` jobs `SUBMIT_UNKNOWN`."""
+
+    def __init__(
+        self,
+        *,
+        session_factory: async_sessionmaker[AsyncSession],
+        workers: Sequence[LeaseWorker] = (),
+        timeout_seconds: float = 30.0,
+        on_drain_start: Callable[[], None] | None = None,
+    ) -> None:
+        self._session_factory = session_factory
+        self._workers = list(workers)
+        self._timeout_seconds = timeout_seconds
+        self._on_drain_start = on_drain_start
+        self._draining = False
+
+    def register_worker(self, worker: LeaseWorker) -> None:
+        """Register a `LeaseWorker` to be stopped and drained on shutdown."""
+        self._workers.append(worker)
+
+    async def drain(self) -> int:
+        """Execute 4-step graceful drain and return count of jobs marked `SUBMIT_UNKNOWN`."""
+        self._draining = True
+        if self._on_drain_start is not None:
+            self._on_drain_start()
+
+        for worker in self._workers:
+            worker.stop()
+
+        deadline = time.monotonic() + self._timeout_seconds
+        for worker in self._workers:
+            remaining = max(0.1, deadline - time.monotonic())
+            await worker.drain(timeout_seconds=remaining)
+
+        marked_unknown = 0
+        async with self._session_factory() as session, session.begin():
+            submitting_ids = list(
+                (
+                    await session.execute(
+                        select(JobRow.job_id).where(JobRow.state == JobState.SUBMITTING.value)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for job_id in submitting_ids:
+                await transition_job_state(
+                    session,
+                    job_id,
+                    JobState.SUBMIT_UNKNOWN,
+                    stage="sigterm_drain",
+                    clear_lease=True,
+                )
+                marked_unknown += 1
+
+        if marked_unknown:
+            logger.warning(
+                "sigterm_drain_marked_submit_unknown",
+                count=marked_unknown,
+                stage="sigterm_drain",
+            )
+        return marked_unknown

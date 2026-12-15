@@ -1,8 +1,24 @@
-"""Prometheus observability counters and histograms for Get JUAB."""
+"""Prometheus observability counters, gauges, and histograms for Get JUAB."""
 
 from __future__ import annotations
 
-from prometheus_client import Counter
+from collections.abc import Mapping
+
+from prometheus_client import Counter, Gauge, Histogram
+
+from src.core.schemas.domain import JobState
+
+JOBS_STATE_TOTAL = Gauge(
+    "juab_jobs_state_total",
+    "Pipeline funnel counts across all 21 states.",
+    labelnames=("state",),
+)
+
+HUMAN_REVIEW_DWELL_SECONDS = Histogram(
+    "juab_human_review_dwell_seconds",
+    "Human-in-the-loop review latency in seconds (flags < 10s rubber-stamping).",
+    buckets=(1.0, 3.0, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0),
+)
 
 LLM_SPEND_USD_TOTAL = Counter(
     "juab_llm_spend_usd_total",
@@ -27,3 +43,9 @@ CONNECTOR_YIELD_TOTAL = Counter(
     "Tier A/B connector health, errors, and unique-lead yield.",
     labelnames=("connector", "status"),
 )
+
+
+def refresh_jobs_state_metrics(counts: Mapping[str, int]) -> None:
+    """Update `juab_jobs_state_total{state}` across all 21 states."""
+    for state in JobState:
+        JOBS_STATE_TOTAL.labels(state=state.value).set(float(counts.get(state.value, 0)))

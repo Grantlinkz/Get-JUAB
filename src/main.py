@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import signal
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -11,6 +13,7 @@ from uuid import uuid4
 
 import structlog
 from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -23,8 +26,13 @@ from src.core.db import (
     create_session_factory,
 )
 from src.core.logging import bind_log_context, configure_logging, get_logger
+from src.core.metrics import refresh_jobs_state_metrics
 from src.core.schemas.operational import ErrorResponse, HealthResponse, ReadyResponse
+from src.interfaces.leads import router as leads_router
+from src.interfaces.observability import compute_funnel_counts
+from src.interfaces.observability import router as observability_router
 from src.interfaces.webhooks import router as webhooks_router
+from src.queue.worker import DrainCoordinator, LeaseWorker
 
 logger = get_logger(__name__)
 
@@ -47,10 +55,37 @@ def create_app(
         else:
             app.state.session_factory = session_factory
         app.state.draining = False
+
+        workers: list[LeaseWorker] = getattr(app.state, "workers", [])
+        coordinator = DrainCoordinator(
+            session_factory=app.state.session_factory,
+            workers=workers,
+            timeout_seconds=float(cfg.DRAIN_TIMEOUT_SECONDS),
+            on_drain_start=lambda: setattr(app.state, "draining", True),
+        )
+        app.state.drain_coordinator = coordinator
+
+        loop = asyncio.get_running_loop()
+        drain_task: asyncio.Task[int] | None = None
+
+        def _handle_shutdown_signal() -> None:
+            nonlocal drain_task
+            app.state.draining = True
+            if drain_task is None or drain_task.done():
+                drain_task = loop.create_task(coordinator.drain())
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with suppress(NotImplementedError, ValueError, RuntimeError):
+                loop.add_signal_handler(sig, _handle_shutdown_signal)
+
         try:
             yield
         finally:
             app.state.draining = True
+            if drain_task is not None and not drain_task.done():
+                await drain_task
+            else:
+                await coordinator.drain()
             if engine is not None:
                 await engine.dispose()
 
@@ -61,8 +96,20 @@ def create_app(
     )
     app.state.settings = cfg
     app.state.draining = False
+    app.state.workers = []
     if session_factory is not None:
         app.state.session_factory = session_factory
+
+    cors_origins = list(
+        dict.fromkeys([cfg.JUAB_WEB_BASE_URL, "http://127.0.0.1:3000", "http://localhost:3000"])
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
     @app.middleware("http")
     async def trace_id_middleware(
@@ -149,7 +196,14 @@ def create_app(
         return JSONResponse(status_code=code, content=payload.model_dump(mode="json"))
 
     @app.get("/metrics")
-    async def get_metrics() -> Response:
+    async def get_metrics(request: Request) -> Response:
+        sf: async_sessionmaker[AsyncSession] | None = getattr(
+            request.app.state, "session_factory", None
+        )
+        if sf is not None:
+            with suppress(Exception):
+                async with sf() as session:
+                    refresh_jobs_state_metrics(await compute_funnel_counts(session))
         return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/openapi.yaml")
@@ -165,6 +219,8 @@ def create_app(
             media_type="application/yaml",
         )
 
+    app.include_router(leads_router)
+    app.include_router(observability_router)
     app.include_router(webhooks_router)
     return app
 

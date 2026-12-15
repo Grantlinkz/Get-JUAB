@@ -211,6 +211,12 @@ paths:
           $ref: "#/components/responses/NotFoundError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          description: Edited bullet failed numeric consistency validation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /v1/leads/{job_id}/reject:
     post:
@@ -922,6 +928,11 @@ components:
         auto_submit:
           type: boolean
           default: false
+        approved_sensitive_fields:
+          type: array
+          items:
+            type: string
+          default: []
 
     PlaywrightSubmitResponse:
       type: object
