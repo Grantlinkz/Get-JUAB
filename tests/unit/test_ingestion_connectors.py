@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 
-from src.core.budget import BudgetStatus
+from src.core.budget import BudgetExceededError
 from src.core.config import Settings
 from src.core.schemas.domain import JobState
 from src.execution.imap_listener import AsyncImapListener
@@ -248,14 +248,8 @@ async def test_tier_b_search_serves_24h_cache_even_when_throttled() -> None:
     session.execute.return_value = MagicMock(scalar_one_or_none=lambda: cached_row)
 
     budget = MagicMock()
-    budget.get_status = AsyncMock(
-        return_value=BudgetStatus(
-            daily_variable_spend_usd=1.20,
-            monthly_total_spend_usd=20.0,
-            tier_b_throttled=True,
-            daily_hard_exceeded=False,
-            monthly_hard_exceeded=False,
-        )
+    budget.reserve_cloud_call = AsyncMock(
+        side_effect=BudgetExceededError(scope="tier_b_soft", spent_usd=1.20, limit_usd=1.10)
     )
 
     client = TierBSearchClient(
@@ -265,14 +259,14 @@ async def test_tier_b_search_serves_24h_cache_even_when_throttled() -> None:
     hits = await client.search_dork(session, query)
     assert len(hits) == 1
     assert hits[0].source_tier == "tier_b"
-    budget.get_status.assert_not_awaited()
+    budget.reserve_cloud_call.assert_not_awaited()
 
     # Now test cache miss while throttled -> blocked without calling Serper.
     session_miss = AsyncMock()
     session_miss.execute.return_value = MagicMock(scalar_one_or_none=lambda: None)
     throttled_res = await client.search_dork(session_miss, query)
     assert throttled_res == []
-    budget.get_status.assert_awaited_once()
+    budget.reserve_cloud_call.assert_awaited_once()
 
 
 async def test_freshness_verifier_handles_redirects_404_bot_block_and_spa() -> None:
@@ -316,3 +310,20 @@ async def test_freshness_verifier_handles_redirects_404_bot_block_and_spa() -> N
     assert r_closed.next_state == JobState.EXPIRED
     assert r_cf.next_state == JobState.RETRY
     assert r_spa.next_state == JobState.LIVE_VERIFIED
+
+
+def test_health_monitor_throttled_preserves_empty_streak_and_unknown_charset() -> None:
+    health = ConnectorHealthMonitor(empty_alert_threshold=3)
+    health.record_fetch("serper_dork", status="empty", yielded=0)
+    health.record_fetch("serper_dork", status="empty", yielded=0)
+    health.record_fetch("serper_dork", status="throttled", yielded=0)
+    assert health.get_connector_metrics("serper_dork")["consecutive_empty_runs"] == 2
+
+    raw_unknown_charset = (
+        b"Subject: [JUAB-LEAD] Acme - Backend Eng\r\n"
+        b'Content-Type: text/plain; charset="x-unknown-charset"\r\n\r\n'
+        b"Apply: https://boards.greenhouse.io/acme/jobs/999"
+    )
+    specs = parse_forwarded_job_email(raw_unknown_charset)
+    assert len(specs) == 1
+    assert str(specs[0].canonical_url) == "https://boards.greenhouse.io/acme/jobs/999"

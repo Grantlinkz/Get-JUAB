@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -13,6 +14,7 @@ import pytest
 from playwright_runner.server import resolve_artifact_path
 from playwright_runner.ssrf import is_ip_blocked, validate_target_url
 from src.core.config import Settings
+from src.core.db import AppliedLedgerRow
 from src.core.schemas.domain import JobState
 from src.core.schemas.fixtures import CandidateFacts
 from src.execution.ats_rpc_client import AtsRpcClient
@@ -161,12 +163,16 @@ async def test_ats_rpc_client_state_mapping_and_interruption_safety() -> None:
         retry_count=0,
     )
 
+    added_rows: list[Any] = []
+
+    def _execute_side_effect(stmt: Any, *_args: Any, **_kwargs: Any) -> MagicMock:
+        if "applied_ledger" in str(stmt):
+            return MagicMock(scalar_one_or_none=lambda: None, scalar_one=lambda: None)
+        return MagicMock(scalar_one_or_none=lambda: job_row, scalar_one=lambda: job_row)
+
     session = AsyncMock()
-    session.execute.return_value = MagicMock(
-        scalar_one_or_none=lambda: job_row,
-        scalar_one=lambda: job_row,
-    )
-    session.add = MagicMock()
+    session.execute = AsyncMock(side_effect=_execute_side_effect)
+    session.add = MagicMock(side_effect=added_rows.append)
     tx = AsyncMock()
     tx.__aenter__.return_value = session
     tx.__aexit__.return_value = None
@@ -200,6 +206,7 @@ async def test_ats_rpc_client_state_mapping_and_interruption_safety() -> None:
         )
     assert out1.job_state == JobState.CAPTCHA_PAUSED
     assert out1.ledger_written is False
+    assert not [r for r in added_rows if isinstance(r, AppliedLedgerRow)]
 
     # 2. Transport error -> SUBMIT_UNKNOWN.
     job_row.state = JobState.AWAITING_APPROVAL.value
@@ -215,8 +222,9 @@ async def test_ats_rpc_client_state_mapping_and_interruption_safety() -> None:
             auto_submit=False,
         )
     assert out2.job_state == JobState.SUBMIT_UNKNOWN
+    assert not [r for r in added_rows if isinstance(r, AppliedLedgerRow)]
 
-    # 3. SUBMITTED with auto_submit=True -> SUBMITTED + AppliedLedgerRow.
+    # 3. SUBMITTED with auto_submit=True and confirmation_id -> SUBMITTED + single AppliedLedgerRow.
     job_row.state = JobState.AWAITING_APPROVAL.value
     async with _make_client({"status": "SUBMITTED", "confirmation_id": "CONF-1"}) as c3:
         rpc3 = AtsRpcClient(settings=Settings(ENVIRONMENT="test"), client=c3)
@@ -231,4 +239,124 @@ async def test_ats_rpc_client_state_mapping_and_interruption_safety() -> None:
         )
     assert out3.job_state == JobState.SUBMITTED
     assert out3.ledger_written is True
-    assert session.add.called
+    ledger_inserts = [r for r in added_rows if isinstance(r, AppliedLedgerRow)]
+    assert len(ledger_inserts) == 1
+    assert ledger_inserts[0].job_id == job_id
+
+
+def test_screening_guard_canonical_matching_and_company_size() -> None:
+    guard = ScreeningGuard(_sample_facts())
+
+    # Whitespace-only approval must not unlock sensitive fields.
+    blank_blocked = guard.evaluate(
+        required_questions=["desired_salary"],
+        approved_sensitive_fields={"   "},
+        auto_submit=True,
+    )
+    assert blank_blocked.status == "SENSITIVE_APPROVAL_REQUIRED"
+    assert blank_blocked.can_auto_submit is False
+
+    # company_size must not be misclassified as compensation.
+    company_ok = guard.evaluate(
+        required_questions=["company_size"],
+        ephemeral_answers={"company_size": "50-200"},
+        auto_submit=True,
+    )
+    assert company_ok.status == "READY"
+    assert company_ok.can_auto_submit is True
+
+    # notice_period_days approval populates notice_period_days.
+    notice_ok = guard.evaluate(
+        required_questions=["notice_period_days"],
+        approved_sensitive_fields={"notice_period_days"},
+        auto_submit=True,
+    )
+    assert notice_ok.status == "READY"
+    assert notice_ok.can_auto_submit is True
+    assert notice_ok.answers["notice_period_days"] == "30"
+
+
+async def test_ats_rpc_rejects_concurrent_submitting_and_missing_confirmation() -> None:
+    job_id = uuid4()
+    job_row = MagicMock(
+        job_id=job_id,
+        state=JobState.SUBMITTING.value,
+        lease_owner="existing-owner",
+        ats_req_id="REQ-2",
+        employer_entity="acme",
+        canonical_url="https://boards.greenhouse.io/acme/jobs/2",
+        role_title="Backend Engineer",
+        description_embedding=None,
+        retry_count=0,
+    )
+
+    def _exec(stmt: Any, *_a: Any, **_kw: Any) -> MagicMock:
+        if "applied_ledger" in str(stmt):
+            return MagicMock(scalar_one_or_none=lambda: None, scalar_one=lambda: None)
+        return MagicMock(scalar_one_or_none=lambda: job_row, scalar_one=lambda: job_row)
+
+    session = AsyncMock()
+    session.execute = AsyncMock(side_effect=_exec)
+    session.add = MagicMock()
+    tx = AsyncMock()
+    tx.__aenter__.return_value = session
+    tx.__aexit__.return_value = None
+    session.begin = MagicMock(return_value=tx)
+    session_factory = MagicMock()
+    session_factory.return_value.__aenter__ = AsyncMock(return_value=session)
+    session_factory.return_value.__aexit__ = AsyncMock(return_value=None)
+
+    rpc = AtsRpcClient(settings=Settings(ENVIRONMENT="test"))
+    with pytest.raises(ValueError, match="already has an active or unreconciled SUBMITTING"):
+        await rpc.submit_application(
+            session_factory,
+            job_id=job_id,
+            ats_platform="greenhouse",
+            target_url="https://boards.greenhouse.io/acme/jobs/2",
+            pdf_path="resumes/2.pdf",
+            screening_answers={"full_name": "Ada"},
+            auto_submit=True,
+        )
+
+    # Unapproved sensitive field with auto_submit=True is rejected before dispatch.
+    job_row.state = JobState.AWAITING_APPROVAL.value
+    with pytest.raises(ValueError, match="Unapproved sensitive screening answers"):
+        await rpc.submit_application(
+            session_factory,
+            job_id=job_id,
+            ats_platform="greenhouse",
+            target_url="https://boards.greenhouse.io/acme/jobs/2",
+            pdf_path="resumes/2.pdf",
+            screening_answers={"desired_salary": "120000"},
+            auto_submit=True,
+        )
+
+    # SUBMITTED without confirmation_id routes to SUBMIT_UNKNOWN.
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"status": "SUBMITTED", "confirmation_id": None})
+        )
+    ) as client:
+        rpc_no_conf = AtsRpcClient(settings=Settings(ENVIRONMENT="test"), client=client)
+        out = await rpc_no_conf.submit_application(
+            session_factory,
+            job_id=job_id,
+            ats_platform="greenhouse",
+            target_url="https://boards.greenhouse.io/acme/jobs/2",
+            pdf_path="resumes/2.pdf",
+            screening_answers={"full_name": "Ada"},
+            auto_submit=True,
+        )
+    assert out.job_state == JobState.SUBMIT_UNKNOWN
+    assert out.ledger_written is False
+
+
+def test_sanitize_rendered_html_handles_nested_tags_and_comments() -> None:
+    from playwright_runner.server import sanitize_rendered_html
+
+    nested = "<noscript><style>a</style>job has expired</noscript><p>Open</p>"
+    assert sanitize_rendered_html(nested) == "<p>Open</p>"
+
+    comment_doc = "<!-- " + ("<noscript>" * 3000) + " --><p>Live</p>"
+    cleaned = sanitize_rendered_html(comment_doc)
+    assert cleaned.endswith("<p>Live</p>")

@@ -77,3 +77,11 @@ def test_numeric_validator_metric_and_bound_matching_and_billion_disambiguation(
         ).passed
         is True
     )
+    # Equivalent metric nouns (customers <-> clients) pass numeric check for NLI adjudication
+    assert (
+        validate_numeric_consistency(
+            "Served 100 customers.",
+            "Served 100 clients.",
+        ).passed
+        is True
+    )

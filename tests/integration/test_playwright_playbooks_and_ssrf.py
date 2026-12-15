@@ -202,3 +202,72 @@ async def test_playwright_runner_handles_missing_question_captcha_cloudflare_and
             json={"url": "http://169.254.169.254/latest/meta-data/"},
         )
         assert r_ssrf_direct.json()["status"] == "SSRF_BLOCKED"
+
+
+async def test_chromium_ssrf_route_interceptor_enforces_real_browser_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify real Chromium enforces route-level SSRF denial using disposable local fixtures."""
+    playwright_async = pytest.importorskip("playwright.async_api")
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from playwright_runner import ssrf as ssrf_mod
+
+    allowed_hits: list[str] = []
+    denied_hits: list[str] = []
+
+    class _FixtureHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path.startswith("/allowed"):
+                allowed_hits.append(self.path)
+                body = b"<html><body><p>Allowed Fixture</p></body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                denied_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+        def log_message(self, _format: str, *_args: Any) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _FixtureHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    async def _policy_validate(
+        url: str,
+        *,
+        dns_resolver: Any = None,
+        dns_timeout_seconds: float = 2.0,
+    ) -> tuple[bool, str | None]:
+        if "/allowed" in url:
+            return True, None
+        return False, "denied_fixture"
+
+    monkeypatch.setattr(ssrf_mod, "async_validate_target_url", _policy_validate)
+
+    try:
+        async with playwright_async.async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            context = await browser.new_context()
+            await ssrf_mod.attach_ssrf_route_interceptor(context)
+            page = await context.new_page()
+
+            await page.goto(f"http://127.0.0.1:{port}/allowed")
+            assert allowed_hits == ["/allowed"]
+
+            with pytest.raises(playwright_async.Error):
+                await page.goto(f"http://127.0.0.1:{port}/denied")
+            assert denied_hits == []
+
+            await context.close()
+            await browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()

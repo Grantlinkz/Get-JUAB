@@ -30,6 +30,14 @@ def test_isotonic_calibrator_monotonicity_and_roundtrip() -> None:
     restored = IsotonicCalibrator.from_dict(cal.to_dict())
     assert restored.predict_batch(raw_scores) == cal.predict_batch(raw_scores)
 
+    # Merged block lookup: scores=[0.1, 0.2, 0.3], labels=[0, 1, 0] -> upper bounds [0.1, 0.3], values [0.0, 0.5]
+    merged_cal = IsotonicCalibrator.fit([0.1, 0.2, 0.3], [0, 1, 0])
+    assert merged_cal.predict(0.0) == pytest.approx(0.0)
+    assert merged_cal.predict(0.1) == pytest.approx(0.0)
+    assert merged_cal.predict(0.2) == pytest.approx(0.5)
+    assert merged_cal.predict(0.3) == pytest.approx(0.5)
+    assert merged_cal.predict(0.9) == pytest.approx(0.5)
+
 
 def test_reliability_bins_wilson_ci_and_drift_monitor() -> None:
     """Verify reliability bins, ECE, and PSI drift detection."""
