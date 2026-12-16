@@ -13,7 +13,7 @@ import litellm
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.budget import BudgetGovernor
-from src.core.config import Settings, get_settings
+from src.core.config import Settings, extract_model_family, get_settings
 from src.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -109,6 +109,16 @@ def _compute_settled_cost_usd(response: Any, model: str) -> float | None:
             return float(cost)
     except Exception:
         return None
+    return None
+
+
+def _resolve_cloud_api_key(settings: Settings, model: str) -> str | None:
+    """Resolve provider API key from `Settings` so `.env` overrides take effect."""
+    family = extract_model_family(model)
+    if family == "openai":
+        return settings.OPENAI_API_KEY.strip() or None
+    if family == "anthropic":
+        return settings.ANTHROPIC_API_KEY.strip() or None
     return None
 
 
@@ -256,6 +266,9 @@ class LiteLLMRouter:
         }
         if response_format is not None:
             kwargs["response_format"] = response_format
+        api_key = _resolve_cloud_api_key(self._settings, model)
+        if api_key is not None:
+            kwargs["api_key"] = api_key
 
         try:
             response = await litellm.acompletion(**kwargs)
@@ -355,8 +368,12 @@ class LiteLLMRouter:
         )
 
         started = time.perf_counter()
+        embed_kwargs: dict[str, Any] = {"model": embed_model, "input": texts}
+        api_key = _resolve_cloud_api_key(self._settings, embed_model)
+        if api_key is not None:
+            embed_kwargs["api_key"] = api_key
         try:
-            response = await litellm.aembedding(model=embed_model, input=texts)
+            response = await litellm.aembedding(**embed_kwargs)
         except Exception:
             await self._budget.settle_reservation(
                 session,

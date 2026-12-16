@@ -141,7 +141,7 @@ def extract_model_family(model_id: str) -> str:
     if "/" in cleaned:
         provider, _ = cleaned.split("/", 1)
         return provider.strip()
-    if cleaned.startswith(("gpt-", "o1", "o3", "o4")):
+    if cleaned.startswith(("gpt-", "o1", "o3", "o4", "text-embedding-")):
         return "openai"
     if cleaned.startswith("claude-"):
         return "anthropic"

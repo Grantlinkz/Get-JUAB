@@ -12,6 +12,7 @@ from uuid import UUID
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.config import Settings, get_settings
 from src.core.db import AppliedLedgerRow, JobRow
 from src.core.logging import get_logger
 from src.core.schemas.domain import JobState
@@ -75,12 +76,16 @@ class ThreeLayerDeduplicator:
         self,
         *,
         discovery_window_days: int = 14,
-        employer_cooldown_days: int = 14,
+        employer_cooldown_days: int | None = None,
         similarity_duplicate_threshold: float = 0.88,
         similarity_borderline_threshold: float = 0.80,
+        settings: Settings | None = None,
     ) -> None:
+        cfg = settings or get_settings()
         self._discovery_window_days = discovery_window_days
-        self._employer_cooldown_days = employer_cooldown_days
+        self._employer_cooldown_days = (
+            cfg.EMPLOYER_COOLDOWN_DAYS if employer_cooldown_days is None else employer_cooldown_days
+        )
         self._dup_threshold = similarity_duplicate_threshold
         self._borderline_threshold = similarity_borderline_threshold
 
