@@ -23,12 +23,12 @@ This document is the authoritative specification for all FastAPI operational/adm
 | `GET` | `/docs` | Swagger UI / ReDoc interface | Internal / Tailscale |
 | `GET` | `/v1/leads` | Paginated list of leads filterable by `state`, `channel`, and `archetype` | Tailscale Admin |
 | `GET` | `/v1/leads/{job_id}/diff` | Per-bullet diff (`master_resume.json` vs. tailored bullets), `GeoEvaluation`, `EntailmentAudit`, and PDF preview metadata | Tailscale Admin |
-| `POST` | `/v1/leads/{job_id}/approve` | Human approval (with optional per-bullet edits & sensitive-field approval) transitioning `AWAITING_APPROVAL` $\rightarrow$ `SUBMITTING`/`SENDING` | Tailscale Admin |
+| `POST` | `/v1/leads/{job_id}/approve` | Human approval (with optional per-bullet edits & sensitive-field approval) transitioning `AWAITING_APPROVAL` $\rightarrow$ `VERIFIED` (for `playwright_ats` durable handoff) or `SENDING` | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/reject` | Human rejection transitioning lead to `GEO_REJECTED` (if geo-stage) or `EXPIRED` / human-rejected terminal metadata (never `FAILED`, preserving technical failure telemetry) | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/geo-review` | Adjudicate `GEO_REVIEW` lead (`GEO_APPROVED` or `GEO_REJECTED`) | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/channel` | Supply a manual ATS URL or recruiter email for `NO_CHANNEL` leads and transition to `AWAITING_APPROVAL` | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/screening-answer` | Supply missing screening answer for `PAUSED_QUESTION`; when `persist_to_facts` is `true` (default), persists to `CandidateFacts.custom_screening_answers` (`seed/candidate_facts.json`), and when `false`, records the answer only for the current `job_id` | Tailscale Admin |
-| `POST` | `/v1/leads/{job_id}/reconcile` | Reconcile `SUBMIT_UNKNOWN` or `CAPTCHA_PAUSED` lead (`SUBMITTED`, `CONFIRMED`, or `FAILED`) | Tailscale Admin |
+| `POST` | `/v1/leads/{job_id}/reconcile` | Reconcile `SUBMIT_UNKNOWN`, `CAPTCHA_PAUSED`, or restore-recovered `SUBMITTING` lead (`SUBMITTED`, `CONFIRMED`, or `FAILED`) | Tailscale Admin |
 | `POST` | `/v1/webhooks/resend` | Signed Resend delivery/bounce/complaint webhook handler (`401` on bad signature, `422` on invalid payload envelope) | Signed Webhook |
 | `GET` | `/v1/observability/summary` | Pipeline funnel, unit economics (`<= $50/mo`, daily spend), NLI/geo quality, and connector health (`ObservabilitySummary`) | Tailscale Admin |
 

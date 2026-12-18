@@ -360,3 +360,179 @@ def test_sanitize_rendered_html_handles_nested_tags_and_comments() -> None:
     comment_doc = "<!-- " + ("<noscript>" * 3000) + " --><p>Live</p>"
     cleaned = sanitize_rendered_html(comment_doc)
     assert cleaned.endswith("<p>Live</p>")
+
+
+def test_camelcase_sensitive_field_normalization_in_core_and_runner() -> None:
+    from playwright_runner.server import _canonical_sensitive_field as runner_canon
+    from playwright_runner.server import _is_sensitive_approved as runner_approved
+
+    guard = ScreeningGuard(_sample_facts())
+    blocked = guard.evaluate(
+        required_questions=["expectedSalary"],
+        auto_submit=True,
+    )
+    assert blocked.status == "SENSITIVE_APPROVAL_REQUIRED"
+    assert blocked.can_auto_submit is False
+    assert "expectedSalary" in blocked.unapproved_sensitive_fields
+
+    assert runner_canon("expectedSalary") == "desired_salary"
+    assert runner_approved("expectedSalary", []) is False
+    assert runner_approved("expectedSalary", ["desired_salary"]) is True
+    assert runner_canon("companySize") is None
+
+
+async def test_ats_rpc_merges_screening_answers_override_with_precedence() -> None:
+    job_id = uuid4()
+    job_row = MagicMock(
+        job_id=job_id,
+        state=JobState.VERIFIED.value,
+        ats_req_id="REQ-OVR",
+        employer_entity="acme",
+        canonical_url="https://boards.greenhouse.io/acme/jobs/9",
+        role_title="Backend Engineer",
+        description_embedding=None,
+        retry_count=0,
+        screening_answers_override={"custom_q": "override_val", "shared_key": "per_job"},
+    )
+
+    def _exec(stmt: Any, *_a: Any, **_kw: Any) -> MagicMock:
+        if "applied_ledger" in str(stmt):
+            return MagicMock(scalar_one_or_none=lambda: None, scalar_one=lambda: None)
+        return MagicMock(scalar_one_or_none=lambda: job_row, scalar_one=lambda: job_row)
+
+    session = AsyncMock()
+    session.execute = AsyncMock(side_effect=_exec)
+    session.add = MagicMock()
+    tx = AsyncMock()
+    tx.__aenter__.return_value = session
+    tx.__aexit__.return_value = None
+    session.begin = MagicMock(return_value=tx)
+    session_factory = MagicMock()
+    session_factory.return_value.__aenter__ = AsyncMock(return_value=session)
+    session_factory.return_value.__aexit__ = AsyncMock(return_value=None)
+
+    captured_payloads: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        captured_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"status": "SUBMITTED", "confirmation_id": "CONF-OVR"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        rpc = AtsRpcClient(settings=Settings(ENVIRONMENT="test"), client=client)
+        out = await rpc.submit_application(
+            session_factory,
+            job_id=job_id,
+            ats_platform="greenhouse",
+            target_url="https://boards.greenhouse.io/acme/jobs/9",
+            pdf_path="resumes/9.pdf",
+            screening_answers={"shared_key": "from_facts", "other": "val"},
+            auto_submit=True,
+        )
+
+    assert out.job_state == JobState.SUBMITTED
+    assert len(captured_payloads) == 1
+    assert captured_payloads[0]["screening_answers"] == {
+        "shared_key": "per_job",
+        "other": "val",
+        "custom_q": "override_val",
+    }
+
+
+async def test_ssrf_bounded_dns_pool_and_redirect_interceptor() -> None:
+    import asyncio
+    import threading
+    import time
+
+    from playwright_runner.ssrf import async_validate_target_url, attach_ssrf_route_interceptor
+
+    # 1. Stalled lookup in dedicated DNS pool times out cleanly without blocking fast lookup.
+    release_stall = threading.Event()
+
+    def _stalled_resolver(host: str) -> list[str]:
+        if host == "stalled.example.com":
+            release_stall.wait(timeout=2.0)
+        return ["93.184.216.34"]
+
+    try:
+        ok_stalled, reason_stalled = await async_validate_target_url(
+            "https://stalled.example.com/jobs",
+            dns_resolver=_stalled_resolver,
+            dns_timeout_seconds=0.05,
+        )
+        assert ok_stalled is False
+        assert reason_stalled == "dns_timeout"
+
+        ok_fast, reason_fast = await async_validate_target_url(
+            "https://fast.example.com/jobs",
+            dns_resolver=_stalled_resolver,
+            dns_timeout_seconds=0.5,
+        )
+        assert ok_fast is True
+        assert reason_fast is None
+    finally:
+        release_stall.set()
+        await asyncio.sleep(0.05)
+
+    # 2. Route interceptor pins HTTP IP, fulfills allowed redirects, and aborts blocked redirects.
+    class _FakeContext:
+        def __init__(self) -> None:
+            self.handler: Any = None
+
+        async def route(self, _pattern: str, handler: Any) -> None:
+            self.handler = handler
+
+    class _FakeResponse:
+        def __init__(self, status: int, headers: dict[str, str] | None = None) -> None:
+            self.status = status
+            self.headers = headers or {}
+
+    class _FakeRoute:
+        def __init__(self, url: str, resp: _FakeResponse) -> None:
+            self.request = type(
+                "Req",
+                (),
+                {"url": url, "method": "POST", "headers": {}, "post_data_buffer": b"a=1"},
+            )()
+            self._resp = resp
+            self.fetch_calls: list[dict[str, Any]] = []
+            self.fulfilled: list[_FakeResponse] = []
+            self.aborted: list[str] = []
+
+        async def fetch(self, **kwargs: Any) -> _FakeResponse:
+            self.fetch_calls.append(kwargs)
+            return self._resp
+
+        async def fulfill(self, *, response: _FakeResponse) -> None:
+            self.fulfilled.append(response)
+
+        async def abort(self, reason: str) -> None:
+            self.aborted.append(reason)
+
+    ctx = _FakeContext()
+    await attach_ssrf_route_interceptor(
+        ctx,
+        dns_resolver=lambda h: (
+            ["93.184.216.34"] if h == "boards.example.com" else ["169.254.169.254"]
+        ),
+    )
+
+    allowed_redirect = _FakeRoute(
+        "http://boards.example.com/old",
+        _FakeResponse(303, {"location": "http://boards.example.com/new"}),
+    )
+    await ctx.handler(allowed_redirect)
+    assert allowed_redirect.fetch_calls[0]["url"] == "http://93.184.216.34/old"
+    assert allowed_redirect.fetch_calls[0]["headers"]["Host"] == "boards.example.com"
+    assert len(allowed_redirect.fulfilled) == 1
+    assert allowed_redirect.aborted == []
+
+    blocked_redirect = _FakeRoute(
+        "http://boards.example.com/old",
+        _FakeResponse(302, {"location": "http://169.254.169.254/latest/meta-data/"}),
+    )
+    await ctx.handler(blocked_redirect)
+    assert blocked_redirect.aborted == ["accessdenied"]
+    assert blocked_redirect.fulfilled == []
+    _ = time.monotonic()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Literal
@@ -50,7 +51,12 @@ CANONICAL_SENSITIVE_ALIASES: dict[str, frozenset[str]] = {
 
 
 def _normalize_field_name(field_name: str) -> str:
-    return field_name.strip().lower().replace("-", "_").replace(" ", "_")
+    split_camel = re.sub(
+        r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])",
+        "_",
+        field_name.strip(),
+    )
+    return split_camel.lower().replace("-", "_").replace(" ", "_")
 
 
 def canonical_sensitive_field(field_name: str) -> str | None:

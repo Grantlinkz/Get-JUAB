@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -70,7 +71,12 @@ _CANONICAL_SENSITIVE_ALIASES: dict[str, frozenset[str]] = {
 
 
 def _normalize_field_name(field_name: str) -> str:
-    return field_name.strip().lower().replace("-", "_").replace(" ", "_")
+    split_camel = re.sub(
+        r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])",
+        "_",
+        field_name.strip(),
+    )
+    return split_camel.lower().replace("-", "_").replace(" ", "_")
 
 
 def _canonical_sensitive_field(field_name: str) -> str | None:
@@ -330,7 +336,7 @@ async def _default_browser_context(app: FastAPI) -> tuple[Any, Any, Any]:
             headless=True,
             args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
         )
-        context = await browser.new_context()
+        context = await browser.new_context(service_workers="block")
         return pw, browser, context
     except BaseException:
         await _close_browser_resources(context, browser, pw, stage="browser_startup")

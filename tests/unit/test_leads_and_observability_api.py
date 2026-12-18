@@ -258,7 +258,7 @@ async def test_leads_list_diff_and_approve_rerenders_pdf(tmp_path: Path) -> None
         )
         assert bad_approve.status_code == 422
 
-        # Valid edit re-renders PDF, records dwell_seconds, and transitions to SUBMITTING
+        # Valid edit re-renders PDF, records dwell_seconds, and transitions playwright_ats to VERIFIED
         ok_approve = await client.post(
             f"/v1/leads/{job.job_id}/approve",
             json={
@@ -270,7 +270,7 @@ async def test_leads_list_diff_and_approve_rerenders_pdf(tmp_path: Path) -> None
             },
         )
         assert ok_approve.status_code == 200
-        assert ok_approve.json()["state"] == "SUBMITTING"
+        assert ok_approve.json()["state"] == "VERIFIED"
         assert job.approve_sensitive_fields is True
         assert job.dwell_seconds == 24.5
         assert len(renderer.rendered_htmls) == 1
@@ -396,3 +396,66 @@ async def test_state_machine_writes_applied_ledger_on_direct_confirmed() -> None
     assert job.state == JobState.CONFIRMED.value
     assert len(store["applied_ledger"]) == 1
     assert store["applied_ledger"][0].job_id == job.job_id
+
+
+@pytest.mark.asyncio
+async def test_approve_rejects_when_pdf_rerender_fails_and_reconcile_restore_safe(
+    tmp_path: Path,
+) -> None:
+    from datetime import timedelta
+
+    job = _make_job(state=JobState.AWAITING_APPROVAL, channel="playwright_ats")
+    audit = TailoringAuditRow(
+        audit_id=uuid4(),
+        job_id=job.job_id,
+        bullet_id="finbridge_b1",
+        original_text="Designed a PostgreSQL 16 outbox processing 120000 daily settlement events.",
+        tailored_text="Engineered a PostgreSQL 16 outbox processing 120000 daily settlement events.",
+        entailment_verdict="ENTAILED",
+        numeric_check_passed=True,
+        relevance_score=0.9,
+        retry_count=0,
+        fallback_to_master=False,
+    )
+    submitting_job = _make_job(state=JobState.SUBMITTING, channel="playwright_ats")
+    submitting_job.lease_expires_at = datetime.now(UTC) + timedelta(minutes=5)
+
+    store: dict[str, Any] = {
+        "jobs": [job, submitting_job],
+        "audits": [audit],
+        "applied_ledger": [],
+    }
+    app, _ = _build_test_app(store, tmp_path)
+    app.state.master_resume_path = tmp_path / "missing_master_resume.json"
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        fail_approve = await client.post(
+            f"/v1/leads/{job.job_id}/approve",
+            json={
+                "edited_bullets": {
+                    "finbridge_b1": "Designed a PostgreSQL 16 outbox processing 100000 daily settlement events."
+                },
+                "approve_sensitive_fields": False,
+            },
+        )
+        assert fail_approve.status_code == 500
+        assert job.state == JobState.AWAITING_APPROVAL.value
+
+        # Active worker + unexpired lease -> 409 on SUBMITTING reconcile
+        app.state.workers = [type("W", (), {"is_running": True})()]
+        active_res = await client.post(
+            f"/v1/leads/{submitting_job.job_id}/reconcile",
+            json={"target_state": "CONFIRMED", "confirmation_id": "C-1"},
+        )
+        assert active_res.status_code == 409
+
+        # Workers stopped (maintenance/restore mode) -> reconcile succeeds via SUBMIT_UNKNOWN
+        app.state.workers = []
+        restore_res = await client.post(
+            f"/v1/leads/{submitting_job.job_id}/reconcile",
+            json={"target_state": "CONFIRMED", "confirmation_id": "C-1"},
+        )
+        assert restore_res.status_code == 200
+        assert restore_res.json()["state"] == "CONFIRMED"

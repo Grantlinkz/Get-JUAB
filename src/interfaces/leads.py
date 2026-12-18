@@ -161,7 +161,10 @@ async def _rerender_pdf_for_job(
         request.app.state, "master_resume_path", _DEFAULT_MASTER_RESUME_PATH
     )
     if not resume_path.is_file():
-        return
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Master resume fixture not found; cannot regenerate revised PDF",
+        )
 
     synthesizer: ResumeSynthesizer | None = getattr(request.app.state, "resume_synthesizer", None)
     if synthesizer is None:
@@ -180,23 +183,30 @@ async def _rerender_pdf_for_job(
     ]
     artifacts_dir: Path = getattr(request.app.state, "artifacts_dir", _DEFAULT_ARTIFACTS_DIR)
     output_path = Path(job.pdf_path) if job.pdf_path else artifacts_dir / f"{job.job_id}.pdf"
+    tmp_output_path = output_path.with_name(f".{output_path.name}.tmp")
 
     try:
         rendered = await synthesizer.synthesize(
             resume=resume,
             diffs=diffs,
-            output_path=output_path,
+            output_path=tmp_output_path,
             job_id=job.job_id,
             trace_id=job.trace_id,
         )
+        os.replace(tmp_output_path, output_path)
     except (ImportError, OSError) as exc:
-        logger.warning(
-            "pdf_rerender_skipped_missing_native_deps",
+        if tmp_output_path.exists():
+            tmp_output_path.unlink(missing_ok=True)
+        logger.error(
+            "pdf_rerender_failed",
             job_id=str(job.job_id),
             error_type=type(exc).__name__,
             stage="hitl_approve",
         )
-        return
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to regenerate revised PDF: {type(exc).__name__}",
+        ) from exc
 
     job.pdf_path = str(output_path)
     job.pdf_page_count = rendered.page_count
@@ -367,7 +377,7 @@ async def approve_lead(request: Request, job_id: UUID, body: ApproveLeadRequest)
                     stage="hitl_approve",
                 )
 
-        target_state = JobState.SUBMITTING if job.channel == "playwright_ats" else JobState.SENDING
+        target_state = JobState.VERIFIED if job.channel == "playwright_ats" else JobState.SENDING
         updated = await transition_job_state(
             session,
             job_id,
@@ -530,7 +540,25 @@ async def reconcile_lead(request: Request, job_id: UUID, body: ReconcileLeadRequ
         if job is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lead not found")
 
-        if job.state not in {JobState.SUBMIT_UNKNOWN.value, JobState.CAPTCHA_PAUSED.value}:
+        if job.state == JobState.SUBMITTING.value:
+            workers = getattr(request.app.state, "workers", [])
+            has_active_workers = any(getattr(w, "is_running", True) for w in workers)
+            lease_active = job.lease_expires_at is not None and job.lease_expires_at > datetime.now(
+                UTC
+            )
+            if has_active_workers and lease_active:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Cannot reconcile active SUBMITTING lead while workers are running and lease is unexpired",
+                )
+            await transition_job_state(
+                session,
+                job.job_id,
+                JobState.SUBMIT_UNKNOWN,
+                stage="hitl_reconcile_restore_recovery",
+                clear_lease=True,
+            )
+        elif job.state not in {JobState.SUBMIT_UNKNOWN.value, JobState.CAPTCHA_PAUSED.value}:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Lead must be in SUBMIT_UNKNOWN or CAPTCHA_PAUSED state, found {job.state}",

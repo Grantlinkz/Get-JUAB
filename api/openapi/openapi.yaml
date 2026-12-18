@@ -178,7 +178,7 @@ paths:
   /v1/leads/{job_id}/approve:
     post:
       summary: Approve lead for submission
-      description: Human approval transitioning AWAITING_APPROVAL -> SUBMITTING or SENDING.
+      description: Human approval transitioning AWAITING_APPROVAL -> VERIFIED (playwright_ats) or SENDING (resend_email).
       operationId: approveLead
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
@@ -363,7 +363,7 @@ paths:
 
   /v1/leads/{job_id}/reconcile:
     post:
-      summary: Reconcile SUBMIT_UNKNOWN or CAPTCHA_PAUSED lead
+      summary: Reconcile SUBMIT_UNKNOWN, CAPTCHA_PAUSED, or restore-recovered SUBMITTING lead
       operationId: reconcileLead
       parameters:
         - $ref: "#/components/parameters/JobIdParam"

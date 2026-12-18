@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 import structlog
@@ -67,16 +67,21 @@ def create_app(
 
         loop = asyncio.get_running_loop()
         drain_task: asyncio.Task[int] | None = None
+        previous_handlers: dict[int, Any] = {}
 
-        def _handle_shutdown_signal() -> None:
+        def _handle_shutdown_signal(sig_num: int) -> None:
             nonlocal drain_task
             app.state.draining = True
             if drain_task is None or drain_task.done():
                 drain_task = loop.create_task(coordinator.drain())
+            prev = previous_handlers.get(sig_num)
+            if callable(prev):
+                prev(sig_num, None)
 
         for sig in (signal.SIGTERM, signal.SIGINT):
             with suppress(NotImplementedError, ValueError, RuntimeError):
-                loop.add_signal_handler(sig, _handle_shutdown_signal)
+                previous_handlers[sig] = signal.getsignal(sig)
+                loop.add_signal_handler(sig, _handle_shutdown_signal, sig)
 
         try:
             yield

@@ -6,8 +6,10 @@ import asyncio
 import ipaddress
 import socket
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
+from weakref import WeakKeyDictionary
 
 DENIED_HOSTS: frozenset[str] = frozenset(
     {
@@ -37,6 +39,38 @@ _BLOCKED_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
 )
 
 DnsResolver = Callable[[str], list[str]]
+
+_DNS_MAX_WORKERS = 8
+_DNS_EXECUTOR = ThreadPoolExecutor(max_workers=_DNS_MAX_WORKERS, thread_name_prefix="juab-dns")
+_DNS_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    WeakKeyDictionary()
+)
+
+
+def _get_dns_semaphore(loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
+    sem = _DNS_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_DNS_MAX_WORKERS)
+        _DNS_SEMAPHORES[loop] = sem
+    return sem
+
+
+async def _resolve_hostname_bounded(
+    resolver: DnsResolver,
+    hostname: str,
+    timeout_seconds: float,
+) -> list[str]:
+    """Resolve `hostname` in a dedicated bounded pool, retaining the slot until completion."""
+    loop = asyncio.get_running_loop()
+    sem = _get_dns_semaphore(loop)
+    await asyncio.wait_for(sem.acquire(), timeout=timeout_seconds)
+    try:
+        fut = loop.run_in_executor(_DNS_EXECUTOR, resolver, hostname)
+    except BaseException:
+        sem.release()
+        raise
+    fut.add_done_callback(lambda _f: sem.release())
+    return await asyncio.wait_for(asyncio.shield(fut), timeout=timeout_seconds)
 
 
 def _default_dns_resolver(host: str) -> list[str]:
@@ -156,10 +190,7 @@ async def async_validate_target_url(
 
     resolver = dns_resolver or _default_dns_resolver
     try:
-        resolved_ips = await asyncio.wait_for(
-            asyncio.to_thread(resolver, hostname),
-            timeout=dns_timeout_seconds,
-        )
+        resolved_ips = await _resolve_hostname_bounded(resolver, hostname, dns_timeout_seconds)
     except TimeoutError:
         return False, "dns_timeout"
     except OSError:
@@ -173,6 +204,16 @@ async def async_validate_target_url(
             return False, "blocked_resolved_ip"
 
     return True, None
+
+
+def _pin_http_url_to_ip(url: str, ip_str: str) -> tuple[str, str]:
+    """Replace hostname in an HTTP URL with a validated IP literal and return `(pinned_url, host_header)`."""
+    parsed = urlparse(url)
+    host_header = parsed.netloc
+    ip_host = f"[{ip_str}]" if ":" in ip_str else ip_str
+    pinned_netloc = f"{ip_host}:{parsed.port}" if parsed.port is not None else ip_host
+    pinned_url = urlunparse(parsed._replace(netloc=pinned_netloc))
+    return pinned_url, host_header
 
 
 async def attach_ssrf_route_interceptor(
@@ -198,27 +239,47 @@ async def attach_ssrf_route_interceptor(
             await route.continue_()
             return
 
-        current_url = req_url
         method = str(getattr(route.request, "method", "GET") or "GET")
         raw_headers = dict(getattr(route.request, "headers", {}) or {})
         headers = {k: v for k, v in raw_headers.items() if k.lower() != "host"}
         post_data = getattr(route.request, "post_data_buffer", None)
 
-        response = None
-        for _ in range(10):
-            response = await route.fetch(
-                url=current_url,
-                method=method,
-                headers=headers,
-                post_data=post_data,
-                max_redirects=0,
-            )
-            status = int(response.status)
-            if status in {301, 302, 303, 307, 308}:
-                location = response.headers.get("location")
-                if not location:
-                    break
-                next_url = urljoin(current_url, location)
+        fetch_url = req_url
+        parsed = urlparse(req_url.strip())
+        hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+        if parsed.scheme.lower() == "http" and hostname:
+            try:
+                ipaddress.ip_address(hostname)
+                is_literal_ip = True
+            except ValueError:
+                is_literal_ip = False
+            if not is_literal_ip:
+                resolver = dns_resolver or _default_dns_resolver
+                try:
+                    resolved_ips = await _resolve_hostname_bounded(
+                        resolver, hostname, dns_timeout_seconds
+                    )
+                except (TimeoutError, OSError):
+                    await route.abort("accessdenied")
+                    return
+                if not resolved_ips or any(is_ip_blocked(ip) for ip in resolved_ips):
+                    await route.abort("accessdenied")
+                    return
+                fetch_url, host_header = _pin_http_url_to_ip(req_url, resolved_ips[0])
+                headers["Host"] = host_header
+
+        response = await route.fetch(
+            url=fetch_url,
+            method=method,
+            headers=headers,
+            post_data=post_data,
+            max_redirects=0,
+        )
+        status = int(response.status)
+        if status in {301, 302, 303, 307, 308}:
+            location = response.headers.get("location")
+            if location:
+                next_url = urljoin(req_url, location)
                 hop_allowed, _hop_reason = await async_validate_target_url(
                     next_url,
                     dns_resolver=dns_resolver,
@@ -227,14 +288,7 @@ async def attach_ssrf_route_interceptor(
                 if not hop_allowed:
                     await route.abort("accessdenied")
                     return
-                if status == 303 or (status in {301, 302} and method.upper() == "POST"):
-                    method = "GET"
-                    post_data = None
-                current_url = next_url
-                continue
-            await route.fulfill(response=response)
-            return
 
-        await route.abort("failed")
+        await route.fulfill(response=response)
 
     await context.route("**/*", _route_handler)

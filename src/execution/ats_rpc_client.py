@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID, uuid4
@@ -188,18 +188,7 @@ class AtsRpcClient:
         approved_list = sorted(
             {f.strip() for f in (approved_sensitive_fields or ()) if f and f.strip()}
         )
-        if auto_submit:
-            unapproved = [
-                key
-                for key in screening_answers
-                if is_sensitive_field(key) and not is_sensitive_field_approved(key, approved_list)
-            ]
-            if unapproved:
-                raise ValueError(
-                    "Unapproved sensitive screening answers cannot be auto-submitted: "
-                    + ", ".join(sorted(unapproved))
-                )
-
+        effective_answers = dict(screening_answers)
         attempt_lease_owner = f"{lease_owner}:{uuid4().hex[:12]}"
 
         # 1. Commit SUBMITTING + lease BEFORE external RPC dispatch (crash-recoverability invariant).
@@ -215,6 +204,23 @@ class AtsRpcClient:
                 raise ValueError(
                     f"Job {job_id} already has an active or unreconciled SUBMITTING attempt"
                 )
+            override = getattr(job, "screening_answers_override", None)
+            if isinstance(override, Mapping):
+                # Per-job override takes precedence over base facts answers.
+                for key, val in override.items():
+                    effective_answers[str(key)] = str(val)
+            if auto_submit:
+                unapproved = [
+                    key
+                    for key in effective_answers
+                    if is_sensitive_field(key)
+                    and not is_sensitive_field_approved(key, approved_list)
+                ]
+                if unapproved:
+                    raise ValueError(
+                        "Unapproved sensitive screening answers cannot be auto-submitted: "
+                        + ", ".join(sorted(unapproved))
+                    )
             now = datetime.now(UTC)
             lease_expires = now + timedelta(seconds=max(60, int(self._timeout) + 30))
             job.lease_owner = attempt_lease_owner
@@ -237,7 +243,7 @@ class AtsRpcClient:
                     "ats_platform": ats_platform,
                     "target_url": target_url,
                     "pdf_path": pdf_path,
-                    "screening_answers": screening_answers,
+                    "screening_answers": effective_answers,
                     "auto_submit": auto_submit,
                     "approved_sensitive_fields": approved_list,
                 },
