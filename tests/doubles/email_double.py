@@ -198,8 +198,12 @@ class MockImapServer:
             writer.close()
 
     def _search(self, folder: str, args: str) -> list[int]:
-        # Expected format: HEADER Message-ID "<...>" or HEADER In-Reply-To "<...>"
-        tokens = args.split(" ", 2)
+        # Expected format: [CHARSET <enc>] HEADER Message-ID "<...>" or HEADER In-Reply-To "<...>"
+        cleaned = args.strip()
+        if cleaned.upper().startswith("CHARSET "):
+            parts = cleaned.split(" ", 2)
+            cleaned = parts[2].strip() if len(parts) > 2 else ""
+        tokens = cleaned.split(" ", 2)
         if len(tokens) < 3 or tokens[0].upper() != "HEADER":
             return []
         header_name = tokens[1].lower()

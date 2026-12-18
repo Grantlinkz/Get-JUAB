@@ -59,7 +59,7 @@ All schema models enforce `ConfigDict(extra="forbid")` and are mirrored in `api/
 
 ## 3. Isolated `juab-playwright` Internal RPC Contract (`playwright_runner/server.py`)
 
-Called exclusively by `juab-core` over the internal Docker bridge (never exposed publicly):
+Called exclusively by `juab-core` over the internal Docker bridge (never exposed publicly), authenticated via request-bound HMAC-SHA256 headers (`X-Juab-Timestamp` + `X-Juab-Signature = hex(HMAC-SHA256(PLAYWRIGHT_RPC_SECRET, "{ts}.{path}.{body}"))`, required when `PLAYWRIGHT_RPC_SECRET` is configured or in `staging`/`production`):
 - **`POST /rpc/render`**:
   - Request: `url` (`AnyHttpUrl`), `timeout_ms` (`int`, default `15000`), `wait_until` (`Literal["domcontentloaded", "networkidle"]`, default `"networkidle"`).
   - Response: `status` (`"OK" | "EXPIRED_OR_404" | "BOT_BLOCKED" | "SSRF_BLOCKED" | "FAILED"`), `final_url` (`AnyHttpUrl | None`), `http_status` (`int | None`), `html_sanitized` (`str | None`).

@@ -169,7 +169,6 @@ def create_app(
 
     @app.get("/ready", response_model=ReadyResponse)
     async def get_ready(request: Request) -> JSONResponse:
-        draining = bool(getattr(request.app.state, "draining", False))
         sf: async_sessionmaker[AsyncSession] = request.app.state.session_factory
         allow_disabled = getattr(request.app.state, "settings", cfg).ENVIRONMENT == "test"
         postgres_ok = await check_postgres_health(sf)
@@ -179,6 +178,7 @@ def create_app(
             else None
         )
         wal_ok = bool(wal_status.ok) if wal_status is not None else False
+        draining = bool(getattr(request.app.state, "draining", False))
 
         ready_state: Literal["ready", "draining", "degraded"]
         if draining:

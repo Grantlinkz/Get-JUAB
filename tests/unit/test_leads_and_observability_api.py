@@ -258,7 +258,12 @@ async def test_leads_list_diff_and_approve_rerenders_pdf(tmp_path: Path) -> None
         )
         assert bad_approve.status_code == 422
 
-        # Valid edit re-renders PDF, records dwell_seconds, and transitions playwright_ats to VERIFIED
+        # Valid edit re-renders PDF to a new immutable path, leaving any prior PDF untouched
+        prior_pdf = tmp_path / "artifacts" / f"{job.job_id}.pdf"
+        prior_pdf.parent.mkdir(parents=True, exist_ok=True)
+        prior_pdf.write_bytes(b"%PDF-1.4 prior-committed")
+        job.pdf_path = str(prior_pdf)
+
         ok_approve = await client.post(
             f"/v1/leads/{job.job_id}/approve",
             json={
@@ -275,6 +280,8 @@ async def test_leads_list_diff_and_approve_rerenders_pdf(tmp_path: Path) -> None
         assert job.dwell_seconds == 24.5
         assert len(renderer.rendered_htmls) == 1
         assert "100000 daily settlement events" in renderer.rendered_htmls[0]
+        assert job.pdf_path != str(prior_pdf)
+        assert prior_pdf.read_bytes() == b"%PDF-1.4 prior-committed"
         assert Path(job.pdf_path or "").is_file()
 
 

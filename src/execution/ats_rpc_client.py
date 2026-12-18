@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import json
+import time
 from collections.abc import Collection, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -76,6 +80,7 @@ class AtsRpcClient:
         base_url: str | None = None,
         client: httpx.AsyncClient | None = None,
         timeout_seconds: float | None = None,
+        rpc_secret: str | None = None,
     ) -> None:
         self._settings = settings or get_settings()
         self._base_url = (base_url or self._settings.PLAYWRIGHT_RPC_URL).rstrip("/")
@@ -85,13 +90,30 @@ class AtsRpcClient:
             if timeout_seconds is not None
             else float(self._settings.PLAYWRIGHT_RPC_TIMEOUT_SECONDS)
         )
+        self._rpc_secret = (
+            rpc_secret if rpc_secret is not None else self._settings.PLAYWRIGHT_RPC_SECRET
+        )
 
     async def _post_json(self, path: str, payload: dict[str, Any]) -> httpx.Response:
         url = f"{self._base_url}{path}"
+        body_bytes = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self._rpc_secret:
+            ts = str(int(time.time()))
+            signed_msg = f"{ts}.{path}.".encode() + body_bytes
+            sig = hmac.new(
+                self._rpc_secret.encode("utf-8"),
+                signed_msg,
+                hashlib.sha256,
+            ).hexdigest()
+            headers["X-Juab-Timestamp"] = ts
+            headers["X-Juab-Signature"] = sig
         if self._external_client is not None:
-            return await self._external_client.post(url, json=payload, timeout=self._timeout)
+            return await self._external_client.post(
+                url, content=body_bytes, headers=headers, timeout=self._timeout
+            )
         async with httpx.AsyncClient(timeout=self._timeout) as local:
-            return await local.post(url, json=payload)
+            return await local.post(url, content=body_bytes, headers=headers)
 
     async def render_page(
         self,

@@ -132,6 +132,7 @@ async def test_reaper_recovers_expired_submitting_sending_and_other_leases(
 
     async with session_factory() as session, session.begin():
         session.add_all([submitting_job, sending_job, tailoring_job])
+        await session.flush()
         session.add(
             EmailOutboxRow(
                 outbox_id=uuid4(),

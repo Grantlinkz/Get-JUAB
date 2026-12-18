@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
 import sys
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from html.parser import HTMLParser
@@ -15,7 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request, status
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, TypeAdapter
 
 from playwright_runner.playbooks import (
@@ -343,11 +346,66 @@ async def _default_browser_context(app: FastAPI) -> tuple[Any, Any, Any]:
         raise
 
 
+def _verify_rpc_auth(
+    request: Request,
+    body_bytes: bytes,
+    *,
+    expected_path: str,
+    secret: str,
+    max_skew_seconds: int = 300,
+) -> None:
+    """Verify HMAC-SHA256 signature binding caller identity, path, timestamp, and payload."""
+    if not secret:
+        if os.environ.get("ENVIRONMENT", "development").strip().lower() in {
+            "production",
+            "staging",
+        }:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="RPC authentication secret not configured",
+            )
+        return
+
+    ts_raw = request.headers.get("X-Juab-Timestamp", "").strip()
+    sig_raw = request.headers.get("X-Juab-Signature", "").strip().lower()
+    if not ts_raw or not sig_raw:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing RPC authentication headers",
+        )
+    try:
+        ts_val = int(ts_raw)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid RPC timestamp",
+        ) from exc
+
+    if abs(int(time.time()) - ts_val) > max_skew_seconds:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Expired RPC timestamp",
+        )
+
+    signed_msg = f"{ts_raw}.{expected_path}.".encode() + body_bytes
+    expected_sig = hmac.new(
+        secret.encode("utf-8"),
+        signed_msg,
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(sig_raw, expected_sig):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid RPC signature",
+        )
+
+
 def create_playwright_app(
     *,
     browser_context_factory: Any = None,
     dns_resolver: Any = None,
     artifacts_dir: Path | None = None,
+    rpc_secret: str | None = None,
 ) -> FastAPI:
     """Create the isolated `juab-playwright` FastAPI RPC server."""
 
@@ -357,6 +415,9 @@ def create_playwright_app(
         app.state.browser_context_factory = browser_context_factory
         app.state.dns_resolver = dns_resolver
         app.state.artifacts_dir = artifacts_dir
+        app.state.rpc_secret = (
+            rpc_secret if rpc_secret is not None else os.environ.get("PLAYWRIGHT_RPC_SECRET", "")
+        )
         yield
 
     app = FastAPI(
@@ -370,6 +431,9 @@ def create_playwright_app(
     app.state.browser_context_factory = browser_context_factory
     app.state.dns_resolver = dns_resolver
     app.state.artifacts_dir = artifacts_dir
+    app.state.rpc_secret = (
+        rpc_secret if rpc_secret is not None else os.environ.get("PLAYWRIGHT_RPC_SECRET", "")
+    )
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -380,7 +444,13 @@ def create_playwright_app(
         }
 
     @app.post("/rpc/render", response_model=RenderResponse)
-    async def rpc_render(payload: RenderRequest) -> RenderResponse:
+    async def rpc_render(request: Request, payload: RenderRequest) -> RenderResponse:
+        _verify_rpc_auth(
+            request,
+            await request.body(),
+            expected_path="/rpc/render",
+            secret=str(getattr(app.state, "rpc_secret", "") or ""),
+        )
         target = str(payload.url)
         allowed, reason = await async_validate_target_url(
             target, dns_resolver=app.state.dns_resolver
@@ -461,7 +531,13 @@ def create_playwright_app(
                 await _close_browser_resources(context, browser, pw, stage="rpc_render")
 
     @app.post("/rpc/submit", response_model=SubmitResponse)
-    async def rpc_submit(payload: SubmitRequest) -> SubmitResponse:
+    async def rpc_submit(request: Request, payload: SubmitRequest) -> SubmitResponse:
+        _verify_rpc_auth(
+            request,
+            await request.body(),
+            expected_path="/rpc/submit",
+            secret=str(getattr(app.state, "rpc_secret", "") or ""),
+        )
         if payload.auto_submit:
             unapproved = [
                 key

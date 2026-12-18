@@ -80,6 +80,9 @@ services:
       - no-new-privileges:true
     expose:
       - "8100"
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      PLAYWRIGHT_RPC_SECRET: ${PLAYWRIGHT_RPC_SECRET:-}
     volumes:
       - ./artifacts:/app/artifacts
     healthcheck:

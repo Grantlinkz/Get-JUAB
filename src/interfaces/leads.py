@@ -7,7 +7,7 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import AnyHttpUrl, Field, model_validator
@@ -182,7 +182,8 @@ async def _rerender_pdf_for_job(
         for a in audits
     ]
     artifacts_dir: Path = getattr(request.app.state, "artifacts_dir", _DEFAULT_ARTIFACTS_DIR)
-    output_path = Path(job.pdf_path) if job.pdf_path else artifacts_dir / f"{job.job_id}.pdf"
+    base_dir = Path(job.pdf_path).parent if job.pdf_path else artifacts_dir
+    output_path = base_dir / f"{job.job_id}-{uuid4().hex[:8]}.pdf"
     tmp_output_path = output_path.with_name(f".{output_path.name}.tmp")
 
     try:

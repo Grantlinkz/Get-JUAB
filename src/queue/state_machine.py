@@ -323,7 +323,7 @@ async def retry_or_fail_job(
         )
         return job
 
-    if not is_valid_transition(current_state, JobState.RETRY):
+    if current_state != JobState.RETRY and not is_valid_transition(current_state, JobState.RETRY):
         raise InvalidStateTransitionError(job_id, current_state, JobState.RETRY)
 
     delay = compute_backoff_seconds(job.retry_count, base_seconds=base_backoff_seconds)

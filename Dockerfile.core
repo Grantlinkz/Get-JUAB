@@ -16,7 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY pyproject.toml ./
+COPY pyproject.toml GEMINI.MD ./
 COPY src ./src
 COPY migrations ./migrations
 COPY alembic.ini ./

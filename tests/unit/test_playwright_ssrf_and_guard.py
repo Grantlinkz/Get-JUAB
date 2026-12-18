@@ -536,3 +536,79 @@ async def test_ssrf_bounded_dns_pool_and_redirect_interceptor() -> None:
     assert blocked_redirect.aborted == ["accessdenied"]
     assert blocked_redirect.fulfilled == []
     _ = time.monotonic()
+
+
+async def test_playwright_rpc_hmac_auth_binds_payload_and_rejects_unauthenticated(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+    import hmac
+    import json
+    import time as time_mod
+
+    from playwright_runner.server import create_playwright_app
+
+    secret = "super-secret-rpc-key-32bytes"
+    app = create_playwright_app(
+        dns_resolver=lambda _h: ["127.0.0.1"],
+        artifacts_dir=tmp_path,
+        rpc_secret=secret,
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://juab-playwright:8100"
+    ) as http:
+        # 1. Unauthenticated caller is rejected with 401.
+        unauth = await http.post(
+            "/rpc/submit",
+            json={
+                "job_id": str(uuid4()),
+                "ats_platform": "greenhouse",
+                "target_url": "https://boards.greenhouse.io/acme/jobs/1",
+                "pdf_path": "resume.pdf",
+                "screening_answers": {},
+                "auto_submit": False,
+            },
+        )
+        assert unauth.status_code == 401
+
+        # 2. Tampered payload with valid signature for a different payload is rejected with 401.
+        original_body = json.dumps(
+            {
+                "job_id": str(uuid4()),
+                "ats_platform": "greenhouse",
+                "target_url": "https://boards.greenhouse.io/acme/jobs/1",
+                "pdf_path": "resume.pdf",
+                "screening_answers": {},
+                "auto_submit": False,
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        ts = str(int(time_mod.time()))
+        sig = hmac.new(
+            secret.encode("utf-8"),
+            f"{ts}./rpc/submit.".encode() + original_body,
+            hashlib.sha256,
+        ).hexdigest()
+        tampered_body = original_body.replace(b"resume.pdf", b"other.pdf")
+        tampered = await http.post(
+            "/rpc/submit",
+            content=tampered_body,
+            headers={
+                "Content-Type": "application/json",
+                "X-Juab-Timestamp": ts,
+                "X-Juab-Signature": sig,
+            },
+        )
+        assert tampered.status_code == 401
+
+        # 3. Signed request from AtsRpcClient authenticates and reaches SSRF/playbook layer.
+        client = AtsRpcClient(
+            base_url="http://juab-playwright:8100",
+            client=http,
+            rpc_secret=secret,
+        )
+        res = await client.render_page("http://127.0.0.1:8000/healthz")
+        assert res.status == "SSRF_BLOCKED"

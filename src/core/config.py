@@ -87,6 +87,7 @@ class Settings(BaseSettings):
     # --- Isolated Playwright Runner ---
     PLAYWRIGHT_RPC_URL: str = "http://juab-playwright:8100"
     PLAYWRIGHT_RPC_TIMEOUT_SECONDS: int = Field(default=60, ge=5, le=300)
+    PLAYWRIGHT_RPC_SECRET: str = ""
 
     # --- PII-Free Telegram Summary Bot ---
     TELEGRAM_BOT_TOKEN: str = ""
