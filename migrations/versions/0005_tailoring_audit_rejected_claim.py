@@ -1,6 +1,6 @@
 """Add rejected_claim_text column to tailoring_audits.
 
-Revision ID: 0005_tailoring_audit_rejected_claim
+Revision ID: 0005_audit_rejected_claim
 Revises: 0004_serper_cache
 Create Date: 2026-12-14 09:42:00+01:00
 """
@@ -12,7 +12,7 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0005_tailoring_audit_rejected_claim"
+revision: str = "0005_audit_rejected_claim"
 down_revision: str | Sequence[str] | None = "0004_serper_cache"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None

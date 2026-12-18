@@ -1,7 +1,7 @@
 """Add Milestone 4B HITL, observability, and Telegram interrupt log schema.
 
 Revision ID: 0006_milestone_4b_hitl_fields
-Revises: 0005_tailoring_audit_rejected_claim
+Revises: 0005_audit_rejected_claim
 Create Date: 2026-12-15 02:10:00+01:00
 """
 
@@ -14,7 +14,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "0006_milestone_4b_hitl_fields"
-down_revision: str | Sequence[str] | None = "0005_tailoring_audit_rejected_claim"
+down_revision: str | Sequence[str] | None = "0005_audit_rejected_claim"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

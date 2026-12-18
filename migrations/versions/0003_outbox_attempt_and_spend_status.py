@@ -1,6 +1,6 @@
 """Add payload_hash and attempt_id to email_outbox, and status to spend_ledger.
 
-Revision ID: 0003_outbox_attempt_and_spend_status
+Revision ID: 0003_outbox_and_spend_status
 Revises: 0002_tailoring_artifacts
 Create Date: 2026-12-13 12:05:00+01:00
 """
@@ -13,7 +13,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0003_outbox_attempt_and_spend_status"
+revision: str = "0003_outbox_and_spend_status"
 down_revision: str | Sequence[str] | None = "0002_tailoring_artifacts"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None

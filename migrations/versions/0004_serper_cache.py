@@ -1,7 +1,7 @@
 """Add serper_cache table for Tier B 24-hour TTL cached search dorks.
 
 Revision ID: 0004_serper_cache
-Revises: 0003_outbox_attempt_and_spend_status
+Revises: 0003_outbox_and_spend_status
 Create Date: 2026-12-14 08:05:00+01:00
 """
 
@@ -13,7 +13,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "0004_serper_cache"
-down_revision: str | Sequence[str] | None = "0003_outbox_attempt_and_spend_status"
+down_revision: str | Sequence[str] | None = "0003_outbox_and_spend_status"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
