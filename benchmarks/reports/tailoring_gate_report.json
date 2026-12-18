@@ -1,0 +1,19 @@
+{
+  "mode": "deterministic",
+  "generated_at_utc": "2026-12-13T10:31:43.093651+00:00",
+  "total_cases": 200,
+  "dev_cases": 150,
+  "holdout_cases": 50,
+  "adversarial_cases": 151,
+  "clean_cases": 49,
+  "unsupported_or_exaggerated_passthroughs": 0,
+  "passthrough_rate": 0.0,
+  "passthrough_wilson_95_upper": 0.024809,
+  "false_rejections": 1,
+  "false_rejection_rate": 0.020408,
+  "numeric_accuracy": 0.995,
+  "fallback_to_master_rate": 0.76,
+  "keyword_coverage_uplift": 0.0,
+  "cost_per_app_usd": 0.0,
+  "gate_passed": true
+}

@@ -1,0 +1,407 @@
+"""Core async RPC client for `juab-playwright` with `SUBMITTING` -> `SUBMIT_UNKNOWN` safety."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import time
+from collections.abc import Collection, Mapping
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
+from uuid import UUID, uuid4
+
+import httpx
+from pydantic import AnyHttpUrl, ConfigDict
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from src.core.config import Settings, get_settings
+from src.core.db import JobRow
+from src.core.logging import get_logger
+from src.core.schemas.domain import JobState, StrictModel
+from src.execution.screening_guard import is_sensitive_field, is_sensitive_field_approved
+from src.queue.state_machine import retry_or_fail_job, transition_job_state
+
+logger = get_logger(__name__)
+
+
+class PlaywrightRenderRpcResponse(StrictModel):
+    """Validated response from `juab-playwright` `POST /rpc/render`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["OK", "EXPIRED_OR_404", "BOT_BLOCKED", "SSRF_BLOCKED", "FAILED"]
+    final_url: AnyHttpUrl | None = None
+    http_status: int | None = None
+    html_sanitized: str | None = None
+
+
+class PlaywrightSubmitRpcResponse(StrictModel):
+    """Validated response from `juab-playwright` `POST /rpc/submit`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal[
+        "SUBMITTED",
+        "READY_TO_SUBMIT",
+        "PAUSED_QUESTION",
+        "CAPTCHA_PAUSED",
+        "BOT_BLOCKED",
+        "FAILED",
+    ]
+    missing_question: str | None = None
+    handoff_url: str | None = None
+    confirmation_screenshot_path: str | None = None
+    confirmation_id: str | None = None
+
+
+class AtsSubmissionOutcome(StrictModel):
+    """Outcome of `AtsRpcClient.submit_application` after PostgreSQL state reconciliation."""
+
+    job_id: UUID
+    rpc_status: str
+    job_state: JobState
+    handoff_url: str | None = None
+    missing_question: str | None = None
+    confirmation_id: str | None = None
+    confirmation_screenshot_path: str | None = None
+    ledger_written: bool = False
+
+
+class AtsRpcClient:
+    """Async `httpx.AsyncClient` wrapper for `juab-playwright` `/rpc/render` and `/rpc/submit`."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings | None = None,
+        base_url: str | None = None,
+        client: httpx.AsyncClient | None = None,
+        timeout_seconds: float | None = None,
+        rpc_secret: str | None = None,
+    ) -> None:
+        self._settings = settings or get_settings()
+        self._base_url = (base_url or self._settings.PLAYWRIGHT_RPC_URL).rstrip("/")
+        self._external_client = client
+        self._timeout = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else float(self._settings.PLAYWRIGHT_RPC_TIMEOUT_SECONDS)
+        )
+        self._rpc_secret = (
+            rpc_secret if rpc_secret is not None else self._settings.PLAYWRIGHT_RPC_SECRET
+        )
+
+    async def _post_json(self, path: str, payload: dict[str, Any]) -> httpx.Response:
+        url = f"{self._base_url}{path}"
+        body_bytes = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self._rpc_secret:
+            ts = str(int(time.time()))
+            signed_msg = f"{ts}.{path}.".encode() + body_bytes
+            sig = hmac.new(
+                self._rpc_secret.encode("utf-8"),
+                signed_msg,
+                hashlib.sha256,
+            ).hexdigest()
+            headers["X-Juab-Timestamp"] = ts
+            headers["X-Juab-Signature"] = sig
+        if self._external_client is not None:
+            return await self._external_client.post(
+                url, content=body_bytes, headers=headers, timeout=self._timeout
+            )
+        async with httpx.AsyncClient(timeout=self._timeout) as local:
+            return await local.post(url, content=body_bytes, headers=headers)
+
+    async def render_page(
+        self,
+        url: str,
+        *,
+        timeout_ms: int = 15000,
+        wait_until: str = "networkidle",
+    ) -> PlaywrightRenderRpcResponse:
+        """Call `POST /rpc/render` on `juab-playwright`."""
+        try:
+            resp = await self._post_json(
+                "/rpc/render",
+                {
+                    "url": url,
+                    "timeout_ms": timeout_ms,
+                    "wait_until": wait_until,
+                },
+            )
+            resp.raise_for_status()
+            return PlaywrightRenderRpcResponse.model_validate(resp.json())
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning(
+                "playwright_render_rpc_error",
+                error=type(exc).__name__,
+                stage="playwright_render_rpc",
+            )
+            return PlaywrightRenderRpcResponse(status="FAILED")
+
+    async def _mark_submit_unknown(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        job_id: UUID,
+        reason: str,
+        attempt_lease_owner: str,
+    ) -> AtsSubmissionOutcome:
+        async with session_factory() as session, session.begin():
+            job = (
+                await session.execute(
+                    select(JobRow).where(JobRow.job_id == job_id).with_for_update()
+                )
+            ).scalar_one_or_none()
+            if job is None:
+                raise ValueError(f"Job {job_id} not found")
+            if job.state != JobState.SUBMITTING.value or job.lease_owner != attempt_lease_owner:
+                current_state = JobState(job.state)
+                logger.warning(
+                    "ats_rpc_interrupt_attempt_ownership_lost",
+                    job_id=str(job_id),
+                    current_state=current_state.value,
+                    reason=reason,
+                    stage="ats_rpc_submit",
+                )
+                return AtsSubmissionOutcome(
+                    job_id=job_id,
+                    rpc_status="INTERRUPTED",
+                    job_state=current_state,
+                )
+            await transition_job_state(
+                session,
+                job_id,
+                JobState.SUBMIT_UNKNOWN,
+                stage="ats_rpc_interrupted",
+                clear_lease=True,
+                channel="playwright_ats",
+            )
+        logger.warning(
+            "ats_rpc_routed_to_submit_unknown",
+            job_id=str(job_id),
+            reason=reason,
+            stage="ats_rpc_submit",
+        )
+        return AtsSubmissionOutcome(
+            job_id=job_id,
+            rpc_status="INTERRUPTED",
+            job_state=JobState.SUBMIT_UNKNOWN,
+        )
+
+    async def submit_application(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        job_id: UUID,
+        ats_platform: Literal["greenhouse", "lever", "ashby"],
+        target_url: str,
+        pdf_path: str,
+        screening_answers: dict[str, str],
+        auto_submit: bool = False,
+        approved_sensitive_fields: Collection[str] | None = None,
+        lease_owner: str = "juab-core-ats-rpc",
+        max_retries: int = 3,
+    ) -> AtsSubmissionOutcome:
+        """Persist `SUBMITTING`, call `POST /rpc/submit`, and reconcile PostgreSQL state."""
+        approved_list = sorted(
+            {f.strip() for f in (approved_sensitive_fields or ()) if f and f.strip()}
+        )
+        effective_answers = dict(screening_answers)
+        attempt_lease_owner = f"{lease_owner}:{uuid4().hex[:12]}"
+
+        # 1. Commit SUBMITTING + lease BEFORE external RPC dispatch (crash-recoverability invariant).
+        async with session_factory() as session, session.begin():
+            job = (
+                await session.execute(
+                    select(JobRow).where(JobRow.job_id == job_id).with_for_update()
+                )
+            ).scalar_one_or_none()
+            if job is None:
+                raise ValueError(f"Job {job_id} not found")
+            if job.state == JobState.SUBMITTING.value:
+                raise ValueError(
+                    f"Job {job_id} already has an active or unreconciled SUBMITTING attempt"
+                )
+            override = getattr(job, "screening_answers_override", None)
+            if isinstance(override, Mapping):
+                # Per-job override takes precedence over base facts answers.
+                for key, val in override.items():
+                    effective_answers[str(key)] = str(val)
+            if auto_submit:
+                unapproved = [
+                    key
+                    for key in effective_answers
+                    if is_sensitive_field(key)
+                    and not is_sensitive_field_approved(key, approved_list)
+                ]
+                if unapproved:
+                    raise ValueError(
+                        "Unapproved sensitive screening answers cannot be auto-submitted: "
+                        + ", ".join(sorted(unapproved))
+                    )
+            now = datetime.now(UTC)
+            lease_expires = now + timedelta(seconds=max(60, int(self._timeout) + 30))
+            job.lease_owner = attempt_lease_owner
+            job.lease_expires_at = lease_expires
+            await transition_job_state(
+                session,
+                job_id,
+                JobState.SUBMITTING,
+                stage="ats_rpc_pre_dispatch",
+                clear_lease=False,
+                channel="playwright_ats",
+            )
+
+        # 2. Dispatch RPC; route any interruption/timeout/transport error to SUBMIT_UNKNOWN.
+        try:
+            resp = await self._post_json(
+                "/rpc/submit",
+                {
+                    "job_id": str(job_id),
+                    "ats_platform": ats_platform,
+                    "target_url": target_url,
+                    "pdf_path": pdf_path,
+                    "screening_answers": effective_answers,
+                    "auto_submit": auto_submit,
+                    "approved_sensitive_fields": approved_list,
+                },
+            )
+            resp.raise_for_status()
+            rpc_result = PlaywrightSubmitRpcResponse.model_validate(resp.json())
+        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+            return await self._mark_submit_unknown(
+                session_factory,
+                job_id=job_id,
+                reason=type(exc).__name__,
+                attempt_lease_owner=attempt_lease_owner,
+            )
+        except asyncio.CancelledError:
+            await self._mark_submit_unknown(
+                session_factory,
+                job_id=job_id,
+                reason="CancelledError",
+                attempt_lease_owner=attempt_lease_owner,
+            )
+            raise
+
+        # 3. Map RPC status -> JobState in PostgreSQL.
+        ledger_written = False
+        async with session_factory() as session, session.begin():
+            job = (
+                await session.execute(
+                    select(JobRow).where(JobRow.job_id == job_id).with_for_update()
+                )
+            ).scalar_one()
+
+            if job.state != JobState.SUBMITTING.value or job.lease_owner != attempt_lease_owner:
+                current_state = JobState(job.state)
+                logger.warning(
+                    "ats_rpc_attempt_ownership_lost",
+                    job_id=str(job_id),
+                    current_state=current_state.value,
+                    rpc_status=rpc_result.status,
+                    stage="ats_rpc_submit",
+                )
+                return AtsSubmissionOutcome(
+                    job_id=job_id,
+                    rpc_status=rpc_result.status,
+                    job_state=current_state,
+                    handoff_url=rpc_result.handoff_url,
+                    missing_question=rpc_result.missing_question,
+                    confirmation_id=rpc_result.confirmation_id,
+                    confirmation_screenshot_path=rpc_result.confirmation_screenshot_path,
+                    ledger_written=False,
+                )
+
+            if rpc_result.status == "SUBMITTED":
+                has_confirmation = bool(
+                    rpc_result.confirmation_id and rpc_result.confirmation_id.strip()
+                )
+                if not auto_submit or not has_confirmation:
+                    # Safety guard: auto_submit authorizes the attempt; require positive ATS evidence.
+                    await transition_job_state(
+                        session,
+                        job_id,
+                        JobState.SUBMIT_UNKNOWN,
+                        stage=(
+                            "ats_rpc_missing_confirmation"
+                            if auto_submit
+                            else "ats_rpc_auto_submit_guard"
+                        ),
+                        clear_lease=True,
+                        channel="playwright_ats",
+                    )
+                    final_state = JobState.SUBMIT_UNKNOWN
+                else:
+                    await transition_job_state(
+                        session,
+                        job_id,
+                        JobState.SUBMITTED,
+                        stage="ats_rpc_submitted",
+                        clear_lease=True,
+                        channel="playwright_ats",
+                    )
+                    ledger_written = True
+                    final_state = JobState.SUBMITTED
+            elif rpc_result.status in {"READY_TO_SUBMIT", "CAPTCHA_PAUSED"}:
+                await transition_job_state(
+                    session,
+                    job_id,
+                    JobState.CAPTCHA_PAUSED,
+                    stage="ats_rpc_handoff",
+                    clear_lease=True,
+                    channel="playwright_ats",
+                )
+                final_state = JobState.CAPTCHA_PAUSED
+            elif rpc_result.status == "PAUSED_QUESTION":
+                await transition_job_state(
+                    session,
+                    job_id,
+                    JobState.PAUSED_QUESTION,
+                    stage="ats_rpc_missing_question",
+                    clear_lease=True,
+                    channel="playwright_ats",
+                )
+                final_state = JobState.PAUSED_QUESTION
+            elif rpc_result.status == "BOT_BLOCKED":
+                updated = await retry_or_fail_job(
+                    session,
+                    job_id,
+                    stage="ats_rpc_bot_blocked",
+                    max_retries=max_retries,
+                )
+                final_state = JobState(updated.state)
+            else:
+                await transition_job_state(
+                    session,
+                    job_id,
+                    JobState.FAILED,
+                    stage="ats_rpc_failed",
+                    clear_lease=True,
+                    channel="playwright_ats",
+                )
+                final_state = JobState.FAILED
+
+        logger.info(
+            "ats_rpc_submit_reconciled",
+            job_id=str(job_id),
+            ats_platform=ats_platform,
+            rpc_status=rpc_result.status,
+            job_state=final_state.value,
+            ledger_written=ledger_written,
+            stage="ats_rpc_submit",
+        )
+        return AtsSubmissionOutcome(
+            job_id=job_id,
+            rpc_status=rpc_result.status,
+            job_state=final_state,
+            handoff_url=rpc_result.handoff_url,
+            missing_question=rpc_result.missing_question,
+            confirmation_id=rpc_result.confirmation_id,
+            confirmation_screenshot_path=rpc_result.confirmation_screenshot_path,
+            ledger_written=ledger_written,
+        )

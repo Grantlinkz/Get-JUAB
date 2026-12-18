@@ -1,0 +1,161 @@
+"""12-Factor environment configuration for Get JUAB (get-juab v1.1)."""
+
+from functools import lru_cache
+from typing import Any, Literal
+
+from pydantic import Field, model_validator
+from pydantic_settings import (
+    BaseSettings,
+    DotEnvSettingsSource,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
+
+
+class _StrictDotEnvSettingsSource(DotEnvSettingsSource):
+    """Dotenv source that rejects unknown keys while leaving process env vars ignored."""
+
+    def __call__(self) -> dict[str, Any]:
+        declared = set(self.settings_cls.model_fields.keys())
+        unknown = sorted(key for key in self.env_vars if key not in declared)
+        if unknown:
+            raise ValueError(f"Unknown keys in dotenv file: {', '.join(unknown)}")
+        return super().__call__()
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment variables or `.env`."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=True,
+    )
+
+    # --- Runtime & Security ---
+    ENVIRONMENT: Literal["development", "staging", "production", "test"] = "development"
+    LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    TAILSCALE_BIND_HOST: str = "127.0.0.1"
+    AUTO_SUBMIT: bool = False
+    DRAIN_TIMEOUT_SECONDS: int = Field(default=30, ge=1, le=30)
+
+    # --- PostgreSQL 16 + pgvector ---
+    POSTGRES_USER: str = "juab"
+    POSTGRES_PASSWORD: str = "juab_dev_password"
+    POSTGRES_DB: str = "juab"
+    DATABASE_URL: str = "postgresql+asyncpg://juab:juab_dev_password@localhost:5432/juab"
+
+    # --- Local Workstation Ollama over Tailscale ---
+    OLLAMA_TAILSCALE_URL: str = "http://100.64.0.10:11434"
+    OLLAMA_MODEL: str = "qwen2.5:14b"
+    OLLAMA_TIMEOUT_SECONDS: float = Field(default=3.0, gt=0.0, le=30.0)
+
+    # --- Cloud LLM & Embeddings (LiteLLM) ---
+    OPENAI_API_KEY: str = ""
+    ANTHROPIC_API_KEY: str = ""
+    EMBEDDING_MODEL: str = "text-embedding-3-small"
+    CLOUD_MINI_MODEL: str = "openai/gpt-4o-mini"
+    TAILOR_MODEL: str = "openai/gpt-4o-mini"
+    NLI_JUDGE_MODEL: str = "anthropic/claude-3-5-haiku-latest"
+
+    # --- Budget Governor (Hard Cap <= $50/month) ---
+    BUDGET_MONTHLY_CAP_USD: float = Field(default=49.00, gt=0.0, le=50.0)
+    BUDGET_VPS_FIXED_MONTHLY_USD: float = Field(default=17.00, ge=0.0, le=50.0)
+    BUDGET_DAILY_SOFT_USD: float = Field(default=1.10, gt=0.0, allow_inf_nan=False)
+    BUDGET_DAILY_HARD_USD: float = Field(default=1.60, gt=0.0, allow_inf_nan=False)
+    TAILORING_COST_CAP_PER_APP_USD: float = Field(default=0.10, gt=0.0, le=0.50)
+
+    # --- Calibrated Gate Thresholds ---
+    GEO_MIN_CONFIDENCE: float = Field(default=0.85, ge=0.0, le=1.0)
+    GEO_MIN_UTC1_OVERLAP_HOURS: float = Field(default=3.0, ge=0.0, le=24.0)
+    PREFILTER_ARCHETYPE_FLOOR: float = Field(default=0.55, ge=0.0, le=1.0)
+    HITL_PREAPPROVAL_GATE: float = Field(default=0.72, ge=0.0, le=1.0)
+    HITL_MAX_DAILY_INTERRUPTS: int = Field(default=12, ge=1, le=50)
+    EMPLOYER_COOLDOWN_DAYS: int = Field(default=14, ge=1, le=90)
+
+    # --- Tier B Search & Email (Resend + IMAP) ---
+    SERPER_API_KEY: str = ""
+    RESEND_API_KEY: str = ""
+    RESEND_WEBHOOK_SECRET: str = ""
+    RESEND_FROM_EMAIL: str = "apply@apply.yourdomain.com"
+    IMAP_HOST: str = "imap.yourdomain.com"
+    IMAP_PORT: int = Field(default=993, ge=1, le=65535)
+    IMAP_USER: str = "apply@apply.yourdomain.com"
+    IMAP_PASSWORD: str = ""
+
+    # --- Isolated Playwright Runner ---
+    PLAYWRIGHT_RPC_URL: str = "http://juab-playwright:8100"
+    PLAYWRIGHT_RPC_TIMEOUT_SECONDS: int = Field(default=60, ge=5, le=300)
+    PLAYWRIGHT_RPC_SECRET: str = ""
+
+    # --- PII-Free Telegram Summary Bot ---
+    TELEGRAM_BOT_TOKEN: str = ""
+    TELEGRAM_CHAT_ID: str = ""
+    JUAB_WEB_BASE_URL: str = "http://100.64.0.20:3000"
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        strict_dotenv: PydanticBaseSettingsSource = dotenv_settings
+        if isinstance(dotenv_settings, DotEnvSettingsSource):
+            strict_dotenv = _StrictDotEnvSettingsSource(
+                settings_cls,
+                env_file=dotenv_settings.env_file,
+                env_file_encoding=dotenv_settings.env_file_encoding,
+                case_sensitive=dotenv_settings.case_sensitive,
+                env_prefix=dotenv_settings.env_prefix,
+                env_nested_delimiter=dotenv_settings.env_nested_delimiter,
+                env_ignore_empty=dotenv_settings.env_ignore_empty,
+                env_parse_none_str=dotenv_settings.env_parse_none_str,
+                env_parse_enums=dotenv_settings.env_parse_enums,
+            )
+        return (init_settings, env_settings, strict_dotenv, file_secret_settings)
+
+    @model_validator(mode="after")
+    def _validate_budget_caps(self) -> "Settings":
+        if self.BUDGET_DAILY_SOFT_USD > self.BUDGET_DAILY_HARD_USD:
+            raise ValueError("BUDGET_DAILY_SOFT_USD must not exceed BUDGET_DAILY_HARD_USD")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_cross_family_models(self) -> "Settings":
+        tailor_family = extract_model_family(self.TAILOR_MODEL)
+        judge_family = extract_model_family(self.NLI_JUDGE_MODEL)
+        if tailor_family == judge_family:
+            raise ValueError(
+                "ADR-002 violation: TAILOR_MODEL and NLI_JUDGE_MODEL must belong to "
+                f"distinct model families (both resolved to '{tailor_family}')"
+            )
+        return self
+
+
+def extract_model_family(model_id: str) -> str:
+    """Extract normalized provider/model family from a LiteLLM model identifier."""
+    cleaned = model_id.strip().lower()
+    if "/" in cleaned:
+        provider, _ = cleaned.split("/", 1)
+        return provider.strip()
+    if cleaned.startswith(("gpt-", "o1", "o3", "o4", "text-embedding-")):
+        return "openai"
+    if cleaned.startswith("claude-"):
+        return "anthropic"
+    if cleaned.startswith("gemini-"):
+        return "google"
+    if cleaned.startswith("qwen"):
+        return "ollama"
+    if cleaned.startswith("llama"):
+        return "meta"
+    return cleaned.split("-", 1)[0].split(":", 1)[0]
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached application settings singleton."""
+    return Settings()

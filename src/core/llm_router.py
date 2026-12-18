@@ -1,0 +1,437 @@
+"""LiteLLM async router with Tailscale Ollama > 3s failover and Budget Governor enforcement."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from dataclasses import dataclass
+from typing import Any
+from uuid import UUID
+
+import httpx
+import litellm
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.budget import BudgetGovernor
+from src.core.config import Settings, extract_model_family, get_settings
+from src.core.logging import get_logger
+
+logger = get_logger(__name__)
+
+_LOCAL_FAILOVER_EXCEPTIONS = (
+    asyncio.TimeoutError,
+    TimeoutError,
+    httpx.TimeoutException,
+    httpx.ConnectError,
+    ConnectionError,
+    OSError,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class LLMCallResult:
+    """Structured result from `LiteLLMRouter`."""
+
+    content: str
+    model: str
+    route: str
+    cost_usd: float
+    duration_ms: float
+    used_fallback: bool = False
+
+
+def _extract_content(response: Any) -> str:
+    choices = getattr(response, "choices", None)
+    if not choices:
+        return ""
+    message = getattr(choices[0], "message", None)
+    if message is None:
+        return ""
+    content = getattr(message, "content", None)
+    return str(content) if content is not None else ""
+
+
+def _lookup_model_token_rates(model: str) -> tuple[float, float]:
+    """Return `(input_cost_per_token, output_cost_per_token)` or raise `ValueError` if unknown."""
+    candidates = [model]
+    if "/" in model:
+        candidates.append(model.split("/", 1)[1])
+
+    for candidate in candidates:
+        try:
+            info = litellm.get_model_info(candidate)
+        except Exception:
+            info = None
+        if isinstance(info, dict):
+            in_rate = info.get("input_cost_per_token")
+            out_rate = info.get("output_cost_per_token")
+            if (
+                isinstance(in_rate, (int, float))
+                and isinstance(out_rate, (int, float))
+                and in_rate >= 0.0
+                and out_rate >= 0.0
+            ):
+                return float(in_rate), float(out_rate)
+        mc_entry = litellm.model_cost.get(candidate)
+        if isinstance(mc_entry, dict):
+            in_rate = mc_entry.get("input_cost_per_token")
+            out_rate = mc_entry.get("output_cost_per_token")
+            if (
+                isinstance(in_rate, (int, float))
+                and isinstance(out_rate, (int, float))
+                and in_rate >= 0.0
+                and out_rate >= 0.0
+            ):
+                return float(in_rate), float(out_rate)
+
+    raise ValueError(f"Unknown pricing for cloud model '{model}'")
+
+
+def estimate_cloud_cost_usd(
+    *,
+    model: str,
+    messages: list[dict[str, str]],
+    max_tokens: int,
+) -> float:
+    """Compute a conservative upper-bound USD cost from input, output limit, and model rates."""
+    in_rate, out_rate = _lookup_model_token_rates(model)
+    total_chars = sum(len(str(m.get("content", ""))) for m in messages)
+    est_input_tokens = max(1, (total_chars // 3) + 64 * max(1, len(messages)))
+    est_output_tokens = max(0, int(max_tokens))
+    return (est_input_tokens * in_rate) + (est_output_tokens * out_rate)
+
+
+def _compute_settled_cost_usd(response: Any, model: str) -> float | None:
+    """Return exact LiteLLM completion cost, or `None` when settlement data is missing."""
+    try:
+        cost = litellm.completion_cost(completion_response=response, model=model)
+        if isinstance(cost, (int, float)) and cost >= 0.0:
+            return float(cost)
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_cloud_api_key(settings: Settings, model: str) -> str | None:
+    """Resolve provider API key from `Settings` so `.env` overrides take effect."""
+    family = extract_model_family(model)
+    if family == "openai":
+        return settings.OPENAI_API_KEY.strip() or None
+    if family == "anthropic":
+        return settings.ANTHROPIC_API_KEY.strip() or None
+    return None
+
+
+class LiteLLMRouter:
+    """Async LLM router enforcing local-first failover and Budget Governor caps."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings | None = None,
+        budget_governor: BudgetGovernor | None = None,
+    ) -> None:
+        self._settings = settings or get_settings()
+        self._budget = budget_governor or BudgetGovernor(self._settings)
+
+    async def call_local_first(
+        self,
+        session: AsyncSession,
+        *,
+        messages: list[dict[str, str]],
+        stage: str,
+        job_id: UUID | None = None,
+        trace_id: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int = 1024,
+        response_format: dict[str, Any] | None = None,
+    ) -> LLMCallResult:
+        """Try Tailscale Ollama with `OLLAMA_TIMEOUT_SECONDS`; failover to `CLOUD_MINI_MODEL`."""
+        ollama_model = (
+            self._settings.OLLAMA_MODEL
+            if self._settings.OLLAMA_MODEL.startswith("ollama/")
+            else f"ollama/{self._settings.OLLAMA_MODEL}"
+        )
+        started = time.perf_counter()
+        kwargs: dict[str, Any] = {
+            "model": ollama_model,
+            "messages": messages,
+            "api_base": self._settings.OLLAMA_TAILSCALE_URL,
+            "timeout": self._settings.OLLAMA_TIMEOUT_SECONDS,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if response_format is not None:
+            kwargs["response_format"] = response_format
+
+        try:
+            response = await asyncio.wait_for(
+                litellm.acompletion(**kwargs),
+                timeout=self._settings.OLLAMA_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            if (
+                not isinstance(exc, _LOCAL_FAILOVER_EXCEPTIONS)
+                and "timeout" not in str(exc).lower()
+            ):
+                raise
+            logger.warning(
+                "ollama_failover_to_cloud_mini",
+                trace_id=trace_id,
+                job_id=str(job_id) if job_id else None,
+                stage=stage,
+                timeout_seconds=self._settings.OLLAMA_TIMEOUT_SECONDS,
+                error_type=type(exc).__name__,
+            )
+            return await self.call_cloud(
+                session,
+                model=self._settings.CLOUD_MINI_MODEL,
+                messages=messages,
+                stage=stage,
+                job_id=job_id,
+                trace_id=trace_id,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_format=response_format,
+                route="cloud_mini_fallback",
+                used_fallback=True,
+            )
+
+        duration_ms = (time.perf_counter() - started) * 1000.0
+        await self._budget.record_spend(
+            session,
+            service="llm_local",
+            stage=stage,
+            model_or_provider=ollama_model,
+            cost_usd=0.0,
+            job_id=job_id,
+            route="local_ollama",
+        )
+        logger.info(
+            "llm_call_completed",
+            trace_id=trace_id,
+            job_id=str(job_id) if job_id else None,
+            stage=stage,
+            route="local_ollama",
+            model=ollama_model,
+            cost_usd=0.0,
+            duration_ms=round(duration_ms, 2),
+        )
+        return LLMCallResult(
+            content=_extract_content(response),
+            model=ollama_model,
+            route="local_ollama",
+            cost_usd=0.0,
+            duration_ms=duration_ms,
+            used_fallback=False,
+        )
+
+    async def call_cloud(
+        self,
+        session: AsyncSession,
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+        stage: str,
+        job_id: UUID | None = None,
+        trace_id: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int = 1024,
+        response_format: dict[str, Any] | None = None,
+        route: str = "cloud",
+        used_fallback: bool = False,
+        estimated_cost_usd: float = 0.0,
+    ) -> LLMCallResult:
+        """Execute a cloud LLM call guarded by `BudgetGovernor`."""
+        computed_estimate = estimate_cloud_cost_usd(
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+        )
+        effective_estimate = max(float(estimated_cost_usd), computed_estimate)
+        spend_id = await self._budget.reserve_cloud_call(
+            session,
+            estimated_cost_usd=effective_estimate,
+            stage=stage,
+            model_or_provider=model,
+            job_id=job_id,
+        )
+
+        started = time.perf_counter()
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if response_format is not None:
+            kwargs["response_format"] = response_format
+        api_key = _resolve_cloud_api_key(self._settings, model)
+        if api_key is not None:
+            kwargs["api_key"] = api_key
+
+        try:
+            response = await litellm.acompletion(**kwargs)
+        except Exception:
+            await self._budget.settle_reservation(
+                session,
+                spend_id=spend_id,
+                status="released",
+                stage=stage,
+                model_or_provider=model,
+                job_id=job_id,
+                route=route,
+            )
+            raise
+
+        duration_ms = (time.perf_counter() - started) * 1000.0
+        settled_cost = _compute_settled_cost_usd(response, model)
+        if settled_cost is None:
+            logger.warning(
+                "cloud_spend_needs_reconciliation",
+                trace_id=trace_id,
+                job_id=str(job_id) if job_id else None,
+                stage=stage,
+                model=model,
+                reserved_usd=round(effective_estimate, 6),
+            )
+            await self._budget.settle_reservation(
+                session,
+                spend_id=spend_id,
+                status="needs_reconciliation",
+                stage=stage,
+                model_or_provider=model,
+                job_id=job_id,
+                route=route,
+            )
+            reported_cost = effective_estimate
+        else:
+            await self._budget.settle_reservation(
+                session,
+                spend_id=spend_id,
+                status="settled",
+                actual_cost_usd=settled_cost,
+                stage=stage,
+                model_or_provider=model,
+                job_id=job_id,
+                route=route,
+            )
+            reported_cost = settled_cost
+
+        logger.info(
+            "llm_call_completed",
+            trace_id=trace_id,
+            job_id=str(job_id) if job_id else None,
+            stage=stage,
+            route=route,
+            model=model,
+            cost_usd=round(reported_cost, 6),
+            duration_ms=round(duration_ms, 2),
+        )
+        return LLMCallResult(
+            content=_extract_content(response),
+            model=model,
+            route=route,
+            cost_usd=reported_cost,
+            duration_ms=duration_ms,
+            used_fallback=used_fallback,
+        )
+
+    async def embed_cloud(
+        self,
+        session: AsyncSession,
+        *,
+        texts: list[str],
+        model: str | None = None,
+        stage: str = "prefilter_embedding",
+        job_id: UUID | None = None,
+        trace_id: str | None = None,
+        estimated_cost_usd: float = 0.0,
+    ) -> list[list[float]]:
+        """Compute cloud embeddings via LiteLLM guarded by `BudgetGovernor`."""
+        if not texts:
+            return []
+
+        embed_model = model or self._settings.EMBEDDING_MODEL
+        in_rate, _ = _lookup_model_token_rates(embed_model)
+        total_chars = sum(len(t) for t in texts)
+        est_input_tokens = max(1, (total_chars // 3) + 16 * len(texts))
+        computed_estimate = est_input_tokens * in_rate
+        effective_estimate = max(float(estimated_cost_usd), computed_estimate)
+
+        spend_id = await self._budget.reserve_cloud_call(
+            session,
+            estimated_cost_usd=effective_estimate,
+            stage=stage,
+            model_or_provider=embed_model,
+            job_id=job_id,
+        )
+
+        started = time.perf_counter()
+        embed_kwargs: dict[str, Any] = {"model": embed_model, "input": texts}
+        api_key = _resolve_cloud_api_key(self._settings, embed_model)
+        if api_key is not None:
+            embed_kwargs["api_key"] = api_key
+        try:
+            response = await litellm.aembedding(**embed_kwargs)
+        except Exception:
+            await self._budget.settle_reservation(
+                session,
+                spend_id=spend_id,
+                status="released",
+                stage=stage,
+                model_or_provider=embed_model,
+                job_id=job_id,
+                route="llm_cloud",
+            )
+            raise
+
+        duration_ms = (time.perf_counter() - started) * 1000.0
+        settled_cost = _compute_settled_cost_usd(response, embed_model)
+        if settled_cost is None:
+            await self._budget.settle_reservation(
+                session,
+                spend_id=spend_id,
+                status="needs_reconciliation",
+                stage=stage,
+                model_or_provider=embed_model,
+                job_id=job_id,
+                route="llm_cloud",
+            )
+            reported_cost = effective_estimate
+        else:
+            await self._budget.settle_reservation(
+                session,
+                spend_id=spend_id,
+                status="settled",
+                actual_cost_usd=settled_cost,
+                stage=stage,
+                model_or_provider=embed_model,
+                job_id=job_id,
+                route="llm_cloud",
+            )
+            reported_cost = settled_cost
+
+        data = getattr(response, "data", None)
+        if not isinstance(data, list) or len(data) != len(texts):
+            raise ValueError("Embedding response data count does not match input texts")
+
+        vectors: list[list[float]] = []
+        for item in data:
+            emb = item["embedding"] if isinstance(item, dict) else getattr(item, "embedding", None)
+            if not isinstance(emb, list):
+                raise ValueError("Invalid embedding vector in LiteLLM response")
+            vectors.append([float(v) for v in emb])
+
+        logger.info(
+            "embedding_call_completed",
+            trace_id=trace_id,
+            job_id=str(job_id) if job_id else None,
+            stage=stage,
+            route="llm_cloud",
+            model=embed_model,
+            count=len(vectors),
+            cost_usd=round(reported_cost, 6),
+            duration_ms=round(duration_ms, 2),
+        )
+        return vectors

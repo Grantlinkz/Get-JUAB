@@ -1,0 +1,356 @@
+"""Polite robots.txt-compliant Tier A job-board crawlers (MyJobMag, Jobberman, TrulyRemote)."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import UTC, datetime
+from html.parser import HTMLParser
+from typing import ClassVar, Protocol
+from urllib.parse import urljoin, urlparse
+from urllib.robotparser import RobotFileParser
+from uuid import uuid4
+
+import httpx
+from pydantic import TypeAdapter
+
+from src.core.logging import get_logger
+from src.core.schemas.domain import JobSpec, JobState
+from src.ingestion.health import ConnectorHealthMonitor
+from src.intelligence.sanitizer import sanitize_text
+from src.queue.employer import canonicalize_url, extract_employer_entity
+
+logger = get_logger(__name__)
+
+_ANY_URL_ADAPTER = TypeAdapter(str)
+_JS_SHELL_MARKERS: tuple[str, ...] = (
+    "enable javascript",
+    "__next_data__",
+    'id="root"></div>',
+    'id="app"></div>',
+    "loading...",
+)
+
+
+class RenderResponseLike(Protocol):
+    """Minimal protocol for `juab-playwright` `/rpc/render` response."""
+
+    status: str
+    html_sanitized: str | None
+
+
+class PlaywrightRenderClient(Protocol):
+    """Protocol for delegating JS-heavy pages to `juab-playwright` `POST /rpc/render`."""
+
+    async def render_page(
+        self,
+        url: str,
+        *,
+        timeout_ms: int = 15000,
+        wait_until: str = "networkidle",
+    ) -> RenderResponseLike: ...
+
+
+class _JobCardHTMLParser(HTMLParser):
+    """Stdlib HTML parser extracting job links, titles, companies, and snippets."""
+
+    def __init__(self, base_url: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self._base_url = base_url
+        self.cards: list[dict[str, str]] = []
+        self._in_card = False
+        self._card_depth = 0
+        self._current_href = ""
+        self._current_title_parts: list[str] = []
+        self._current_company_parts: list[str] = []
+        self._current_desc_parts: list[str] = []
+        self._capture_target: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        classes = attr_map.get("class", "").lower()
+        tag_l = tag.lower()
+
+        is_card_root = tag_l in {"article", "li", "div"} and any(
+            tok in classes for tok in ("job-card", "job-listing", "job_item", "search-result")
+        )
+        if not self._in_card and is_card_root:
+            self._in_card = True
+            self._card_depth = 1
+            raw_data_url = attr_map.get("data-url", "")
+            self._current_href = urljoin(self._base_url, raw_data_url) if raw_data_url else ""
+            self._current_title_parts = []
+            self._current_company_parts = []
+            self._current_desc_parts = []
+            self._capture_target = None
+            return
+
+        if self._in_card:
+            self._card_depth += 1
+            if tag_l == "a" and not self._current_href and attr_map.get("href"):
+                self._current_href = urljoin(self._base_url, attr_map["href"])
+                self._capture_target = "title"
+            elif any(tok in classes for tok in ("company", "employer")):
+                self._capture_target = "company"
+            elif any(tok in classes for tok in ("title", "job-title")) or tag_l in {"h2", "h3"}:
+                self._capture_target = "title"
+            elif any(tok in classes for tok in ("summary", "description", "snippet")):
+                self._capture_target = "desc"
+
+    def handle_data(self, data: str) -> None:
+        if not self._in_card:
+            return
+        text = data.strip()
+        if not text:
+            return
+        if self._capture_target == "title":
+            self._current_title_parts.append(text)
+        elif self._capture_target == "company":
+            self._current_company_parts.append(text)
+        elif self._capture_target == "desc":
+            self._current_desc_parts.append(text)
+        else:
+            self._current_desc_parts.append(text)
+
+    def handle_endtag(self, tag: str) -> None:
+        if not self._in_card:
+            return
+        self._capture_target = None
+        self._card_depth -= 1
+        if self._card_depth <= 0:
+            title = " ".join(self._current_title_parts).strip()
+            company = " ".join(self._current_company_parts).strip() or "Unknown"
+            desc = " ".join(self._current_desc_parts).strip() or title
+            if self._current_href and title:
+                self.cards.append(
+                    {
+                        "url": self._current_href,
+                        "title": title,
+                        "company": company,
+                        "description": desc,
+                    }
+                )
+            self._in_card = False
+
+
+def parse_board_html(
+    html_text: str,
+    *,
+    base_url: str,
+    connector: str,
+    trace_id: str | None = None,
+) -> list[JobSpec]:
+    """Parse job cards from static or rendered HTML using stdlib `html.parser`."""
+    parser = _JobCardHTMLParser(base_url)
+    parser.feed(html_text)
+    parser.close()
+
+    jobs: list[JobSpec] = []
+    for card in parser.cards:
+        canonical = canonicalize_url(card["url"])
+        company = sanitize_text(card["company"]) or "Unknown"
+        title = sanitize_text(card["title"])
+        desc = sanitize_text(card["description"]) or title
+        if not title:
+            continue
+        jobs.append(
+            JobSpec(
+                job_id=uuid4(),
+                source_tier="tier_a",
+                connector=connector,
+                canonical_url=_ANY_URL_ADAPTER.validate_python(canonical),  # type: ignore[arg-type]
+                ats_req_id=None,
+                company_name=company,
+                employer_entity=extract_employer_entity(company, canonical),
+                role_title=title,
+                raw_description_sanitized=desc,
+                state=JobState.DISCOVERED,
+                discovered_at=datetime.now(UTC),
+                trace_id=trace_id or f"ingest-{connector}-{uuid4().hex[:12]}",
+            )
+        )
+    return jobs
+
+
+def _looks_js_heavy(html_text: str) -> bool:
+    lowered = html_text.lower()
+    return any(marker in lowered for marker in _JS_SHELL_MARKERS)
+
+
+class PoliteBoardCrawler:
+    """`robots.txt`-compliant, rate-limited Tier A crawler for niche job boards."""
+
+    BOARD_URLS: ClassVar[dict[str, str]] = {
+        "myjobmag": "https://www.myjobmag.com/jobs",
+        "jobberman": "https://www.jobberman.com/jobs",
+        "trulyremote": "https://trulyremote.co/",
+    }
+
+    def __init__(
+        self,
+        *,
+        client: httpx.AsyncClient | None = None,
+        render_client: PlaywrightRenderClient | None = None,
+        health_monitor: ConnectorHealthMonitor | None = None,
+        user_agent: str = "GetJUABBot/1.1 (+https://apply.yourdomain.com)",
+        default_delay_seconds: float = 1.0,
+        timeout_seconds: float = 15.0,
+    ) -> None:
+        self._external_client = client
+        self._render_client = render_client
+        self._health = health_monitor or ConnectorHealthMonitor()
+        self._user_agent = user_agent
+        self._default_delay_seconds = max(0.0, default_delay_seconds)
+        self._timeout = timeout_seconds
+        self._robots_cache: dict[str, RobotFileParser] = {}
+        self._last_host_fetch: dict[str, float] = {}
+        self._host_locks: dict[str, asyncio.Lock] = {}
+
+    async def _fetch_once(self, url: str) -> tuple[int, str, str | None]:
+        headers = {"User-Agent": self._user_agent}
+        if self._external_client is not None:
+            resp = await self._external_client.get(
+                url, headers=headers, timeout=self._timeout, follow_redirects=False
+            )
+        else:
+            async with httpx.AsyncClient(timeout=self._timeout, follow_redirects=False) as client:
+                resp = await client.get(url, headers=headers)
+        location = (
+            resp.headers.get("location") if resp.status_code in {301, 302, 303, 307, 308} else None
+        )
+        return resp.status_code, resp.text, location
+
+    async def _fetch_text(self, url: str) -> tuple[int, str]:
+        current_url = url
+        for _ in range(10):
+            status_code, text, location = await self._fetch_once(current_url)
+            if location:
+                current_url = urljoin(current_url, location)
+                continue
+            return status_code, text
+        return status_code, text
+
+    async def _get_robot_parser(self, url: str) -> RobotFileParser:
+        parsed = urlparse(url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        cached = self._robots_cache.get(origin)
+        if cached is not None:
+            return cached
+
+        rp = RobotFileParser()
+        robots_url = f"{origin}/robots.txt"
+        rp.set_url(robots_url)
+        try:
+            status_code, body = await self._fetch_text(robots_url)
+            if status_code == 200:
+                rp.parse(body.splitlines())
+            elif status_code in {401, 403}:
+                rp.parse(["User-agent: *", "Disallow: /"])
+            else:
+                rp.parse(["User-agent: *", "Allow: /"])
+        except httpx.HTTPError:
+            rp.parse(["User-agent: *", "Allow: /"])
+        self._robots_cache[origin] = rp
+        return rp
+
+    async def _respect_rate_limit(self, host: str, rp: RobotFileParser) -> None:
+        lock = self._host_locks.setdefault(host, asyncio.Lock())
+        async with lock:
+            crawl_delay = rp.crawl_delay(self._user_agent)
+            delay = float(crawl_delay) if crawl_delay is not None else self._default_delay_seconds
+            last_ts = self._last_host_fetch.get(host)
+            if last_ts is not None and delay > 0:
+                elapsed = time.monotonic() - last_ts
+                if elapsed < delay:
+                    await asyncio.sleep(delay - elapsed)
+            self._last_host_fetch[host] = time.monotonic()
+
+    async def crawl_board(
+        self,
+        connector: str,
+        *,
+        url: str | None = None,
+        trace_id: str | None = None,
+    ) -> list[JobSpec]:
+        """Crawl a board URL while honoring `robots.txt` and per-host `Crawl-delay`."""
+        target_url = url or self.BOARD_URLS.get(connector)
+        if not target_url:
+            raise ValueError(f"Unknown board connector: {connector}")
+
+        started = time.perf_counter()
+        current_url = target_url
+        status_code = 0
+        html_text = ""
+        try:
+            for _ in range(10):
+                rp = await self._get_robot_parser(current_url)
+                if not rp.can_fetch(self._user_agent, current_url):
+                    elapsed_ms = (time.perf_counter() - started) * 1000.0
+                    self._health.record_fetch(
+                        connector, status="robots_blocked", latency_ms=elapsed_ms
+                    )
+                    logger.info(
+                        "crawler_robots_disallowed",
+                        connector=connector,
+                        stage="ingestion_tier_a",
+                    )
+                    return []
+
+                host = urlparse(current_url).netloc.lower()
+                await self._respect_rate_limit(host, rp)
+                status_code, html_text, next_location = await self._fetch_once(current_url)
+                if next_location:
+                    current_url = urljoin(current_url, next_location)
+                    continue
+                break
+            else:
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                self._health.record_fetch(connector, status="http_error", latency_ms=elapsed_ms)
+                return []
+
+            if status_code >= 400:
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                self._health.record_fetch(connector, status="http_error", latency_ms=elapsed_ms)
+                return []
+        except httpx.HTTPError as exc:
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            self._health.record_fetch(connector, status="http_error", latency_ms=elapsed_ms)
+            logger.warning(
+                "crawler_http_error",
+                connector=connector,
+                error=type(exc).__name__,
+                stage="ingestion_tier_a",
+            )
+            return []
+
+        jobs = parse_board_html(
+            html_text,
+            base_url=current_url,
+            connector=connector,
+            trace_id=trace_id,
+        )
+
+        if not jobs and _looks_js_heavy(html_text) and self._render_client is not None:
+            rendered = await self._render_client.render_page(current_url)
+            if rendered.status != "OK":
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                self._health.record_fetch(connector, status="http_error", latency_ms=elapsed_ms)
+                return []
+            if rendered.html_sanitized:
+                rendered_base = str(getattr(rendered, "final_url", None) or current_url)
+                jobs = parse_board_html(
+                    rendered.html_sanitized,
+                    base_url=rendered_base,
+                    connector=connector,
+                    trace_id=trace_id,
+                )
+
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        self._health.record_fetch(
+            connector,
+            status="ok" if jobs else "empty",
+            yielded=len(jobs),
+            unique_yielded=len(jobs),
+            latency_ms=elapsed_ms,
+        )
+        return jobs

@@ -1,0 +1,93 @@
+# Local planning & reference PDFs (distilled into .ai/)
+tasks/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+secrets/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+/lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+.venv/
+venv/
+ENV/
+env/
+.uv/
+
+# Testing, Typechecking & Linting Caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+*.cover
+.hypothesis/
+.tox/
+.nox/
+
+# Playwright & Browser Runtime Artifacts
+playwright_runner/.cache/
+ms-playwright/
+*.har
+artifacts/
+screenshots/
+
+# PostgreSQL / Local Data / WAL Backups
+pgdata/
+wal_archive/
+*.sql.gz
+*.dump
+
+# Next.js / Web UI (web/)
+web/node_modules/
+web/.next/
+web/out/
+web/build/
+web/npm-debug.log*
+web/yarn-debug.log*
+web/yarn-error.log*
+web/.pnpm-debug.log*
+web/next-env.d.ts
+
+# Logs & Runtime Outputs
+logs/
+*.log
+generated_pdfs/
+*.pdf
+!benchmarks/reports/*.pdf
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
