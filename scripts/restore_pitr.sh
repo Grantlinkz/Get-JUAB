@@ -53,7 +53,8 @@ tar -C "${WAL_ARCHIVE_DIR}" -xzf "${STAGE_DIR}/wal_archive.tar.gz"
 tar -C "${STAGE_DIR}" -xf "${STAGE_DIR}/base_backup.tar"
 
 echo "[restore_pitr] Restoring PostgreSQL data directory and configuring PITR..."
-docker compose run --rm --no-deps --entrypoint bash "${DB_CONTAINER}" -c "
+docker compose run --rm --no-deps -v "${STAGE_DIR}:/restore_stage:ro" --entrypoint bash "${DB_CONTAINER}" -c "
+  test -r /restore_stage/base/base.tar.gz &&
   rm -rf /var/lib/postgresql/data/* &&
   tar -xf /restore_stage/base/base.tar.gz -C /var/lib/postgresql/data &&
   if [ -f /restore_stage/base/pg_wal.tar.gz ]; then
@@ -62,7 +63,7 @@ docker compose run --rm --no-deps --entrypoint bash "${DB_CONTAINER}" -c "
   touch /var/lib/postgresql/data/recovery.signal &&
   echo \"restore_command = 'cp /var/lib/postgresql/wal_archive/%f %p'\" >> /var/lib/postgresql/data/postgresql.auto.conf &&
   echo \"recovery_target_timeline = 'latest'\" >> /var/lib/postgresql/data/postgresql.auto.conf
-" -v "${STAGE_DIR}:/restore_stage:ro"
+"
 
 docker compose up -d "${DB_CONTAINER}"
 
@@ -74,12 +75,15 @@ RUNBOOK 3 — POST-RESTORE LEDGER RECONCILIATION CHECKLIST (MANDATORY)
 Do NOT start `juab-core` workers until you complete these steps:
 1. Verify PostgreSQL 16 finished WAL replay and exited recovery mode:
      docker exec juab-db psql -U juab -d juab -c "SELECT pg_is_in_recovery();"
-2. Reconcile `email_outbox` rows in `SENDING` against Resend sent logs
+2. Start `juab-core` in API-only maintenance mode (execution workers disabled)
+   so the reconciliation API is reachable:
+     docker compose up -d --no-deps juab-core
+3. Reconcile `email_outbox` rows in `SENDING` against Resend sent logs
    and IMAP `Message-ID` records.
-3. Reconcile all `SUBMIT_UNKNOWN` and in-flight `SUBMITTING` leads
+4. Reconcile all `SUBMIT_UNKNOWN` and restored in-flight `SUBMITTING` leads
    against ATS confirmation emails, Playwright screenshots, and ATS portals
    via `POST /v1/leads/{job_id}/reconcile`.
-4. Start `juab-core` once reconciliation is complete:
+5. Start `juab-web` and resume normal worker operation once reconciliation is complete:
      docker compose up -d juab-core juab-web
 ========================================================================
 EOF

@@ -62,7 +62,7 @@ fi
 encrypt_file "${STAGE_DIR}/base_backup.tar" "${OUT_DIR}/base_backup.tar.${EXT}"
 encrypt_file "${STAGE_DIR}/wal_archive.tar.gz" "${OUT_DIR}/wal_archive.tar.gz.${EXT}"
 
-sha256sum "${OUT_DIR}/base_backup.tar.${EXT}" "${OUT_DIR}/wal_archive.tar.gz.${EXT}" > "${OUT_DIR}/SHA256SUMS"
+(cd "${OUT_DIR}" && sha256sum "base_backup.tar.${EXT}" "wal_archive.tar.gz.${EXT}" > "SHA256SUMS")
 echo "[backup_wal] Encrypted backup verified at ${OUT_DIR}"
 
 if [[ -n "${JUAB_OFFHOST_SYNC_CMD:-}" ]]; then

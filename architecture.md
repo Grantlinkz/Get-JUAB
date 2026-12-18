@@ -56,7 +56,7 @@ Defined in [`docker-compose.yml`](docker-compose.yml):
 ## 5-Layer Backend Architecture
 
 ### Layer 1: API & Routing
-- **Entrypoints**: [`src/main.py`](src/main.py) bootstraps 12-factor config ([`src/core/config.py`](src/core/config.py)), DB pool, LiteLLM router, FastAPI routes ([`src/interfaces/`](src/interfaces/)), AsyncIO worker/reaper loops, and a `<= 30s` `SIGTERM` graceful-drain handler. [`playwright_runner/server.py`](playwright_runner/server.py) serves internal RPC calls for ATS playbooks.
+- **Entrypoints**: [`src/main.py`](src/main.py) bootstraps 12-factor config ([`src/core/config.py`](src/core/config.py)), DB pool, FastAPI routes ([`src/interfaces/`](src/interfaces/)), drain coordinator, and a `<= 30s` `SIGTERM` graceful-drain handler (queue workers and the lease reaper run in separate worker processes or maintenance tasks). [`playwright_runner/server.py`](playwright_runner/server.py) serves internal RPC calls for ATS playbooks.
 - **Validation & Sanitization**: Strict Pydantic v2 models (`ConfigDict(extra="forbid")`) validate all API payloads, LLM outputs (`GeoEvaluation`, `EntailmentAudit`), and RPC contracts. Untrusted JD fields are sanitized and XML-delimited before any LLM call.
 - **Rate Limiting & Idempotency**: Polite `robots.txt` pacing, 24h Serper/Tavily cache, 14-day `employer_entity` cooldown, `<= 12/day` human interrupt cap, Budget Governor daily/monthly hard stops, and deterministic `Idempotency-Key` / `Message-ID` on email dispatches.
 

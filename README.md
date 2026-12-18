@@ -59,7 +59,7 @@ pip install -e ".[dev]"
 # Apply database migrations
 alembic upgrade head
 
-# Start the FastAPI + worker entrypoint
+# Start the FastAPI API server (API-only; queue workers are invoked separately)
 uvicorn src.main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -97,7 +97,7 @@ get-juab/
 │   ├── execution/                # Resend outbox, IMAP listener, ATS RPC client, screening guard
 │   ├── interfaces/               # FastAPI REST endpoints, webhooks, observability, Telegram bot
 │   ├── queue/                    # 21-state machine, employer normalizer, lease worker & reaper
-│   └── main.py                   # FastAPI + worker entrypoint with 30s SIGTERM graceful drain
+│   └── main.py                   # FastAPI entrypoint with 30s SIGTERM graceful drain
 ├── tests/                        # Unit, integration, doubles, and SIGKILL chaos tests
 ├── web/                          # Next.js HITL & observability frontend
 ├── architecture.md               # System architecture overview
