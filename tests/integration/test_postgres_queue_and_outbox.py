@@ -11,7 +11,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from fastapi.testclient import TestClient
+import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -306,44 +306,44 @@ async def test_resend_outbox_imap_and_webhook_lifecycle(
         ENVIRONMENT="test",
     )
     app = create_app(settings=settings, session_factory=session_factory)
-    client = TestClient(app)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.get("/healthz")).status_code == 200
+        ready_resp = await client.get("/ready")
+        assert ready_resp.status_code == 200
+        assert ready_resp.json()["postgres_ok"] is True
 
-    assert client.get("/healthz").status_code == 200
-    ready_resp = client.get("/ready")
-    assert ready_resp.status_code == 200
-    assert ready_resp.json()["postgres_ok"] is True
+        bounce_payload = json.dumps(
+            {
+                "type": "email.bounced",
+                "data": {
+                    "email_id": result.resend_email_id,
+                    "to": ["bounced@acme.com"],
+                    "bounce": {"type": "hard_bounce", "message": "550 User unknown"},
+                },
+            }
+        ).encode("utf-8")
+        now_ts = str(int(time.time()))
+        sig_b64 = base64.b64encode(
+            hmac.new(
+                raw_secret,
+                f"svix_1.{now_ts}.{bounce_payload.decode('utf-8')}".encode(),
+                hashlib.sha256,
+            ).digest()
+        ).decode("ascii")
 
-    bounce_payload = json.dumps(
-        {
-            "type": "email.bounced",
-            "data": {
-                "email_id": result.resend_email_id,
-                "to": ["bounced@acme.com"],
-                "bounce": {"type": "hard_bounce", "message": "550 User unknown"},
+        wh_resp = await client.post(
+            "/v1/webhooks/resend",
+            content=bounce_payload,
+            headers={
+                "svix-id": "svix_1",
+                "svix-timestamp": now_ts,
+                "svix-signature": f"v1,{sig_b64}",
+                "Content-Type": "application/json",
             },
-        }
-    ).encode("utf-8")
-    now_ts = str(int(time.time()))
-    sig_b64 = base64.b64encode(
-        hmac.new(
-            raw_secret,
-            f"svix_1.{now_ts}.{bounce_payload.decode('utf-8')}".encode(),
-            hashlib.sha256,
-        ).digest()
-    ).decode("ascii")
-
-    wh_resp = client.post(
-        "/v1/webhooks/resend",
-        content=bounce_payload,
-        headers={
-            "svix-id": "svix_1",
-            "svix-timestamp": now_ts,
-            "svix-signature": f"v1,{sig_b64}",
-            "Content-Type": "application/json",
-        },
-    )
-    assert wh_resp.status_code == 200
-    assert wh_resp.json() == {"received": True}
+        )
+        assert wh_resp.status_code == 200
+        assert wh_resp.json() == {"received": True}
 
     # Verify bounced@acme.com is suppressed on subsequent dispatch
     suppressed_job = _make_job(state=JobState.AWAITING_APPROVAL, employer_entity="other.com")
