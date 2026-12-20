@@ -110,7 +110,10 @@ async def test_sigkill_mid_resend_dispatch_zero_duplicates_zero_drops(
                 role_title="Backend Engineer",
                 normalized_role_title="backend engineer",
                 raw_description_sanitized=desc,
-                state=JobState.AWAITING_APPROVAL.value,
+                state=JobState.SENDING.value,
+                channel="resend_email",
+                recipient_email="chaos@acme.com",
+                approved_at=now,
                 lease_expires_at=now + timedelta(seconds=60),
                 lease_owner="chaos-worker",
                 state_entered_at=now,
@@ -237,8 +240,12 @@ async def test_sigkill_mid_db_transaction_rolls_back_cleanly(
     )
     try:
         assert proc.stdout is not None
-        line = proc.stdout.readline().strip()
-        assert line == "CLAIMED_HOLDING_TX"
+        seen_claimed = False
+        for raw_line in proc.stdout:
+            if raw_line.strip() == "CLAIMED_HOLDING_TX":
+                seen_claimed = True
+                break
+        assert seen_claimed, "Worker did not emit CLAIMED_HOLDING_TX before exiting"
         proc.kill()
         proc.wait(timeout=5.0)
     finally:

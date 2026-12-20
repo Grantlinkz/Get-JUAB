@@ -466,3 +466,56 @@ async def test_approve_rejects_when_pdf_rerender_fails_and_reconcile_restore_saf
         )
         assert restore_res.status_code == 200
         assert restore_res.json()["state"] == "CONFIRMED"
+
+
+@pytest.mark.asyncio
+async def test_screening_answer_defaults_job_only_and_enforces_missing_question(
+    tmp_path: Path,
+) -> None:
+    paused_job = _make_job(state=JobState.PAUSED_QUESTION, channel="playwright_ats")
+    paused_job.missing_question = "custom_work_auth"
+    store: dict[str, Any] = {
+        "jobs": [paused_job],
+        "audits": [],
+        "applied_ledger": [],
+    }
+    app, _ = _build_test_app(store, tmp_path)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        # Mismatched question_key is rejected with 422.
+        mismatch = await client.post(
+            f"/v1/leads/{paused_job.job_id}/screening-answer",
+            json={"question_key": "wrong_key", "answer": "yes"},
+        )
+        assert mismatch.status_code == 422
+        assert paused_job.state == JobState.PAUSED_QUESTION.value
+
+        # Default persist_to_facts=False stores in PostgreSQL only without mutating candidate_facts.json.
+        ok = await client.post(
+            f"/v1/leads/{paused_job.job_id}/screening-answer",
+            json={"question_key": "custom_work_auth", "answer": "Authorized"},
+        )
+        assert ok.status_code == 200
+        assert ok.json()["state"] == "AWAITING_APPROVAL"
+        assert ok.json()["missing_question"] is None
+        assert paused_job.screening_answers_override == {"custom_work_auth": "Authorized"}
+        facts_data = json.loads(app.state.candidate_facts_path.read_text(encoding="utf-8"))
+        assert "custom_work_auth" not in facts_data.get("custom_screening_answers", {})
+
+        # Explicit persist_to_facts=True also records per-job override in PostgreSQL.
+        paused_job.state = JobState.PAUSED_QUESTION.value
+        paused_job.missing_question = "years_python"
+        ok_persist = await client.post(
+            f"/v1/leads/{paused_job.job_id}/screening-answer",
+            json={
+                "question_key": "years_python",
+                "answer": "7",
+                "persist_to_facts": True,
+            },
+        )
+        assert ok_persist.status_code == 200
+        assert paused_job.screening_answers_override["years_python"] == "7"
+        facts_after = json.loads(app.state.candidate_facts_path.read_text(encoding="utf-8"))
+        assert facts_after["custom_screening_answers"]["years_python"] == "7"

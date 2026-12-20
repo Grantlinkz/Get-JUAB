@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -154,7 +154,11 @@ async def test_ats_rpc_client_state_mapping_and_interruption_safety() -> None:
     job_id = uuid4()
     job_row = MagicMock(
         job_id=job_id,
-        state=JobState.AWAITING_APPROVAL.value,
+        state=JobState.VERIFIED.value,
+        channel="playwright_ats",
+        approved_at=datetime.now(UTC),
+        approve_sensitive_fields=False,
+        pdf_path="resumes/1.pdf",
         ats_req_id="REQ-1",
         employer_entity="acme",
         canonical_url="https://boards.greenhouse.io/acme/jobs/1",
@@ -209,7 +213,7 @@ async def test_ats_rpc_client_state_mapping_and_interruption_safety() -> None:
     assert not [r for r in added_rows if isinstance(r, AppliedLedgerRow)]
 
     # 2. Transport error -> SUBMIT_UNKNOWN.
-    job_row.state = JobState.AWAITING_APPROVAL.value
+    job_row.state = JobState.VERIFIED.value
     async with _make_client(httpx.ReadTimeout("timeout")) as c2:
         rpc2 = AtsRpcClient(settings=Settings(ENVIRONMENT="test"), client=c2)
         out2 = await rpc2.submit_application(
@@ -225,7 +229,7 @@ async def test_ats_rpc_client_state_mapping_and_interruption_safety() -> None:
     assert not [r for r in added_rows if isinstance(r, AppliedLedgerRow)]
 
     # 3. SUBMITTED with auto_submit=True and confirmation_id -> SUBMITTED + single AppliedLedgerRow.
-    job_row.state = JobState.AWAITING_APPROVAL.value
+    job_row.state = JobState.VERIFIED.value
     async with _make_client({"status": "SUBMITTED", "confirmation_id": "CONF-1"}) as c3:
         rpc3 = AtsRpcClient(settings=Settings(ENVIRONMENT="test"), client=c3)
         out3 = await rpc3.submit_application(
@@ -281,6 +285,10 @@ async def test_ats_rpc_rejects_concurrent_submitting_and_missing_confirmation() 
     job_row = MagicMock(
         job_id=job_id,
         state=JobState.SUBMITTING.value,
+        channel="playwright_ats",
+        approved_at=datetime.now(UTC),
+        approve_sensitive_fields=False,
+        pdf_path="resumes/2.pdf",
         lease_owner="existing-owner",
         ats_req_id="REQ-2",
         employer_entity="acme",
@@ -319,7 +327,7 @@ async def test_ats_rpc_rejects_concurrent_submitting_and_missing_confirmation() 
         )
 
     # Unapproved sensitive field with auto_submit=True is rejected before dispatch.
-    job_row.state = JobState.AWAITING_APPROVAL.value
+    job_row.state = JobState.VERIFIED.value
     with pytest.raises(ValueError, match="Unapproved sensitive screening answers"):
         await rpc.submit_application(
             session_factory,
@@ -386,6 +394,10 @@ async def test_ats_rpc_merges_screening_answers_override_with_precedence() -> No
     job_row = MagicMock(
         job_id=job_id,
         state=JobState.VERIFIED.value,
+        channel="playwright_ats",
+        approved_at=datetime.now(UTC),
+        approve_sensitive_fields=False,
+        pdf_path="resumes/9.pdf",
         ats_req_id="REQ-OVR",
         employer_entity="acme",
         canonical_url="https://boards.greenhouse.io/acme/jobs/9",
@@ -612,3 +624,104 @@ async def test_playwright_rpc_hmac_auth_binds_payload_and_rejects_unauthenticate
         )
         res = await client.render_page("http://127.0.0.1:8000/healthz")
         assert res.status == "SSRF_BLOCKED"
+
+
+async def test_ats_rpc_requires_committed_approval_and_persists_missing_question() -> None:
+    job_id = uuid4()
+    job_row = MagicMock(
+        job_id=job_id,
+        state=JobState.AWAITING_APPROVAL.value,
+        channel="playwright_ats",
+        approved_at=None,
+        approve_sensitive_fields=False,
+        pdf_path="resumes/approved.pdf",
+        missing_question=None,
+        ats_req_id="REQ-AUTH",
+        employer_entity="acme",
+        canonical_url="https://boards.greenhouse.io/acme/jobs/auth",
+        role_title="Backend Engineer",
+        description_embedding=None,
+        retry_count=0,
+        screening_answers_override=None,
+    )
+
+    def _exec(stmt: Any, *_a: Any, **_kw: Any) -> MagicMock:
+        if "applied_ledger" in str(stmt):
+            return MagicMock(scalar_one_or_none=lambda: None, scalar_one=lambda: None)
+        return MagicMock(scalar_one_or_none=lambda: job_row, scalar_one=lambda: job_row)
+
+    session = AsyncMock()
+    session.execute = AsyncMock(side_effect=_exec)
+    session.add = MagicMock()
+    tx = AsyncMock()
+    tx.__aenter__.return_value = session
+    tx.__aexit__.return_value = None
+    session.begin = MagicMock(return_value=tx)
+    session_factory = MagicMock()
+    session_factory.return_value.__aenter__ = AsyncMock(return_value=session)
+    session_factory.return_value.__aexit__ = AsyncMock(return_value=None)
+
+    rpc = AtsRpcClient(settings=Settings(ENVIRONMENT="test"))
+
+    # 1. Unapproved job (approved_at=None) is rejected.
+    with pytest.raises(ValueError, match="no committed operator approval"):
+        await rpc.submit_application(
+            session_factory,
+            job_id=job_id,
+            ats_platform="greenhouse",
+            target_url="https://boards.greenhouse.io/acme/jobs/auth",
+            pdf_path="resumes/approved.pdf",
+            screening_answers={"full_name": "Ada"},
+            auto_submit=False,
+        )
+
+    # 2. Approved job with mismatched destination or pdf_path is rejected.
+    job_row.state = JobState.VERIFIED.value
+    job_row.approved_at = datetime.now(UTC)
+    with pytest.raises(ValueError, match="target_url does not match"):
+        await rpc.submit_application(
+            session_factory,
+            job_id=job_id,
+            ats_platform="greenhouse",
+            target_url="https://boards.greenhouse.io/acme/jobs/other",
+            pdf_path="resumes/approved.pdf",
+            screening_answers={"full_name": "Ada"},
+            auto_submit=False,
+        )
+
+    # 3. Caller cannot bypass approve_sensitive_fields=False via approved_sensitive_fields arg.
+    with pytest.raises(ValueError, match="Unapproved sensitive screening answers"):
+        await rpc.submit_application(
+            session_factory,
+            job_id=job_id,
+            ats_platform="greenhouse",
+            target_url="https://boards.greenhouse.io/acme/jobs/auth",
+            pdf_path="resumes/approved.pdf",
+            screening_answers={"desired_salary": "120000"},
+            auto_submit=True,
+            approved_sensitive_fields=["desired_salary"],
+        )
+
+    # 4. PAUSED_QUESTION persists missing_question and clears approved_at.
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={"status": "PAUSED_QUESTION", "missing_question": "custom_work_auth"},
+            )
+        )
+    ) as client:
+        rpc_paused = AtsRpcClient(settings=Settings(ENVIRONMENT="test"), client=client)
+        out = await rpc_paused.submit_application(
+            session_factory,
+            job_id=job_id,
+            ats_platform="greenhouse",
+            target_url="https://boards.greenhouse.io/acme/jobs/auth",
+            pdf_path="resumes/approved.pdf",
+            screening_answers={"full_name": "Ada"},
+            auto_submit=False,
+        )
+    assert out.job_state == JobState.PAUSED_QUESTION
+    assert out.missing_question == "custom_work_auth"
+    assert job_row.missing_question == "custom_work_auth"
+    assert job_row.approved_at is None

@@ -48,6 +48,8 @@ def _make_job(
     discovered_at: datetime | None = None,
     embedding: list[float] | None = None,
     channel: str | None = None,
+    recipient_email: str | None = None,
+    approved_at: datetime | None = None,
 ) -> JobRow:
     jid = uuid4()
     now = datetime.now(UTC)
@@ -71,6 +73,8 @@ def _make_job(
         lease_owner=lease_owner,
         state_entered_at=state_entered_at or now,
         channel=channel,
+        recipient_email=recipient_email,
+        approved_at=approved_at,
         trace_id=f"trace-{jid}",
         discovered_at=discovered_at or now,
         updated_at=now,
@@ -257,7 +261,12 @@ async def test_resend_outbox_imap_and_webhook_lifecycle(
     mock_imap: MockImapServer,
 ) -> None:
     """Tests Resend outbox send, IMAP reply confirmation, bounce suppression, and /ready probe."""
-    job = _make_job(state=JobState.AWAITING_APPROVAL)
+    job = _make_job(
+        state=JobState.SENDING,
+        channel="resend_email",
+        recipient_email="recruiter@acme.com",
+        approved_at=datetime.now(UTC),
+    )
     async with session_factory() as session, session.begin():
         session.add(job)
 
@@ -346,7 +355,13 @@ async def test_resend_outbox_imap_and_webhook_lifecycle(
         assert wh_resp.json() == {"received": True}
 
     # Verify bounced@acme.com is suppressed on subsequent dispatch
-    suppressed_job = _make_job(state=JobState.AWAITING_APPROVAL, employer_entity="other.com")
+    suppressed_job = _make_job(
+        state=JobState.SENDING,
+        channel="resend_email",
+        recipient_email="bounced@acme.com",
+        approved_at=datetime.now(UTC),
+        employer_entity="other.com",
+    )
     async with session_factory() as session, session.begin():
         session.add(suppressed_job)
 
