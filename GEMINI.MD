@@ -12,6 +12,7 @@ Before planning, writing, or modifying any code, you MUST read and follow the ag
 6. [`.ai/security.md`](.ai/security.md) — Prompt-injection & hallucination defense, `juab-playwright` egress-only SSRF blocklist, Tailscale-only admin UI/API, PII-free Telegram notifications, warmed custom-domain email (`SPF`/`DKIM`/`DMARC`), and secured logging invariants.
 7. [`.ai/ai-workflow-rules.md`](.ai/ai-workflow-rules.md) — Spec-driven workflow, Plan-First (`prompt/`), Human-in-the-Loop rules, and Pre-Commit Verification Checklist.
 8. [`.ai/progress-tracker.md`](.ai/progress-tracker.md) — Calibrated implementation milestones (Milestone 0 through Milestone 4B), ADRs (ADR-001 to ADR-006), and operational runbooks.
+9. [`.ai/ui-context.md`](.ai/ui-context.md) — `juab-web` v1.1 UI design context (dark-only Tailscale HITL workspace, Tailwind CSS v4 `slate`/`emerald`/`amber`/`rose` tokens, Next.js 15 App Router + React 19 layout patterns, and route structure).
 
 ---
 
