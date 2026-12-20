@@ -1,0 +1,57 @@
+{
+  "schema_version": "1.1.0",
+  "updated_at": "2026-12-13",
+  "low_stakes_autofill": {
+    "full_name": "Tunde Adebayo",
+    "location": "Lagos, Nigeria",
+    "timezone": "UTC+1 (Africa/Lagos)",
+    "github_url": "https://github.com/example-engineer",
+    "linkedin_url": "https://linkedin.com/in/example-engineer",
+    "years_of_experience_per_technology": {
+      "Python": 6,
+      "PostgreSQL": 6,
+      "FastAPI": 4,
+      "AsyncIO": 4,
+      "Docker": 5,
+      "TypeScript": 4,
+      "Next.js": 3,
+      "pgvector": 3,
+      "LiteLLM": 2
+    }
+  },
+  "human_gated_sensitive_fields": {
+    "requires_human_approval": true,
+    "work_authorization_by_country": {
+      "NG": "citizen",
+      "US": "requires_sponsorship",
+      "GB": "requires_sponsorship",
+      "EU": "requires_sponsorship",
+      "CA": "requires_sponsorship",
+      "GLOBAL_REMOTE_EOR": "eligible_contractor_or_eor"
+    },
+    "visa_sponsorship_required": true,
+    "desired_salary_range": {
+      "as_of_date": "2026-12-13",
+      "fx_rate_ngn_per_usd": 1650.0,
+      "usd_annual_min": 65000,
+      "usd_annual_max": 95000,
+      "ngn_annual_min": 107250000,
+      "ngn_annual_max": 156750000,
+      "currency_preference": "USD"
+    },
+    "notice_period": {
+      "days": 30,
+      "negotiable": true
+    },
+    "willingness_to_relocate": {
+      "remote_preferred": true,
+      "open_to_relocation_with_sponsorship": true,
+      "preferred_regions": [
+        "Remote (UTC+1 overlap >= 3h)",
+        "United Kingdom",
+        "European Union",
+        "Canada"
+      ]
+    }
+  }
+}

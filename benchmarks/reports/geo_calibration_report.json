@@ -1,0 +1,71 @@
+{
+  "mode": "deterministic_oof",
+  "generated_at_utc": "2026-12-13T12:33:20.002705+00:00",
+  "total_cases": 300,
+  "n_folds": 5,
+  "routed_counts": {
+    "GEO_REJECTED": 150,
+    "GEO_REVIEW": 75,
+    "GEO_APPROVED": 75
+  },
+  "auto_path_total": 225,
+  "auto_path_correct": 225,
+  "auto_path_precision": 1.0,
+  "auto_path_precision_ci95": [
+    0.9832,
+    1.0
+  ],
+  "auto_eligible_total": 75,
+  "auto_eligible_correct": 75,
+  "auto_eligible_precision": 1.0,
+  "auto_eligible_precision_ci95": [
+    0.9513,
+    1.0
+  ],
+  "overlap_checks_passed": 270,
+  "ece": 0.0,
+  "drift": {
+    "psi": 0.0,
+    "baseline_ece": 0.0,
+    "current_ece": 0.0,
+    "ece_delta": 0.0,
+    "drift_detected": false
+  },
+  "overall_kappa": 0.8375,
+  "per_stratum_kappa": {
+    "eligible": 0.0,
+    "explicit_lockout": 0.0,
+    "implicit_legal_tax": 0.0,
+    "silent_ambiguous": 0.0
+  },
+  "confusion_matrix": {
+    "ELIGIBLE": {
+      "ELIGIBLE": 75,
+      "INELIGIBLE": 0,
+      "AMBIGUOUS": 0
+    },
+    "INELIGIBLE": {
+      "ELIGIBLE": 0,
+      "INELIGIBLE": 150,
+      "AMBIGUOUS": 0
+    },
+    "AMBIGUOUS": {
+      "ELIGIBLE": 0,
+      "INELIGIBLE": 0,
+      "AMBIGUOUS": 75
+    }
+  },
+  "reliability_bins": [
+    {
+      "bin_index": 9,
+      "lower_bound": 0.9,
+      "upper_bound": 1.0,
+      "count": 300,
+      "mean_confidence": 1.0,
+      "empirical_accuracy": 1.0,
+      "ci_low": 0.9873570287754538,
+      "ci_high": 0.9999999999999998
+    }
+  ],
+  "gate_passed": true
+}

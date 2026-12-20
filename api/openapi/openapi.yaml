@@ -1,0 +1,962 @@
+openapi: "3.1.0"
+info:
+  title: Get JUAB API
+  version: "1.1.0"
+  description: >
+    Crash-recoverable, single-tenant modular-monolith job discovery and application
+    execution platform API for Get JUAB (get-juab v1.1). Bound exclusively to
+    Tailscale / Cloudflare Access except signed webhook ingress.
+servers:
+  - url: http://localhost:8000
+    description: Local / Tailscale-bound FastAPI server
+
+paths:
+  /healthz:
+    get:
+      summary: Liveness probe
+      description: Checks event-loop responsiveness.
+      operationId: getHealthz
+      responses:
+        "200":
+          description: Service is alive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /ready:
+    get:
+      summary: Readiness probe
+      description: Checks PostgreSQL 16 + WAL archiving health and SIGTERM drain state.
+      operationId: getReady
+      responses:
+        "200":
+          description: Service is ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyOkResponse"
+        "503":
+          description: Service is draining or degraded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyUnavailableResponse"
+
+  /metrics:
+    get:
+      summary: Prometheus metrics scrape endpoint
+      operationId: getMetrics
+      responses:
+        "200":
+          description: Prometheus exposition format
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /openapi.yaml:
+    get:
+      summary: Raw OpenAPI 3.1 YAML specification
+      operationId: getOpenApiYaml
+      responses:
+        "200":
+          description: OpenAPI 3.1 YAML document
+          content:
+            application/yaml:
+              schema:
+                type: string
+
+  /docs:
+    get:
+      summary: Swagger UI / ReDoc interface
+      operationId: getDocs
+      responses:
+        "200":
+          description: Interactive API documentation HTML
+          content:
+            text/html:
+              schema:
+                type: string
+
+  /v1/leads:
+    get:
+      summary: List job leads
+      description: Paginated list of leads filterable by state, channel, and archetype.
+      operationId: listLeads
+      parameters:
+        - name: state
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/JobState"
+        - name: channel
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [playwright_ats, resend_email]
+        - name: archetype
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 25
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: Paginated job leads
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items, total]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/JobSpec"
+                  total:
+                    type: integer
+                    minimum: 0
+        "400":
+          description: Invalid query parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/leads/{job_id}/diff:
+    get:
+      summary: Get per-bullet tailoring diff and audits
+      operationId: getLeadDiff
+      parameters:
+        - $ref: "#/components/parameters/JobIdParam"
+      responses:
+        "200":
+          description: Lead diff, geo evaluation, entailment audit, and PDF preview metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [job, diffs, audits]
+                properties:
+                  job:
+                    $ref: "#/components/schemas/JobSpec"
+                  geo_evaluation:
+                    $ref: "#/components/schemas/GeoEvaluation"
+                  diffs:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TailoredBulletDiff"
+                  audits:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/EntailmentAudit"
+                  pdf_page_count:
+                    type: ["integer", "null"]
+                  ats_parse_accuracy:
+                    type: ["number", "null"]
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /v1/leads/{job_id}/approve:
+    post:
+      summary: Approve lead for submission
+      description: Human approval transitioning AWAITING_APPROVAL -> VERIFIED (playwright_ats) or SENDING (resend_email).
+      operationId: approveLead
+      parameters:
+        - $ref: "#/components/parameters/JobIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                edited_bullets:
+                  type: object
+                  additionalProperties:
+                    type: string
+                approve_sensitive_fields:
+                  type: boolean
+                  default: false
+                dwell_seconds:
+                  type: number
+                  minimum: 0.0
+      responses:
+        "200":
+          description: Lead approved and queued for execution
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobSpec"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "422":
+          description: Edited bullet failed numeric consistency validation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/leads/{job_id}/reject:
+    post:
+      summary: Reject lead
+      description: >
+        Human rejection transitioning lead to GEO_REJECTED (if geo-stage) or EXPIRED /
+        human-rejected terminal metadata (never FAILED).
+      operationId: rejectLead
+      parameters:
+        - $ref: "#/components/parameters/JobIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason:
+                  type: string
+                  minLength: 1
+      responses:
+        "200":
+          description: Lead rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobSpec"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /v1/leads/{job_id}/geo-review:
+    post:
+      summary: Adjudicate GEO_REVIEW lead
+      operationId: adjudicateGeoReview
+      parameters:
+        - $ref: "#/components/parameters/JobIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [decision]
+              properties:
+                decision:
+                  type: string
+                  enum: [GEO_APPROVED, GEO_REJECTED]
+                notes:
+                  type: ["string", "null"]
+      responses:
+        "200":
+          description: Geo review adjudicated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobSpec"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /v1/leads/{job_id}/channel:
+    post:
+      summary: Supply manual channel for NO_CHANNEL lead
+      operationId: supplyLeadChannel
+      parameters:
+        - $ref: "#/components/parameters/JobIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                ats_url:
+                  type: ["string", "null"]
+                  format: uri
+                  pattern: "^https?://"
+                recruiter_email:
+                  type: ["string", "null"]
+                  format: email
+              anyOf:
+                - required: [ats_url]
+                  properties:
+                    ats_url:
+                      type: string
+                      format: uri
+                      pattern: "^https?://"
+                - required: [recruiter_email]
+                  properties:
+                    recruiter_email:
+                      type: string
+                      format: email
+      responses:
+        "200":
+          description: Channel updated and transitioned to AWAITING_APPROVAL
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobSpec"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /v1/leads/{job_id}/screening-answer:
+    post:
+      summary: Supply missing screening answer for PAUSED_QUESTION
+      description: >
+        Records a missing screening answer for a PAUSED_QUESTION lead. Always
+        stores the answer in PostgreSQL (`jobs.screening_answers_override`)
+        atomically with the state transition; when persist_to_facts is true
+        (default false), also updates CandidateFacts.custom_screening_answers
+        (seed/candidate_facts.json) after the database transaction commits.
+        If `jobs.missing_question` is set, `question_key` must match it.
+      operationId: supplyScreeningAnswer
+      parameters:
+        - $ref: "#/components/parameters/JobIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [question_key, answer]
+              properties:
+                question_key:
+                  type: string
+                  minLength: 1
+                answer:
+                  type: string
+                  minLength: 1
+                persist_to_facts:
+                  type: boolean
+                  default: false
+      responses:
+        "200":
+          description: Screening answer recorded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobSpec"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "422":
+          description: Blank question_key or question_key does not match missing_question
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/leads/{job_id}/reconcile:
+    post:
+      summary: Reconcile SUBMIT_UNKNOWN, CAPTCHA_PAUSED, or restore-recovered SUBMITTING lead
+      operationId: reconcileLead
+      parameters:
+        - $ref: "#/components/parameters/JobIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [target_state]
+              properties:
+                target_state:
+                  type: string
+                  enum: [SUBMITTED, CONFIRMED, FAILED]
+                confirmation_id:
+                  type: ["string", "null"]
+                notes:
+                  type: ["string", "null"]
+      responses:
+        "200":
+          description: Lead reconciled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobSpec"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /v1/webhooks/resend:
+    post:
+      summary: Signed Resend delivery/bounce/complaint webhook
+      operationId: handleResendWebhook
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: Webhook processed
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [received]
+                properties:
+                  received:
+                    type: boolean
+        "401":
+          description: Invalid webhook signature
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Invalid Resend webhook payload envelope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/observability/summary:
+    get:
+      summary: Pipeline funnel, unit economics, NLI/geo quality, and connector health
+      operationId: getObservabilitySummary
+      responses:
+        "200":
+          description: Observability summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ObservabilitySummary"
+
+components:
+  parameters:
+    JobIdParam:
+      name: job_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+  responses:
+    NotFoundError:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ConflictError:
+      description: Invalid state transition
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    JobState:
+      type: string
+      enum:
+        - DISCOVERED
+        - DEDUPED
+        - LIVE_VERIFIED
+        - GEO_REVIEW
+        - GEO_APPROVED
+        - GEO_REJECTED
+        - TAILORED
+        - VERIFIED
+        - AWAITING_APPROVAL
+        - NO_CHANNEL
+        - PAUSED_QUESTION
+        - CAPTCHA_PAUSED
+        - SUBMITTING
+        - SUBMIT_UNKNOWN
+        - SENDING
+        - SUBMITTED
+        - CONFIRMED
+        - RETRY
+        - FAILED
+        - EXPIRED
+        - DUPLICATE_APPLIED
+
+    JobSpec:
+      type: object
+      additionalProperties: false
+      required:
+        - job_id
+        - source_tier
+        - connector
+        - canonical_url
+        - company_name
+        - employer_entity
+        - role_title
+        - raw_description_sanitized
+        - state
+        - discovered_at
+        - trace_id
+      properties:
+        job_id:
+          type: string
+          format: uuid
+        source_tier:
+          type: string
+          enum: [tier_a, tier_b]
+        connector:
+          type: string
+          minLength: 1
+        canonical_url:
+          type: string
+          format: uri
+          pattern: "^https?://"
+        ats_req_id:
+          type: ["string", "null"]
+        company_name:
+          type: string
+          minLength: 1
+        employer_entity:
+          type: string
+          minLength: 1
+        role_title:
+          type: string
+          minLength: 1
+        raw_description_sanitized:
+          type: string
+          minLength: 1
+        state:
+          $ref: "#/components/schemas/JobState"
+        missing_question:
+          type: ["string", "null"]
+        discovered_at:
+          type: string
+          format: date-time
+        trace_id:
+          type: string
+          minLength: 1
+
+    GeoEvaluation:
+      type: object
+      additionalProperties: false
+      required:
+        - eligible
+        - authorization_verdict
+        - timezone_overlap_hours
+        - evidence_span
+        - confidence_method
+        - calibrated_score
+      properties:
+        eligible:
+          type: boolean
+        authorization_verdict:
+          type: string
+          enum: [ELIGIBLE, INELIGIBLE, AMBIGUOUS]
+        timezone_overlap_hours:
+          type: number
+          minimum: 0.0
+          maximum: 24.0
+        evidence_span:
+          type: string
+          minLength: 1
+        confidence_method:
+          type: string
+          minLength: 1
+        calibrated_score:
+          type: number
+          minimum: 0.0
+          maximum: 1.0
+
+    EntailmentAudit:
+      type: object
+      additionalProperties: false
+      required:
+        - verdict
+        - claim_text
+        - source_bullet_id
+        - numeric_check_passed
+        - retry_count
+      properties:
+        verdict:
+          type: string
+          enum: [ENTAILED, EXAGGERATED, UNSUPPORTED]
+        claim_text:
+          type: string
+          minLength: 1
+        source_bullet_id:
+          type: string
+          minLength: 1
+        numeric_check_passed:
+          type: boolean
+        retry_count:
+          type: integer
+          minimum: 0
+          maximum: 2
+
+    TailoredBulletDiff:
+      type: object
+      additionalProperties: false
+      required:
+        - bullet_id
+        - original_text
+        - tailored_text
+        - entailment_verdict
+        - relevance_score
+      properties:
+        bullet_id:
+          type: string
+          minLength: 1
+        original_text:
+          type: string
+          minLength: 1
+        tailored_text:
+          type: string
+          minLength: 1
+        entailment_verdict:
+          type: string
+          enum: [ENTAILED, EXAGGERATED, UNSUPPORTED]
+        relevance_score:
+          type: number
+          minimum: 0.0
+          maximum: 1.0
+
+    AppliedLedgerEntry:
+      type: object
+      additionalProperties: false
+      required:
+        - ledger_id
+        - job_id
+        - employer_entity
+        - canonical_url
+        - role_title
+        - channel
+        - applied_at
+      properties:
+        ledger_id:
+          type: string
+          format: uuid
+        job_id:
+          type: string
+          format: uuid
+        ats_req_id:
+          type: ["string", "null"]
+        employer_entity:
+          type: string
+          minLength: 1
+        canonical_url:
+          type: string
+          format: uri
+          pattern: "^https?://"
+        role_title:
+          type: string
+          minLength: 1
+        email_company_title_key:
+          type: ["string", "null"]
+        channel:
+          type: string
+          enum: [playwright_ats, resend_email]
+        applied_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+        description_embedding:
+          type: ["array", "null"]
+          items:
+            type: number
+      if:
+        required: [ats_req_id]
+        properties:
+          ats_req_id:
+            type: string
+      then:
+        properties:
+          expires_at:
+            type: "null"
+      else:
+        required: [expires_at]
+        properties:
+          expires_at:
+            type: string
+            format: date-time
+
+    EmailOutboxRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - outbox_id
+        - job_id
+        - idempotency_key
+        - message_id
+        - recipient_email
+        - status
+      properties:
+        outbox_id:
+          type: string
+          format: uuid
+        job_id:
+          type: string
+          format: uuid
+        idempotency_key:
+          type: string
+          minLength: 1
+        message_id:
+          type: string
+          minLength: 1
+        recipient_email:
+          type: string
+          minLength: 3
+        status:
+          type: string
+          enum: [SENDING, SENT, CONFIRMED, BOUNCED, FAILED]
+        sent_at:
+          type: ["string", "null"]
+          format: date-time
+
+    SpendLedgerEntry:
+      type: object
+      additionalProperties: false
+      required:
+        - spend_id
+        - service
+        - stage
+        - model_or_provider
+        - cost_usd
+        - recorded_at
+      properties:
+        spend_id:
+          type: string
+          format: uuid
+        job_id:
+          type: ["string", "null"]
+          format: uuid
+        service:
+          type: string
+          enum: [llm_cloud, llm_local, serper, resend, vps_fixed]
+        stage:
+          type: string
+          minLength: 1
+        model_or_provider:
+          type: string
+          minLength: 1
+        cost_usd:
+          type: number
+          minimum: 0.0
+        recorded_at:
+          type: string
+          format: date-time
+
+    ObservabilitySummary:
+      type: object
+      additionalProperties: false
+      required:
+        - funnel_counts
+        - monthly_spend_usd
+        - daily_spend_usd
+        - daily_tier_b_throttled
+        - nli_false_rejection_rate
+        - fallback_to_master_rate
+        - connector_health
+      properties:
+        funnel_counts:
+          type: object
+          additionalProperties:
+            type: integer
+        monthly_spend_usd:
+          type: number
+          minimum: 0.0
+        daily_spend_usd:
+          type: number
+          minimum: 0.0
+        daily_tier_b_throttled:
+          type: boolean
+        cost_per_confirmed_app_usd:
+          type: ["number", "null"]
+          minimum: 0.0
+        nli_false_rejection_rate:
+          type: number
+          minimum: 0.0
+          maximum: 1.0
+        fallback_to_master_rate:
+          type: number
+          minimum: 0.0
+          maximum: 1.0
+        median_dwell_seconds:
+          type: ["number", "null"]
+          minimum: 0.0
+        connector_health:
+          type: object
+          additionalProperties:
+            type: object
+            additionalProperties:
+              type: number
+
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required: [status, service, version, timestamp]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        service:
+          type: string
+        version:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+
+    ReadyOkResponse:
+      type: object
+      additionalProperties: false
+      required: [status, postgres_ok, wal_archiving_ok, draining, timestamp]
+      properties:
+        status:
+          type: string
+          enum: [ready]
+        postgres_ok:
+          type: boolean
+          const: true
+        wal_archiving_ok:
+          type: boolean
+          const: true
+        draining:
+          type: boolean
+          const: false
+        timestamp:
+          type: string
+          format: date-time
+
+    ReadyUnavailableResponse:
+      type: object
+      additionalProperties: false
+      required: [status, postgres_ok, wal_archiving_ok, draining, timestamp]
+      properties:
+        status:
+          type: string
+          enum: [draining, degraded]
+        postgres_ok:
+          type: boolean
+        wal_archiving_ok:
+          type: boolean
+        draining:
+          type: boolean
+        timestamp:
+          type: string
+          format: date-time
+
+    ReadyResponse:
+      oneOf:
+        - $ref: "#/components/schemas/ReadyOkResponse"
+        - $ref: "#/components/schemas/ReadyUnavailableResponse"
+
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [error_code, message]
+      properties:
+        error_code:
+          type: string
+        message:
+          type: string
+        trace_id:
+          type: ["string", "null"]
+
+    PlaywrightRenderRequest:
+      type: object
+      additionalProperties: false
+      required: [url]
+      properties:
+        url:
+          type: string
+          format: uri
+        timeout_ms:
+          type: integer
+          minimum: 1000
+          maximum: 60000
+          default: 15000
+        wait_until:
+          type: string
+          enum: [domcontentloaded, networkidle]
+          default: networkidle
+
+    PlaywrightRenderResponse:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [OK, EXPIRED_OR_404, BOT_BLOCKED, SSRF_BLOCKED, FAILED]
+        final_url:
+          type: ["string", "null"]
+          format: uri
+        http_status:
+          type: ["integer", "null"]
+        html_sanitized:
+          type: ["string", "null"]
+
+    PlaywrightSubmitRequest:
+      type: object
+      additionalProperties: false
+      required: [job_id, ats_platform, target_url, pdf_path]
+      properties:
+        job_id:
+          type: string
+          format: uuid
+        ats_platform:
+          type: string
+          enum: [greenhouse, lever, ashby]
+        target_url:
+          type: string
+          format: uri
+        pdf_path:
+          type: string
+        screening_answers:
+          type: object
+          additionalProperties:
+            type: string
+        auto_submit:
+          type: boolean
+          default: false
+        approved_sensitive_fields:
+          type: array
+          items:
+            type: string
+          default: []
+
+    PlaywrightSubmitResponse:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [SUBMITTED, READY_TO_SUBMIT, PAUSED_QUESTION, CAPTCHA_PAUSED, BOT_BLOCKED, FAILED]
+        missing_question:
+          type: ["string", "null"]
+        handoff_url:
+          type: ["string", "null"]
+        confirmation_screenshot_path:
+          type: ["string", "null"]
+        confirmation_id:
+          type: ["string", "null"]
