@@ -53,6 +53,7 @@ class JobSpec(StrictModel):
     role_title: str = Field(min_length=1)
     raw_description_sanitized: str = Field(min_length=1)
     state: JobState = JobState.DISCOVERED
+    missing_question: str | None = None
     discovered_at: AwareDatetime
     trace_id: str = Field(min_length=1)
 

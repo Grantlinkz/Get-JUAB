@@ -174,6 +174,47 @@ class ResendOutbox:
             ).scalar_one_or_none()
 
             now = datetime.now(UTC)
+            if existing_outbox is not None and existing_outbox.status in {"SENT", "CONFIRMED"}:
+                if (
+                    existing_outbox.recipient_email != normalized_recipient
+                    or existing_outbox.subject != subject
+                    or (
+                        existing_outbox.payload_hash is not None
+                        and existing_outbox.payload_hash != payload_hash
+                    )
+                ):
+                    raise ValueError(
+                        f"Idempotency key {idempotency_key} is already bound to a different payload"
+                    )
+                await self._reconcile_completed_replay(session, job, existing_outbox.status)
+                return OutboxDispatchResult(
+                    outcome="reconciled",
+                    outbox_id=existing_outbox.outbox_id,
+                    resend_email_id=existing_outbox.resend_email_id,
+                )
+
+            if job.approved_at is None:
+                raise ValueError(f"Job {job_id} has no committed operator approval")
+            if job.channel != "resend_email":
+                raise ValueError(
+                    f"Job {job_id} channel {job.channel!r} is not authorized for resend_email"
+                )
+            if job.state not in {
+                JobState.SENDING.value,
+                JobState.RETRY.value,
+                JobState.SUBMIT_UNKNOWN.value,
+            }:
+                raise ValueError(
+                    f"Job {job_id} state {job.state!r} is not authorized for email dispatch"
+                )
+            if (
+                job.recipient_email is None
+                or normalized_recipient != job.recipient_email.strip().lower()
+            ):
+                raise ValueError(
+                    f"Job {job_id} recipient_email does not match committed recipient_email"
+                )
+
             if existing_outbox is None:
                 outbox = EmailOutboxRow(
                     outbox_id=uuid4(),
@@ -200,10 +241,13 @@ class ResendOutbox:
                         f"Idempotency key {idempotency_key} is already bound to a different payload"
                     )
                 is_retry = True
-                if outbox.status in {"SENT", "CONFIRMED"}:
-                    await self._reconcile_completed_replay(session, job, outbox.status)
+                if (
+                    job.state == JobState.SENDING.value
+                    and job.lease_expires_at is not None
+                    and job.lease_expires_at > now
+                ):
                     return OutboxDispatchResult(
-                        outcome="reconciled",
+                        outcome="superseded",
                         outbox_id=outbox.outbox_id,
                         resend_email_id=outbox.resend_email_id,
                     )
@@ -342,8 +386,14 @@ class ResendOutbox:
                 now = datetime.now(UTC)
                 job, ob = await self._lock_job_and_outbox(session, job_id, outbox_id)
                 if resend_id is None:
-                    if ob.status not in {"SENT", "CONFIRMED"}:
-                        ob.last_error = "invalid_provider_id"
+                    if ob.status in {"SENT", "CONFIRMED"}:
+                        await self._reconcile_completed_replay(session, job, ob.status)
+                        return OutboxDispatchResult(
+                            outcome="reconciled",
+                            outbox_id=outbox_id,
+                            resend_email_id=ob.resend_email_id,
+                        )
+                    ob.last_error = "invalid_provider_id"
                     ob.updated_at = now
                     if job.state == JobState.SENDING.value and ob.attempt_id == attempt_id:
                         await transition_job_state(
@@ -405,6 +455,13 @@ class ResendOutbox:
         async with self._session_factory() as session, session.begin():
             now = datetime.now(UTC)
             job, ob = await self._lock_job_and_outbox(session, job_id, outbox_id)
+            if ob.status in {"SENT", "CONFIRMED"}:
+                await self._reconcile_completed_replay(session, job, ob.status)
+                return OutboxDispatchResult(
+                    outcome="reconciled",
+                    outbox_id=outbox_id,
+                    resend_email_id=ob.resend_email_id,
+                )
             if job.state == JobState.SENDING.value and ob.attempt_id == attempt_id:
                 ob.status = "FAILED"
                 ob.last_error = f"http_{response.status_code}"
@@ -524,6 +581,13 @@ class ResendOutbox:
         async with self._session_factory() as session, session.begin():
             now = datetime.now(UTC)
             job, ob = await self._lock_job_and_outbox(session, job_id, outbox_id)
+            if ob.status in {"SENT", "CONFIRMED"}:
+                await self._reconcile_completed_replay(session, job, ob.status)
+                return OutboxDispatchResult(
+                    outcome="reconciled",
+                    outbox_id=outbox_id,
+                    resend_email_id=ob.resend_email_id,
+                )
             if job.state != JobState.SENDING.value or ob.attempt_id != attempt_id:
                 if job.state == JobState.FAILED.value:
                     return OutboxDispatchResult(outcome="failed", outbox_id=outbox_id)

@@ -326,10 +326,12 @@ paths:
     post:
       summary: Supply missing screening answer for PAUSED_QUESTION
       description: >
-        Records a missing screening answer for a PAUSED_QUESTION lead. When
-        persist_to_facts is true (default), the answer is persisted to
-        CandidateFacts.custom_screening_answers (seed/candidate_facts.json);
-        when false, it is stored only for the current job_id.
+        Records a missing screening answer for a PAUSED_QUESTION lead. Always
+        stores the answer in PostgreSQL (`jobs.screening_answers_override`)
+        atomically with the state transition; when persist_to_facts is true
+        (default false), also updates CandidateFacts.custom_screening_answers
+        (seed/candidate_facts.json) after the database transaction commits.
+        If `jobs.missing_question` is set, `question_key` must match it.
       operationId: supplyScreeningAnswer
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
@@ -350,7 +352,7 @@ paths:
                   minLength: 1
                 persist_to_facts:
                   type: boolean
-                  default: true
+                  default: false
       responses:
         "200":
           description: Screening answer recorded
@@ -536,6 +538,8 @@ components:
           minLength: 1
         state:
           $ref: "#/components/schemas/JobState"
+        missing_question:
+          type: ["string", "null"]
         discovered_at:
           type: string
           format: date-time

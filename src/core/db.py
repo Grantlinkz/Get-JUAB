@@ -84,6 +84,7 @@ class JobRow(Base):
     pdf_page_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ats_parse_accuracy: Mapped[float | None] = mapped_column(Double, nullable=True)
     approve_sensitive_fields: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     dwell_seconds: Mapped[float | None] = mapped_column(Double, nullable=True)
     screening_answers_override: Mapped[dict[str, str] | None] = mapped_column(JSONB, nullable=True)
     missing_question: Mapped[str | None] = mapped_column(Text, nullable=True)

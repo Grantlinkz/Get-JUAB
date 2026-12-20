@@ -33,7 +33,7 @@ export default function LeadDetailPage() {
   const [recruiterEmail, setRecruiterEmail] = useState("");
   const [questionKey, setQuestionKey] = useState("");
   const [screeningAnswer, setScreeningAnswer] = useState("");
-  const [persistToFacts, setPersistToFacts] = useState(true);
+  const [persistToFacts, setPersistToFacts] = useState(false);
   const [confirmationId, setConfirmationId] = useState("");
   const [reconcileNotes, setReconcileNotes] = useState("");
 
@@ -50,6 +50,9 @@ export default function LeadDetailPage() {
     try {
       const res = await fetchLeadDiff(jobId);
       setData(res);
+      if (res.job.missing_question) {
+        setQuestionKey(res.job.missing_question);
+      }
       openedAtRef.current = Date.now();
       setDwellSeconds(0);
     } catch (err) {
@@ -269,13 +272,22 @@ export default function LeadDetailPage() {
       {job.state === "PAUSED_QUESTION" && (
         <section className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 space-y-3">
           <h2 className="text-sm font-semibold text-amber-200">Supply Missing Screening Answer</h2>
+          {job.missing_question && (
+            <p className="text-xs text-amber-100">
+              Runner paused on required screening question:{" "}
+              <code className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-amber-300">
+                {job.missing_question}
+              </code>
+            </p>
+          )}
           <div className="grid gap-3 sm:grid-cols-2">
             <input
               type="text"
               value={questionKey}
+              readOnly={Boolean(job.missing_question)}
               onChange={(e) => setQuestionKey(e.target.value)}
               placeholder="Question key (e.g. years_rust)"
-              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white read-only:opacity-75"
             />
             <input
               type="text"
@@ -291,7 +303,7 @@ export default function LeadDetailPage() {
               checked={persistToFacts}
               onChange={(e) => setPersistToFacts(e.target.checked)}
             />
-            Persist to global candidate_facts.json (uncheck for this job_id only)
+            Also persist to container-local candidate_facts.json (unchecked = job-only PostgreSQL)
           </label>
           <button
             type="button"

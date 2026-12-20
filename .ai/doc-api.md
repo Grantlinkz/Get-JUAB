@@ -23,11 +23,11 @@ This document is the authoritative specification for all FastAPI operational/adm
 | `GET` | `/docs` | Swagger UI / ReDoc interface | Internal / Tailscale |
 | `GET` | `/v1/leads` | Paginated list of leads filterable by `state`, `channel`, and `archetype` | Tailscale Admin |
 | `GET` | `/v1/leads/{job_id}/diff` | Per-bullet diff (`master_resume.json` vs. tailored bullets), `GeoEvaluation`, `EntailmentAudit`, and PDF preview metadata | Tailscale Admin |
-| `POST` | `/v1/leads/{job_id}/approve` | Human approval (with optional per-bullet edits & sensitive-field approval) transitioning `AWAITING_APPROVAL` $\rightarrow$ `VERIFIED` (for `playwright_ats` durable handoff) or `SENDING` | Tailscale Admin |
+| `POST` | `/v1/leads/{job_id}/approve` | Human approval (with optional per-bullet edits & sensitive-field approval) setting `jobs.approved_at` and transitioning `AWAITING_APPROVAL` $\rightarrow$ `VERIFIED` (for `playwright_ats` durable handoff) or `SENDING` | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/reject` | Human rejection transitioning lead to `GEO_REJECTED` (if geo-stage) or `EXPIRED` / human-rejected terminal metadata (never `FAILED`, preserving technical failure telemetry) | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/geo-review` | Adjudicate `GEO_REVIEW` lead (`GEO_APPROVED` or `GEO_REJECTED`) | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/channel` | Supply a manual ATS URL or recruiter email for `NO_CHANNEL` leads and transition to `AWAITING_APPROVAL` | Tailscale Admin |
-| `POST` | `/v1/leads/{job_id}/screening-answer` | Supply missing screening answer for `PAUSED_QUESTION`; when `persist_to_facts` is `true` (default), persists to `CandidateFacts.custom_screening_answers` (`seed/candidate_facts.json`), and when `false`, records the answer only for the current `job_id` | Tailscale Admin |
+| `POST` | `/v1/leads/{job_id}/screening-answer` | Supply missing screening answer for `PAUSED_QUESTION`; always persists to `jobs.screening_answers_override` in PostgreSQL (`persist_to_facts` defaults to `false`; when `true`, updates `seed/candidate_facts.json` after DB commit), and enforces `question_key == jobs.missing_question` when set | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/reconcile` | Reconcile `SUBMIT_UNKNOWN`, `CAPTCHA_PAUSED`, or restore-recovered `SUBMITTING` lead (`SUBMITTED`, `CONFIRMED`, or `FAILED`) | Tailscale Admin |
 | `POST` | `/v1/webhooks/resend` | Signed Resend delivery/bounce/complaint webhook handler (`401` on bad signature, `422` on invalid payload envelope) | Signed Webhook |
 | `GET` | `/v1/observability/summary` | Pipeline funnel, unit economics (`<= $50/mo`, daily spend), NLI/geo quality, and connector health (`ObservabilitySummary`) | Tailscale Admin |
@@ -39,7 +39,7 @@ This document is the authoritative specification for all FastAPI operational/adm
 All schema models enforce `ConfigDict(extra="forbid")` and are mirrored in `api/openapi/openapi.yaml`.
 
 ### Core Domain Schemas
-- **`JobSpec`**: `job_id` (UUID), `source_tier` (`"tier_a" | "tier_b"`), `connector` (`str`), `canonical_url` (`AnyHttpUrl`), `ats_req_id` (`str | None`), `company_name` (`str`), `employer_entity` (`str`), `role_title` (`str`), `raw_description_sanitized` (`str`), `state` (one of the 21 explicit states), `discovered_at` (`datetime`), `trace_id` (`str`).
+- **`JobSpec`**: `job_id` (UUID), `source_tier` (`"tier_a" | "tier_b"`), `connector` (`str`), `canonical_url` (`AnyHttpUrl`), `ats_req_id` (`str | None`), `company_name` (`str`), `employer_entity` (`str`), `role_title` (`str`), `raw_description_sanitized` (`str`), `state` (one of the 21 explicit states), `missing_question` (`str | None`), `discovered_at` (`datetime`), `trace_id` (`str`).
 - **`GeoEvaluation`**: `eligible` (`bool`), `authorization_verdict` (`Literal["ELIGIBLE", "INELIGIBLE", "AMBIGUOUS"]`), `timezone_overlap_hours` (`float`), `evidence_span` (`str`), `confidence_method` (`str`), `calibrated_score` (`float`, `0.0..1.0`). Routing invariant: `calibrated_score < 0.85` or `timezone_overlap_hours < 3.0` $\rightarrow$ `GEO_REVIEW`.
 - **`EntailmentAudit`**: `verdict` (`Literal["ENTAILED", "EXAGGERATED", "UNSUPPORTED"]`), `claim_text` (`str`), `source_bullet_id` (`str`), `numeric_check_passed` (`bool`), `retry_count` (`int`, `0..2`).
 - **`TailoredBulletDiff`**: `bullet_id` (`str`), `original_text` (`str`), `tailored_text` (`str`), `entailment_verdict` (`Literal["ENTAILED", "EXAGGERATED", "UNSUPPORTED"]`), `relevance_score` (`float`).

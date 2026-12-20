@@ -44,6 +44,7 @@ export interface JobSpec {
   role_title: string;
   raw_description_sanitized: string;
   state: JobState;
+  missing_question?: string | null;
   discovered_at: string;
   trace_id: string;
 }

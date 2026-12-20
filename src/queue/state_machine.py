@@ -103,7 +103,6 @@ VALID_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
     JobState.AWAITING_APPROVAL: frozenset(
         {
             JobState.VERIFIED,
-            JobState.SUBMITTING,
             JobState.SENDING,
             JobState.NO_CHANNEL,
             JobState.GEO_REJECTED,
@@ -115,8 +114,6 @@ VALID_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
     JobState.NO_CHANNEL: frozenset(
         {
             JobState.AWAITING_APPROVAL,
-            JobState.SUBMITTING,
-            JobState.SENDING,
             JobState.EXPIRED,
             JobState.RETRY,
             JobState.FAILED,
@@ -124,7 +121,6 @@ VALID_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
     ),
     JobState.PAUSED_QUESTION: frozenset(
         {
-            JobState.SUBMITTING,
             JobState.AWAITING_APPROVAL,
             JobState.EXPIRED,
             JobState.RETRY,

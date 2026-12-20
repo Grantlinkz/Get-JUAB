@@ -104,7 +104,7 @@ class ScreeningAnswerRequest(StrictModel):
 
     question_key: str = Field(min_length=1)
     answer: str = Field(min_length=1)
-    persist_to_facts: bool = True
+    persist_to_facts: bool = False
 
 
 class ReconcileLeadRequest(StrictModel):
@@ -128,6 +128,7 @@ def _job_row_to_spec(row: JobRow) -> JobSpec:
             "role_title": row.role_title,
             "raw_description_sanitized": row.raw_description_sanitized,
             "state": row.state,
+            "missing_question": row.missing_question,
             "discovered_at": row.discovered_at,
             "trace_id": row.trace_id,
         }
@@ -366,6 +367,7 @@ async def approve_lead(request: Request, job_id: UUID, body: ApproveLeadRequest)
             await _rerender_pdf_for_job(request, job, audits)
 
         job.approve_sensitive_fields = body.approve_sensitive_fields
+        job.approved_at = datetime.now(UTC)
         if body.dwell_seconds is not None:
             job.dwell_seconds = body.dwell_seconds
             HUMAN_REVIEW_DWELL_SECONDS.observe(body.dwell_seconds)
@@ -479,6 +481,7 @@ async def supply_lead_channel(
             job.recipient_email = body.recruiter_email
             resolved_channel = "resend_email"
 
+        job.approved_at = None
         updated = await transition_job_state(
             session,
             job_id,
@@ -496,6 +499,12 @@ async def supply_screening_answer(
 ) -> JobSpec:
     """Record a missing screening answer for a `PAUSED_QUESTION` lead."""
     sf = _get_session_factory(request)
+    cleaned_key = body.question_key.strip()
+    if not cleaned_key:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="question_key must not be blank",
+        )
     async with sf() as session, session.begin():
         job = (
             await session.execute(select(JobRow).where(JobRow.job_id == job_id).with_for_update())
@@ -509,17 +518,17 @@ async def supply_screening_answer(
                 detail=f"Lead must be in PAUSED_QUESTION state, found {job.state}",
             )
 
-        if body.persist_to_facts:
-            facts_path: Path = getattr(
-                request.app.state, "candidate_facts_path", _DEFAULT_CANDIDATE_FACTS_PATH
+        if job.missing_question and cleaned_key != job.missing_question:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"question_key must match paused missing_question '{job.missing_question}'",
             )
-            _persist_custom_screening_answer(facts_path, body.question_key, body.answer)
-        else:
-            override = dict(job.screening_answers_override or {})
-            override[body.question_key] = body.answer
-            job.screening_answers_override = override
 
+        override = dict(job.screening_answers_override or {})
+        override[cleaned_key] = body.answer
+        job.screening_answers_override = override
         job.missing_question = None
+        job.approved_at = None
         updated = await transition_job_state(
             session,
             job_id,
@@ -527,7 +536,15 @@ async def supply_screening_answer(
             stage="hitl_screening_answer",
             clear_lease=True,
         )
-        return _job_row_to_spec(updated)
+        spec = _job_row_to_spec(updated)
+
+    if body.persist_to_facts:
+        facts_path: Path = getattr(
+            request.app.state, "candidate_facts_path", _DEFAULT_CANDIDATE_FACTS_PATH
+        )
+        _persist_custom_screening_answer(facts_path, cleaned_key, body.answer)
+
+    return spec
 
 
 @router.post("/{job_id}/reconcile", response_model=JobSpec)

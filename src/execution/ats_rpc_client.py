@@ -226,6 +226,27 @@ class AtsRpcClient:
                 raise ValueError(
                     f"Job {job_id} already has an active or unreconciled SUBMITTING attempt"
                 )
+            if getattr(job, "approved_at", None) is None:
+                raise ValueError(f"Job {job_id} has no committed operator approval")
+            if getattr(job, "channel", None) != "playwright_ats":
+                raise ValueError(
+                    f"Job {job_id} channel {getattr(job, 'channel', None)!r} is not authorized for playwright_ats"
+                )
+            if job.state not in {
+                JobState.VERIFIED.value,
+                JobState.RETRY.value,
+                JobState.CAPTCHA_PAUSED.value,
+            }:
+                raise ValueError(
+                    f"Job {job_id} state {job.state!r} is not authorized for ATS submission"
+                )
+            if str(target_url) != str(job.canonical_url):
+                raise ValueError(f"Job {job_id} target_url does not match committed canonical_url")
+            committed_pdf = getattr(job, "pdf_path", None)
+            if isinstance(committed_pdf, str) and committed_pdf and pdf_path != committed_pdf:
+                raise ValueError(f"Job {job_id} pdf_path does not match committed pdf_path")
+            if not bool(getattr(job, "approve_sensitive_fields", False)):
+                approved_list = []
             override = getattr(job, "screening_answers_override", None)
             if isinstance(override, Mapping):
                 # Per-job override takes precedence over base facts answers.
@@ -358,6 +379,8 @@ class AtsRpcClient:
                 )
                 final_state = JobState.CAPTCHA_PAUSED
             elif rpc_result.status == "PAUSED_QUESTION":
+                job.missing_question = rpc_result.missing_question
+                job.approved_at = None
                 await transition_job_state(
                     session,
                     job_id,
