@@ -519,3 +519,54 @@ async def test_screening_answer_defaults_job_only_and_enforces_missing_question(
         assert paused_job.screening_answers_override["years_python"] == "7"
         facts_after = json.loads(app.state.candidate_facts_path.read_text(encoding="utf-8"))
         assert facts_after["custom_screening_answers"]["years_python"] == "7"
+
+        # Exact whitespace in missing_question is preserved, and facts failure is recoverable via retry.
+        paused_job.state = JobState.PAUSED_QUESTION.value
+        paused_job.missing_question = " spaced_key "
+        app.state.candidate_facts_path = tmp_path / "missing_facts.json"
+        partial = await client.post(
+            f"/v1/leads/{paused_job.job_id}/screening-answer",
+            json={"question_key": " spaced_key ", "answer": "yes", "persist_to_facts": True},
+        )
+        assert partial.status_code == 500
+        assert paused_job.state == JobState.AWAITING_APPROVAL.value
+        assert paused_job.screening_answers_override[" spaced_key "] == "yes"
+
+        # Retry facts persistence after fixing candidate_facts.json path.
+        recovered_facts = tmp_path / "recovered_facts.json"
+        recovered_facts.write_text(
+            Path("seed/candidate_facts.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        app.state.candidate_facts_path = recovered_facts
+        retry_ok = await client.post(
+            f"/v1/leads/{paused_job.job_id}/screening-answer",
+            json={"question_key": " spaced_key ", "answer": "yes", "persist_to_facts": True},
+        )
+        assert retry_ok.status_code == 200
+        assert (
+            json.loads(recovered_facts.read_text(encoding="utf-8"))["custom_screening_answers"][
+                " spaced_key "
+            ]
+            == "yes"
+        )
+
+
+@pytest.mark.asyncio
+async def test_no_edit_ats_approval_renders_pdf_when_pdf_path_missing(tmp_path: Path) -> None:
+    job = _make_job(state=JobState.AWAITING_APPROVAL, channel="playwright_ats")
+    job.pdf_path = None
+    store: dict[str, Any] = {"jobs": [job], "audits": [], "applied_ledger": []}
+    app, renderer = _build_test_app(store, tmp_path)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        res = await client.post(
+            f"/v1/leads/{job.job_id}/approve",
+            json={"approve_sensitive_fields": False},
+        )
+        assert res.status_code == 200
+        assert res.json()["state"] == "VERIFIED"
+        assert job.pdf_path is not None and Path(job.pdf_path).is_file()
+        assert len(renderer.rendered_htmls) == 1

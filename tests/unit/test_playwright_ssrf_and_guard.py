@@ -725,3 +725,18 @@ async def test_ats_rpc_requires_committed_approval_and_persists_missing_question
     assert out.missing_question == "custom_work_auth"
     assert job_row.missing_question == "custom_work_auth"
     assert job_row.approved_at is None
+
+    # 5. Missing committed pdf_path on job blocks ATS dispatch.
+    job_row.state = JobState.VERIFIED.value
+    job_row.approved_at = datetime.now(UTC)
+    job_row.pdf_path = None
+    with pytest.raises(ValueError, match="has no committed pdf_path"):
+        await rpc.submit_application(
+            session_factory,
+            job_id=job_id,
+            ats_platform="greenhouse",
+            target_url="https://boards.greenhouse.io/acme/jobs/auth",
+            pdf_path="resumes/unreviewed.pdf",
+            screening_answers={"full_name": "Ada"},
+            auto_submit=False,
+        )
