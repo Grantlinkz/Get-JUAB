@@ -109,9 +109,47 @@ async def execute_ats_playbook(
         if el is not None:
             await el.fill(str(answer))
 
-    # Fill any custom screening inputs matched by name/id/data-question-key.
+    # Fill any custom screening inputs matched by name/id/data-question-key or synthetic field index.
     for key, val in screening_answers.items():
         if key.lower() in config.field_selectors:
+            continue
+        if key.startswith("__juab_field_"):
+            idx_str = key.removeprefix("__juab_field_")
+            if idx_str.isdigit():
+                await page.evaluate(
+                    """([formSel, idx, val]) => {
+                        const form = document.querySelector(formSel);
+                        if (!form) return;
+                        const fields = form.querySelectorAll('input, select, textarea');
+                        const f = fields[idx];
+                        if (!f || f.type === 'hidden' || f.type === 'file' || f.type === 'submit') return;
+                        f.value = String(val);
+                        f.dispatchEvent(new Event('input', { bubbles: true }));
+                        f.dispatchEvent(new Event('change', { bubbles: true }));
+                    }""",
+                    [config.form_selector, int(idx_str), str(val)],
+                )
+            continue
+        if key == "unknown_question":
+            await page.evaluate(
+                """([formSel, val]) => {
+                    const form = document.querySelector(formSel);
+                    if (!form) return;
+                    const fields = form.querySelectorAll('input, select, textarea');
+                    for (const f of fields) {
+                        if (f.type === 'hidden' || f.type === 'file' || f.type === 'submit') continue;
+                        const req = f.required || f.getAttribute('aria-required') === 'true' || f.dataset.required === 'true';
+                        if (!req || String(f.value || '').trim()) continue;
+                        if (!f.getAttribute('data-question-key') && !f.getAttribute('name') && !f.id) {
+                            f.value = String(val);
+                            f.dispatchEvent(new Event('input', { bubbles: true }));
+                            f.dispatchEvent(new Event('change', { bubbles: true }));
+                            return;
+                        }
+                    }
+                }""",
+                [config.form_selector, str(val)],
+            )
             continue
         escaped_key = _escape_css_attr(key)
         custom_sel = (
@@ -127,12 +165,13 @@ async def execute_ats_playbook(
             const form = document.querySelector(formSel);
             if (!form) return null;
             const fields = form.querySelectorAll('input, select, textarea');
-            for (const f of fields) {
+            for (let idx = 0; idx < fields.length; idx++) {
+                const f = fields[idx];
                 if (f.type === 'hidden' || f.type === 'file' || f.type === 'submit') continue;
                 const req = f.required || f.getAttribute('aria-required') === 'true' || f.dataset.required === 'true';
                 if (!req) continue;
                 if (!String(f.value || '').trim()) {
-                    return f.getAttribute('data-question-key') || f.getAttribute('name') || f.id || 'unknown_question';
+                    return f.getAttribute('data-question-key') || f.getAttribute('name') || f.id || ('__juab_field_' + idx);
                 }
             }
             return null;

@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from src.core.config import Settings, get_settings
 from src.core.db import (
     check_postgres_health,
+    check_schema_revision_health,
     check_wal_archiving_health,
     create_db_engine,
     create_session_factory,
@@ -178,13 +179,18 @@ def create_app(
             else None
         )
         wal_ok = bool(wal_status.ok) if wal_status is not None else False
+        schema_ok = (
+            await check_schema_revision_health(sf, allow_untracked=allow_disabled)
+            if postgres_ok
+            else False
+        )
         draining = bool(getattr(request.app.state, "draining", False))
 
         ready_state: Literal["ready", "draining", "degraded"]
         if draining:
             ready_state = "draining"
             code = status.HTTP_503_SERVICE_UNAVAILABLE
-        elif not postgres_ok or not wal_ok:
+        elif not postgres_ok or not wal_ok or not schema_ok:
             ready_state = "degraded"
             code = status.HTTP_503_SERVICE_UNAVAILABLE
         else:

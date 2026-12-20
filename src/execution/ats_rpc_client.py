@@ -243,7 +243,9 @@ class AtsRpcClient:
             if str(target_url) != str(job.canonical_url):
                 raise ValueError(f"Job {job_id} target_url does not match committed canonical_url")
             committed_pdf = getattr(job, "pdf_path", None)
-            if isinstance(committed_pdf, str) and committed_pdf and pdf_path != committed_pdf:
+            if not isinstance(committed_pdf, str) or not committed_pdf.strip():
+                raise ValueError(f"Job {job_id} has no committed pdf_path")
+            if pdf_path != committed_pdf:
                 raise ValueError(f"Job {job_id} pdf_path does not match committed pdf_path")
             if not bool(getattr(job, "approve_sensitive_fields", False)):
                 approved_list = []

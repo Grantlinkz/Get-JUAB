@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.core.db import BounceSuppressionRow, EmailOutboxRow, JobRow
 from src.core.logging import get_logger
 from src.core.schemas.domain import JobState
-from src.queue.state_machine import transition_job_state
+from src.queue.state_machine import reconcile_accepted_outbox_job, transition_job_state
 
 logger = get_logger(__name__)
 
@@ -160,15 +160,31 @@ async def process_resend_webhook_event(
                     outbox.status = "SENT"
                 outbox.sent_at = outbox.sent_at or now
                 outbox.updated_at = now
-                if job is not None and job.state == JobState.SENDING.value:
-                    await transition_job_state(
-                        session,
-                        job.job_id,
-                        JobState.SUBMITTED,
-                        stage="resend_webhook_delivered",
-                        clear_lease=True,
-                        channel="resend_email",
-                    )
+                if (
+                    job is not None
+                    and job.channel == "resend_email"
+                    and (job.recipient_email or "").strip().lower() == outbox.recipient_email
+                ):
+                    if job.state in {JobState.SENDING.value, JobState.SUBMIT_UNKNOWN.value}:
+                        await transition_job_state(
+                            session,
+                            job.job_id,
+                            JobState.SUBMITTED,
+                            stage="resend_webhook_delivered",
+                            clear_lease=True,
+                            channel="resend_email",
+                        )
+                    elif job.state in {
+                        JobState.FAILED.value,
+                        JobState.NO_CHANNEL.value,
+                        JobState.RETRY.value,
+                    }:
+                        await reconcile_accepted_outbox_job(
+                            session,
+                            job,
+                            JobState.SUBMITTED,
+                            stage="resend_webhook_delivered",
+                        )
         return
 
     if event_type in {"email.bounced", "email.complained"}:

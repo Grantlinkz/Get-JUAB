@@ -312,7 +312,7 @@ export default function LeadDetailPage() {
               void runAction(
                 () =>
                   supplyScreeningAnswer(jobId, {
-                    question_key: questionKey.trim(),
+                    question_key: job.missing_question ? questionKey : questionKey.trim(),
                     answer: screeningAnswer.trim(),
                     persist_to_facts: persistToFacts,
                   }).then(() => undefined),

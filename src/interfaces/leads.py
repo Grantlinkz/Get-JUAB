@@ -365,6 +365,22 @@ async def approve_lead(request: Request, job_id: UUID, body: ApproveLeadRequest)
                 audit.updated_at = now
 
             await _rerender_pdf_for_job(request, job, audits)
+        elif job.channel == "playwright_ats" and not (job.pdf_path and job.pdf_path.strip()):
+            audits = list(
+                (
+                    await session.execute(
+                        select(TailoringAuditRow)
+                        .where(TailoringAuditRow.job_id == job_id)
+                        .order_by(
+                            TailoringAuditRow.created_at.asc(),
+                            TailoringAuditRow.bullet_id.asc(),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            await _rerender_pdf_for_job(request, job, audits)
 
         job.approve_sensitive_fields = body.approve_sensitive_fields
         job.approved_at = datetime.now(UTC)
@@ -499,8 +515,8 @@ async def supply_screening_answer(
 ) -> JobSpec:
     """Record a missing screening answer for a `PAUSED_QUESTION` lead."""
     sf = _get_session_factory(request)
-    cleaned_key = body.question_key.strip()
-    if not cleaned_key:
+    submitted_key = body.question_key
+    if not submitted_key.strip():
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="question_key must not be blank",
@@ -512,37 +528,45 @@ async def supply_screening_answer(
         if job is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lead not found")
 
-        if job.state != JobState.PAUSED_QUESTION.value:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Lead must be in PAUSED_QUESTION state, found {job.state}",
-            )
-
-        if job.missing_question and cleaned_key != job.missing_question:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"question_key must match paused missing_question '{job.missing_question}'",
-            )
-
-        override = dict(job.screening_answers_override or {})
-        override[cleaned_key] = body.answer
-        job.screening_answers_override = override
-        job.missing_question = None
-        job.approved_at = None
-        updated = await transition_job_state(
-            session,
-            job_id,
-            JobState.AWAITING_APPROVAL,
-            stage="hitl_screening_answer",
-            clear_lease=True,
+        existing_override = dict(job.screening_answers_override or {})
+        is_facts_retry = (
+            job.state == JobState.AWAITING_APPROVAL.value
+            and body.persist_to_facts
+            and existing_override.get(submitted_key) == body.answer
         )
-        spec = _job_row_to_spec(updated)
+        if is_facts_retry:
+            spec = _job_row_to_spec(job)
+        else:
+            if job.state != JobState.PAUSED_QUESTION.value:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Lead must be in PAUSED_QUESTION state, found {job.state}",
+                )
+
+            if job.missing_question and submitted_key != job.missing_question:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"question_key must match paused missing_question '{job.missing_question}'",
+                )
+
+            existing_override[submitted_key] = body.answer
+            job.screening_answers_override = existing_override
+            job.missing_question = None
+            job.approved_at = None
+            updated = await transition_job_state(
+                session,
+                job_id,
+                JobState.AWAITING_APPROVAL,
+                stage="hitl_screening_answer",
+                clear_lease=True,
+            )
+            spec = _job_row_to_spec(updated)
 
     if body.persist_to_facts:
         facts_path: Path = getattr(
             request.app.state, "candidate_facts_path", _DEFAULT_CANDIDATE_FACTS_PATH
         )
-        _persist_custom_screening_answer(facts_path, cleaned_key, body.answer)
+        _persist_custom_screening_answer(facts_path, submitted_key, body.answer)
 
     return spec
 

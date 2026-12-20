@@ -362,6 +362,12 @@ paths:
                 $ref: "#/components/schemas/JobSpec"
         "404":
           $ref: "#/components/responses/NotFoundError"
+        "422":
+          description: Blank question_key or question_key does not match missing_question
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /v1/leads/{job_id}/reconcile:
     post:

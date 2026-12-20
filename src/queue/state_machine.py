@@ -422,3 +422,46 @@ async def _ensure_applied_ledger_entry(
     )
     session.add(entry)
     return entry
+
+
+async def reconcile_accepted_outbox_job(
+    session: AsyncSession,
+    job: JobRow,
+    target_state: JobState,
+    *,
+    stage: str = "resend_outbox_reconcile",
+) -> JobRow:
+    """Reconcile a job backed by accepted `email_outbox` evidence to `SUBMITTED`/`CONFIRMED`."""
+    if target_state not in {JobState.SUBMITTED, JobState.CONFIRMED}:
+        raise ValueError(
+            f"Outbox acceptance reconciliation only targets SUBMITTED/CONFIRMED, got {target_state}"
+        )
+
+    current_state = JobState(job.state)
+    if current_state == JobState.CONFIRMED:
+        return job
+    if current_state == JobState.SUBMITTED and target_state == JobState.SUBMITTED:
+        await _ensure_applied_ledger_entry(session, job, applied_at=datetime.now(UTC))
+        return job
+
+    now = datetime.now(UTC)
+    job.state = target_state.value
+    job.state_entered_at = now
+    job.updated_at = now
+    job.lease_expires_at = None
+    job.lease_owner = None
+    job.next_retry_at = None
+    job.channel = "resend_email"
+
+    await _ensure_applied_ledger_entry(session, job, applied_at=now)
+    await session.flush()
+
+    logger.info(
+        "job_outbox_acceptance_reconciled",
+        trace_id=job.trace_id,
+        job_id=str(job.job_id),
+        from_state=current_state.value,
+        state=target_state.value,
+        stage=stage,
+    )
+    return job

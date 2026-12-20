@@ -18,19 +18,32 @@ from src.core.db import BounceSuppressionRow, EmailOutboxRow, JobRow
 from src.core.logging import get_logger
 from src.core.schemas.domain import JobState
 from src.queue.reaper import ImapReconciler
-from src.queue.state_machine import retry_or_fail_job, transition_job_state
+from src.queue.state_machine import (
+    reconcile_accepted_outbox_job,
+    retry_or_fail_job,
+    transition_job_state,
+)
 
 logger = get_logger(__name__)
 
 
-def build_idempotency_key(job_id: UUID) -> str:
-    """Return deterministic Resend `Idempotency-Key` for a job."""
+def build_idempotency_key(job_id: UUID, *, payload_hash: str | None = None) -> str:
+    """Return deterministic Resend `Idempotency-Key` for a job or replacement payload."""
+    if payload_hash:
+        return f"juab-email-{job_id}-{payload_hash[:12]}"
     return f"juab-email-{job_id}"
 
 
-def build_message_id(job_id: UUID, domain: str = "apply.yourdomain.com") -> str:
+def build_message_id(
+    job_id: UUID,
+    domain: str = "apply.yourdomain.com",
+    *,
+    payload_hash: str | None = None,
+) -> str:
     """Return deterministic RFC-5322 `Message-ID` for IMAP reconciliation."""
     clean_domain = domain.strip().lower() or "apply.yourdomain.com"
+    if payload_hash:
+        return f"<juab-{job_id}-{payload_hash[:12]}@{clean_domain}>"
     return f"<juab-{job_id}@{clean_domain}>"
 
 
@@ -132,31 +145,9 @@ class ResendOutbox:
         )
         attempt_id = uuid4()
 
-        # Phase 1: Suppression check & durable SENDING state before any external HTTP call.
+        # Phase 1: Ownership, authorization, suppression check, and durable SENDING state.
         is_retry = False
         async with self._session_factory() as session, session.begin():
-            suppressed = (
-                await session.execute(
-                    select(BounceSuppressionRow.suppression_id).where(
-                        BounceSuppressionRow.recipient_email == normalized_recipient
-                    )
-                )
-            ).scalar_one_or_none()
-            if suppressed is not None:
-                await transition_job_state(
-                    session,
-                    job_id,
-                    JobState.NO_CHANNEL,
-                    stage="resend_outbox_suppressed",
-                    clear_lease=True,
-                )
-                logger.info(
-                    "recipient_suppressed_routed_to_no_channel",
-                    job_id=str(job_id),
-                    stage="resend_outbox",
-                )
-                return OutboxDispatchResult(outcome="suppressed")
-
             job = (
                 await session.execute(
                     select(JobRow).where(JobRow.job_id == job_id).with_for_update()
@@ -173,6 +164,28 @@ class ResendOutbox:
                 )
             ).scalar_one_or_none()
 
+            if (
+                existing_outbox is not None
+                and existing_outbox.status in {"FAILED", "BOUNCED"}
+                and (
+                    existing_outbox.recipient_email != normalized_recipient
+                    or existing_outbox.subject != subject
+                    or (
+                        existing_outbox.payload_hash is not None
+                        and existing_outbox.payload_hash != payload_hash
+                    )
+                )
+            ):
+                idempotency_key = build_idempotency_key(job_id, payload_hash=payload_hash)
+                message_id = build_message_id(job_id, sender_domain, payload_hash=payload_hash)
+                existing_outbox = (
+                    await session.execute(
+                        select(EmailOutboxRow)
+                        .where(EmailOutboxRow.idempotency_key == idempotency_key)
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+
             now = datetime.now(UTC)
             if existing_outbox is not None and existing_outbox.status in {"SENT", "CONFIRMED"}:
                 if (
@@ -185,6 +198,17 @@ class ResendOutbox:
                 ):
                     raise ValueError(
                         f"Idempotency key {idempotency_key} is already bound to a different payload"
+                    )
+                if job.channel != "resend_email":
+                    raise ValueError(
+                        f"Job {job_id} channel {job.channel!r} is not authorized for resend_email"
+                    )
+                if (
+                    job.recipient_email is None
+                    or existing_outbox.recipient_email != job.recipient_email.strip().lower()
+                ):
+                    raise ValueError(
+                        f"Job {job_id} recipient_email does not match outbox recipient_email"
                     )
                 await self._reconcile_completed_replay(session, job, existing_outbox.status)
                 return OutboxDispatchResult(
@@ -214,6 +238,28 @@ class ResendOutbox:
                 raise ValueError(
                     f"Job {job_id} recipient_email does not match committed recipient_email"
                 )
+
+            suppressed = (
+                await session.execute(
+                    select(BounceSuppressionRow.suppression_id).where(
+                        BounceSuppressionRow.recipient_email == normalized_recipient
+                    )
+                )
+            ).scalar_one_or_none()
+            if suppressed is not None:
+                await transition_job_state(
+                    session,
+                    job_id,
+                    JobState.NO_CHANNEL,
+                    stage="resend_outbox_suppressed",
+                    clear_lease=True,
+                )
+                logger.info(
+                    "recipient_suppressed_routed_to_no_channel",
+                    job_id=str(job_id),
+                    stage="resend_outbox",
+                )
+                return OutboxDispatchResult(outcome="suppressed")
 
             if existing_outbox is None:
                 outbox = EmailOutboxRow(
@@ -436,8 +482,25 @@ class ResendOutbox:
                         outbox_id=outbox_id,
                         resend_email_id=ob.resend_email_id,
                     )
-                # Lease expired or superseded (e.g. reaper moved job to RETRY):
-                # preserve provider acceptance evidence without mutating job state or replacement lease.
+                if (
+                    job.state
+                    in {
+                        JobState.FAILED.value,
+                        JobState.NO_CHANNEL.value,
+                        JobState.RETRY.value,
+                        JobState.SUBMIT_UNKNOWN.value,
+                    }
+                    and job.channel == "resend_email"
+                    and (job.recipient_email or "").strip().lower() == ob.recipient_email
+                ):
+                    await self._reconcile_completed_replay(session, job, ob.status)
+                    return OutboxDispatchResult(
+                        outcome="reconciled",
+                        outbox_id=outbox_id,
+                        resend_email_id=ob.resend_email_id,
+                    )
+                # Lease expired or superseded (e.g. channel replaced):
+                # preserve provider acceptance evidence without mutating replacement state.
                 return OutboxDispatchResult(
                     outcome="reconciled",
                     outbox_id=outbox_id,
@@ -516,11 +579,18 @@ class ResendOutbox:
                     channel="resend_email",
                 )
             return
+        if current in {JobState.NO_CHANNEL, JobState.FAILED}:
+            await reconcile_accepted_outbox_job(
+                session,
+                job,
+                target,
+                stage="resend_outbox_idempotent",
+            )
+            return
         if current in {
             JobState.RETRY,
             JobState.VERIFIED,
             JobState.AWAITING_APPROVAL,
-            JobState.NO_CHANNEL,
         }:
             await transition_job_state(
                 session,

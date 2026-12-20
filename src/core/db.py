@@ -405,3 +405,47 @@ async def check_wal_archiving_health(
     except Exception as exc:
         logger.warning("wal_archiving_health_check_failed", error=str(exc))
         return WalHealthStatus(ok=False, mode="error", failed_count=0)
+
+
+def _expected_alembic_head() -> str | None:
+    try:
+        from pathlib import Path
+
+        from alembic.config import Config
+        from alembic.script import ScriptDirectory
+
+        ini_path = Path(__file__).resolve().parents[2] / "alembic.ini"
+        if not ini_path.is_file():
+            return None
+        cfg = Config(str(ini_path))
+        return ScriptDirectory.from_config(cfg).get_current_head()
+    except Exception:
+        return None
+
+
+async def check_schema_revision_health(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    allow_untracked: bool = False,
+) -> bool:
+    """Verify `alembic_version` matches the expected head revision."""
+    expected_head = _expected_alembic_head()
+    if expected_head is None:
+        return allow_untracked
+    try:
+        async with session_factory() as session:
+            res = await session.execute(text("SELECT version_num FROM alembic_version"))
+            revisions = {str(row[0]) for row in res.all()}
+            if expected_head in revisions:
+                return True
+            logger.warning(
+                "schema_revision_mismatch",
+                expected=expected_head,
+                actual=sorted(revisions),
+            )
+            return False
+    except Exception as exc:
+        if allow_untracked:
+            return True
+        logger.warning("schema_revision_check_failed", error=str(exc))
+        return False
