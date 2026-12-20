@@ -76,7 +76,7 @@ async def main() -> None:
             sf,
             job_id=job_id,
             ats_platform="greenhouse",
-            target_url="https://boards.greenhouse.io/acme/jobs/1",
+            target_url=f"https://boards.greenhouse.io/acme/jobs/{job_id}",
             pdf_path="resumes/chaos.pdf",
             screening_answers={"full_name": "Ada"},
             auto_submit=False,
@@ -257,10 +257,13 @@ async def test_sigkill_mid_db_transaction_rolls_back_cleanly(
     from src.queue.worker import claim_jobs
 
     claimed_row: JobRow | None = None
-    pre_claim_row: JobRow | None = None
+    pre_claim_snapshot: tuple[str, str | None, datetime | None] | None = None
     for _ in range(20):
         async with session_factory() as session, session.begin():
-            pre_claim_row = await session.get(JobRow, job_id)
+            pre_row = await session.get(JobRow, job_id)
+            if pre_row is not None:
+                pre_claim_snapshot = (pre_row.state, pre_row.lease_owner, pre_row.lease_expires_at)
+                session.expunge(pre_row)
             claimed = await claim_jobs(
                 session,
                 states=[JobState.DISCOVERED],
@@ -275,10 +278,8 @@ async def test_sigkill_mid_db_transaction_rolls_back_cleanly(
             break
         await asyncio.sleep(0.05)
 
-    assert pre_claim_row is not None
-    assert pre_claim_row.state == JobState.DISCOVERED.value
-    assert pre_claim_row.lease_owner is None
-    assert pre_claim_row.lease_expires_at is None
+    assert pre_claim_snapshot is not None
+    assert pre_claim_snapshot == (JobState.DISCOVERED.value, None, None)
     assert claimed_row is not None
     assert claimed_row.lease_owner == "recovery-worker"
 
@@ -308,7 +309,10 @@ async def test_sigkill_mid_playwright_submit_routes_to_submit_unknown_zero_dupli
                     role_title="Backend Engineer",
                     normalized_role_title="backend engineer",
                     raw_description_sanitized=desc,
-                    state=JobState.AWAITING_APPROVAL.value,
+                    state=JobState.VERIFIED.value,
+                    channel="playwright_ats",
+                    approved_at=now,
+                    pdf_path="resumes/chaos.pdf",
                     lease_expires_at=now + timedelta(seconds=60),
                     lease_owner="chaos-worker",
                     state_entered_at=now,
