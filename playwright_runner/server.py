@@ -199,6 +199,7 @@ class SubmitResponse(StrictRpcModel):
 
     status: Literal[
         "SUBMITTED",
+        "SUBMIT_UNKNOWN",
         "READY_TO_SUBMIT",
         "PAUSED_QUESTION",
         "CAPTCHA_PAUSED",

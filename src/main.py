@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import structlog
 from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
@@ -129,6 +130,22 @@ def create_app(
         response = await call_next(request)
         response.headers["X-Trace-Id"] = trace_id
         return response
+
+    @app.exception_handler(RequestValidationError)
+    async def request_validation_exception_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        trace_id = getattr(request.state, "trace_id", None)
+        first_msg = exc.errors()[0].get("msg") if exc.errors() else "Request validation failed"
+        payload = ErrorResponse(
+            error_code="http_422",
+            message=str(first_msg),
+            trace_id=trace_id,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            content=payload.model_dump(mode="json"),
+        )
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:

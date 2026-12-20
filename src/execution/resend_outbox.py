@@ -164,9 +164,27 @@ class ResendOutbox:
                 )
             ).scalar_one_or_none()
 
+            replacement_authorized = (
+                job.approved_at is not None
+                and job.channel == "resend_email"
+                and job.state
+                in {
+                    JobState.SENDING.value,
+                    JobState.RETRY.value,
+                    JobState.SUBMIT_UNKNOWN.value,
+                }
+                and job.recipient_email is not None
+                and normalized_recipient == job.recipient_email.strip().lower()
+            )
             if (
                 existing_outbox is not None
-                and existing_outbox.status in {"FAILED", "BOUNCED"}
+                and (
+                    existing_outbox.status in {"FAILED", "BOUNCED"}
+                    or (
+                        replacement_authorized
+                        and existing_outbox.recipient_email != normalized_recipient
+                    )
+                )
                 and (
                     existing_outbox.recipient_email != normalized_recipient
                     or existing_outbox.subject != subject
@@ -210,7 +228,12 @@ class ResendOutbox:
                     raise ValueError(
                         f"Job {job_id} recipient_email does not match outbox recipient_email"
                     )
-                await self._reconcile_completed_replay(session, job, existing_outbox.status)
+                await self._reconcile_completed_replay(
+                    session,
+                    job,
+                    existing_outbox.status,
+                    outbox_recipient_email=existing_outbox.recipient_email,
+                )
                 return OutboxDispatchResult(
                     outcome="reconciled",
                     outbox_id=existing_outbox.outbox_id,
@@ -433,7 +456,12 @@ class ResendOutbox:
                 job, ob = await self._lock_job_and_outbox(session, job_id, outbox_id)
                 if resend_id is None:
                     if ob.status in {"SENT", "CONFIRMED"}:
-                        await self._reconcile_completed_replay(session, job, ob.status)
+                        await self._reconcile_completed_replay(
+                            session,
+                            job,
+                            ob.status,
+                            outbox_recipient_email=ob.recipient_email,
+                        )
                         return OutboxDispatchResult(
                             outcome="reconciled",
                             outbox_id=outbox_id,
@@ -459,8 +487,15 @@ class ResendOutbox:
                 ob.sent_at = ob.sent_at or now
                 ob.updated_at = now
                 ob.last_error = None
-                if ob.status != "CONFIRMED":
+                if ob.status not in {"CONFIRMED", "BOUNCED"}:
                     ob.status = "SENT"
+
+                if ob.status == "BOUNCED":
+                    return OutboxDispatchResult(
+                        outcome="reconciled",
+                        outbox_id=outbox_id,
+                        resend_email_id=ob.resend_email_id,
+                    )
 
                 if job.state in {JobState.CONFIRMED.value, JobState.SUBMITTED.value}:
                     return OutboxDispatchResult(
@@ -493,7 +528,12 @@ class ResendOutbox:
                     and job.channel == "resend_email"
                     and (job.recipient_email or "").strip().lower() == ob.recipient_email
                 ):
-                    await self._reconcile_completed_replay(session, job, ob.status)
+                    await self._reconcile_completed_replay(
+                        session,
+                        job,
+                        ob.status,
+                        outbox_recipient_email=ob.recipient_email,
+                    )
                     return OutboxDispatchResult(
                         outcome="reconciled",
                         outbox_id=outbox_id,
@@ -519,7 +559,12 @@ class ResendOutbox:
             now = datetime.now(UTC)
             job, ob = await self._lock_job_and_outbox(session, job_id, outbox_id)
             if ob.status in {"SENT", "CONFIRMED"}:
-                await self._reconcile_completed_replay(session, job, ob.status)
+                await self._reconcile_completed_replay(
+                    session,
+                    job,
+                    ob.status,
+                    outbox_recipient_email=ob.recipient_email,
+                )
                 return OutboxDispatchResult(
                     outcome="reconciled",
                     outbox_id=outbox_id,
@@ -562,8 +607,19 @@ class ResendOutbox:
         session: AsyncSession,
         job: JobRow,
         outbox_status: str,
+        *,
+        outbox_recipient_email: str | None = None,
     ) -> None:
         """Advance job to match terminal outbox state using only legal transitions."""
+        if outbox_status == "BOUNCED":
+            return
+        if job.channel != "resend_email":
+            return
+        if (
+            outbox_recipient_email is not None
+            and (job.recipient_email or "").strip().lower() != outbox_recipient_email
+        ):
+            return
         current = JobState(job.state)
         target = JobState.CONFIRMED if outbox_status == "CONFIRMED" else JobState.SUBMITTED
         if current == JobState.CONFIRMED:
@@ -652,7 +708,12 @@ class ResendOutbox:
             now = datetime.now(UTC)
             job, ob = await self._lock_job_and_outbox(session, job_id, outbox_id)
             if ob.status in {"SENT", "CONFIRMED"}:
-                await self._reconcile_completed_replay(session, job, ob.status)
+                await self._reconcile_completed_replay(
+                    session,
+                    job,
+                    ob.status,
+                    outbox_recipient_email=ob.recipient_email,
+                )
                 return OutboxDispatchResult(
                     outcome="reconciled",
                     outbox_id=outbox_id,

@@ -162,6 +162,7 @@ async def process_resend_webhook_event(
                 outbox.updated_at = now
                 if (
                     job is not None
+                    and outbox.status != "BOUNCED"
                     and job.channel == "resend_email"
                     and (job.recipient_email or "").strip().lower() == outbox.recipient_email
                 ):
@@ -230,7 +231,12 @@ async def process_resend_webhook_event(
             outbox.status = "BOUNCED"
             outbox.last_error = event_type
             outbox.updated_at = now
-            if job is not None and job.state in {JobState.SENDING.value, JobState.SUBMITTED.value}:
+            if (
+                job is not None
+                and job.channel == "resend_email"
+                and (job.recipient_email or "").strip().lower() == outbox.recipient_email
+                and job.state in {JobState.SENDING.value, JobState.SUBMITTED.value}
+            ):
                 await transition_job_state(
                     session,
                     job.job_id,

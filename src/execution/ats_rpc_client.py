@@ -45,6 +45,7 @@ class PlaywrightSubmitRpcResponse(StrictModel):
 
     status: Literal[
         "SUBMITTED",
+        "SUBMIT_UNKNOWN",
         "READY_TO_SUBMIT",
         "PAUSED_QUESTION",
         "CAPTCHA_PAUSED",
@@ -370,6 +371,16 @@ class AtsRpcClient:
                     )
                     ledger_written = True
                     final_state = JobState.SUBMITTED
+            elif rpc_result.status == "SUBMIT_UNKNOWN":
+                await transition_job_state(
+                    session,
+                    job_id,
+                    JobState.SUBMIT_UNKNOWN,
+                    stage="ats_rpc_submit_unknown",
+                    clear_lease=True,
+                    channel="playwright_ats",
+                )
+                final_state = JobState.SUBMIT_UNKNOWN
             elif rpc_result.status in {"READY_TO_SUBMIT", "CAPTCHA_PAUSED"}:
                 await transition_job_state(
                     session,

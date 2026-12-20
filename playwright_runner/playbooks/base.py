@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 PlaybookStatus = Literal[
     "SUBMITTED",
+    "SUBMIT_UNKNOWN",
     "READY_TO_SUBMIT",
     "PAUSED_QUESTION",
     "CAPTCHA_PAUSED",
@@ -109,25 +110,58 @@ async def execute_ats_playbook(
         if el is not None:
             await el.fill(str(answer))
 
-    # Fill any custom screening inputs matched by name/id/data-question-key or synthetic field index.
+    # Fill any custom screening inputs matched by name/id/data-question-key or verified field signature.
     for key, val in screening_answers.items():
         if key.lower() in config.field_selectors:
             continue
         if key.startswith("__juab_field_"):
-            idx_str = key.removeprefix("__juab_field_")
-            if idx_str.isdigit():
+            rest = key.removeprefix("__juab_field_")
+            idx_part, _, sig_part = rest.partition(":")
+            if idx_part.isdigit():
                 await page.evaluate(
-                    """([formSel, idx, val]) => {
+                    """([formSel, idx, expectedSig, val]) => {
                         const form = document.querySelector(formSel);
                         if (!form) return;
+                        const fieldSig = (el) => {
+                            const lbl = (el.labels && el.labels[0] ? el.labels[0].innerText : '')
+                                || el.getAttribute('aria-label')
+                                || el.getAttribute('placeholder')
+                                || '';
+                            const raw = `${el.tagName.toLowerCase()}|${el.type || ''}|${String(lbl).replace(/\\s+/g, ' ').trim().toLowerCase()}`;
+                            let h = 2166136261;
+                            for (let i = 0; i < raw.length; i++) {
+                                h ^= raw.charCodeAt(i);
+                                h = Math.imul(h, 16777619);
+                            }
+                            return (h >>> 0).toString(16).padStart(8, '0');
+                        };
+                        const isUnnamed = (el) => !el.getAttribute('data-question-key') && !el.getAttribute('name') && !el.id;
                         const fields = form.querySelectorAll('input, select, textarea');
-                        const f = fields[idx];
-                        if (!f || f.type === 'hidden' || f.type === 'file' || f.type === 'submit') return;
-                        f.value = String(val);
-                        f.dispatchEvent(new Event('input', { bubbles: true }));
-                        f.dispatchEvent(new Event('change', { bubbles: true }));
+                        let target = null;
+                        const atIdx = fields[idx];
+                        if (atIdx && atIdx.type !== 'hidden' && atIdx.type !== 'file' && atIdx.type !== 'submit' && isUnnamed(atIdx)) {
+                            if (!expectedSig || fieldSig(atIdx) === expectedSig) {
+                                target = atIdx;
+                            }
+                        }
+                        if (!target && expectedSig) {
+                            const matches = [];
+                            for (const f of fields) {
+                                if (f.type === 'hidden' || f.type === 'file' || f.type === 'submit') continue;
+                                if (isUnnamed(f) && fieldSig(f) === expectedSig) {
+                                    matches.push(f);
+                                }
+                            }
+                            if (matches.length === 1) {
+                                target = matches[0];
+                            }
+                        }
+                        if (!target) return;
+                        target.value = String(val);
+                        target.dispatchEvent(new Event('input', { bubbles: true }));
+                        target.dispatchEvent(new Event('change', { bubbles: true }));
                     }""",
-                    [config.form_selector, int(idx_str), str(val)],
+                    [config.form_selector, int(idx_part), sig_part, str(val)],
                 )
             continue
         if key == "unknown_question":
@@ -171,7 +205,19 @@ async def execute_ats_playbook(
                 const req = f.required || f.getAttribute('aria-required') === 'true' || f.dataset.required === 'true';
                 if (!req) continue;
                 if (!String(f.value || '').trim()) {
-                    return f.getAttribute('data-question-key') || f.getAttribute('name') || f.id || ('__juab_field_' + idx);
+                    const existingKey = f.getAttribute('data-question-key') || f.getAttribute('name') || f.id;
+                    if (existingKey) return existingKey;
+                    const lbl = (f.labels && f.labels[0] ? f.labels[0].innerText : '')
+                        || f.getAttribute('aria-label')
+                        || f.getAttribute('placeholder')
+                        || '';
+                    const raw = `${f.tagName.toLowerCase()}|${f.type || ''}|${String(lbl).replace(/\\s+/g, ' ').trim().toLowerCase()}`;
+                    let h = 2166136261;
+                    for (let i = 0; i < raw.length; i++) {
+                        h ^= raw.charCodeAt(i);
+                        h = Math.imul(h, 16777619);
+                    }
+                    return `__juab_field_${idx}:${(h >>> 0).toString(16).padStart(8, '0')}`;
                 }
             }
             return null;
@@ -221,8 +267,11 @@ async def execute_ats_playbook(
         await page.screenshot(path=screenshot_path)
         saved_screenshot = screenshot_path
 
+    result_status: PlaybookStatus = (
+        "SUBMITTED" if (conf_el is not None and conf_id) else "SUBMIT_UNKNOWN"
+    )
     return PlaybookResult(
-        status="SUBMITTED",
+        status=result_status,
         confirmation_id=conf_id,
         confirmation_screenshot_path=saved_screenshot,
     )
