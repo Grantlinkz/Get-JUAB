@@ -740,3 +740,23 @@ async def test_ats_rpc_requires_committed_approval_and_persists_missing_question
             screening_answers={"full_name": "Ada"},
             auto_submit=False,
         )
+
+    # 6. Runner SUBMIT_UNKNOWN status maps to JobState.SUBMIT_UNKNOWN without writing ledger.
+    job_row.pdf_path = "resumes/approved.pdf"
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"status": "SUBMIT_UNKNOWN"})
+        )
+    ) as client:
+        rpc_unknown = AtsRpcClient(settings=Settings(ENVIRONMENT="test"), client=client)
+        out_unknown = await rpc_unknown.submit_application(
+            session_factory,
+            job_id=job_id,
+            ats_platform="greenhouse",
+            target_url="https://boards.greenhouse.io/acme/jobs/auth",
+            pdf_path="resumes/approved.pdf",
+            screening_answers={"full_name": "Ada"},
+            auto_submit=True,
+        )
+    assert out_unknown.job_state == JobState.SUBMIT_UNKNOWN
+    assert out_unknown.ledger_written is False

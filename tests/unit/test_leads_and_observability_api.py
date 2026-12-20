@@ -570,3 +570,22 @@ async def test_no_edit_ats_approval_renders_pdf_when_pdf_path_missing(tmp_path: 
         assert res.json()["state"] == "VERIFIED"
         assert job.pdf_path is not None and Path(job.pdf_path).is_file()
         assert len(renderer.rendered_htmls) == 1
+
+
+@pytest.mark.asyncio
+async def test_request_validation_422_normalizes_to_error_response(tmp_path: Path) -> None:
+    job = _make_job(state=JobState.PAUSED_QUESTION, channel="playwright_ats")
+    store: dict[str, Any] = {"jobs": [job], "audits": [], "applied_ledger": []}
+    app, _ = _build_test_app(store, tmp_path)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        res = await client.post(
+            f"/v1/leads/{job.job_id}/screening-answer",
+            json={"question_key": "", "answer": "yes"},
+        )
+        assert res.status_code == 422
+        body = res.json()
+        assert body["error_code"] == "http_422"
+        assert "message" in body
