@@ -37,6 +37,8 @@ venv/
 ENV/
 env/
 .uv/
+.docker-wheels/
+.docker-reqs.txt
 
 # Testing, Typechecking & Linting Caches
 .pytest_cache/

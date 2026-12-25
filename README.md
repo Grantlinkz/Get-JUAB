@@ -63,6 +63,12 @@ alembic upgrade head
 uvicorn src.main:app --host 127.0.0.1 --port 8000
 ```
 
+### 4. Temporary Gmail SMTP Email Option (Optional)
+If you do not have a verified Resend custom domain yet, you can temporarily send `resend_email` jobs via Gmail SMTP (`GmailSmtpOutbox` in [`src/execution/smtp_outbox.py`](src/execution/smtp_outbox.py)):
+1. Set `EMAIL_TRANSPORT=gmail_smtp` in `.env`.
+2. Configure `IMAP_HOST=imap.gmail.com`, `IMAP_PORT=993`, `IMAP_USER=<you>@gmail.com`, and `IMAP_PASSWORD=<16-char Google App Password>` (or set `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM_EMAIL` separately).
+3. To disable and switch back to Resend at any time, set `EMAIL_TRANSPORT=resend`.
+
 ---
 
 ## Quality Gates & Verification
@@ -94,7 +100,7 @@ get-juab/
 │   ├── ingestion/                # Tier A ATS/crawlers, email ingestion, Tier B cached search, freshness
 │   ├── intelligence/             # 3-layer dedup, prefilter, geo-gate, sanitizer, tailor, Dual Gatekeeper
 │   ├── synthesis/                # WeasyPrint HTML/CSS template & page-budget trimming loop
-│   ├── execution/                # Resend outbox, IMAP listener, ATS RPC client, screening guard
+│   ├── execution/                # Resend outbox, temporary Gmail SMTP outbox, IMAP listener, ATS RPC client, screening guard
 │   ├── interfaces/               # FastAPI REST endpoints, webhooks, observability, Telegram bot
 │   ├── queue/                    # 21-state machine, employer normalizer, lease worker & reaper
 │   └── main.py                   # FastAPI entrypoint with 30s SIGTERM graceful drain

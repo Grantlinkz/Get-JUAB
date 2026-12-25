@@ -66,6 +66,7 @@ services:
       - "${TAILSCALE_BIND_HOST:-127.0.0.1}:3000:3000"
     networks:
       - juab_internal
+      - juab_core_egress
 
   juab-playwright:
     build:
