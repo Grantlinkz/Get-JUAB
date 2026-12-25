@@ -119,6 +119,8 @@ def _resolve_cloud_api_key(settings: Settings, model: str) -> str | None:
         return settings.OPENAI_API_KEY.strip() or None
     if family == "anthropic":
         return settings.ANTHROPIC_API_KEY.strip() or None
+    if family in ("gemini", "google"):
+        return settings.GEMINI_API_KEY.strip() or None
     return None
 
 

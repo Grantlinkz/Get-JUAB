@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from src.core.config import Settings
+from src.core.config import Settings, extract_model_family
 from src.core.llm_router import LiteLLMRouter
 from src.intelligence.dedup import ThreeLayerDeduplicator
 
@@ -104,3 +104,77 @@ async def test_dotenv_changes_affect_router_and_deduplicator(tmp_path: Path) -> 
 
         await router.embed_cloud(session, texts=["hello"])
         assert captured_embed.get("api_key") == "sk-test-openai-from-dotenv"
+
+
+@pytest.mark.asyncio
+async def test_gemini_api_key_and_cross_family_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for var in (
+        "GEMINI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "CLOUD_MINI_MODEL",
+        "TAILOR_MODEL",
+        "NLI_JUDGE_MODEL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    assert extract_model_family("gemini/gemini-4-hydrogen") == "google"
+    assert extract_model_family("gemini-4-hydrogen") == "google"
+
+    dotenv_file = tmp_path / ".env"
+    dotenv_file.write_text(
+        "\n".join(
+            [
+                "GEMINI_API_KEY=AIzaTestGeminiKey123456",
+                "ANTHROPIC_API_KEY=sk-ant-test-from-dotenv",
+                "CLOUD_MINI_MODEL=gemini/gemini-4-hydrogen",
+                "TAILOR_MODEL=gemini/gemini-4-hydrogen",
+                "NLI_JUDGE_MODEL=anthropic/claude-3-5-haiku-latest",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = Settings(_env_file=dotenv_file)
+    assert cfg.GEMINI_API_KEY == "AIzaTestGeminiKey123456"
+
+    budget = MagicMock()
+    budget.reserve_cloud_call = AsyncMock(return_value="spend-gemini-1")
+    budget.settle_reservation = AsyncMock()
+    router = LiteLLMRouter(settings=cfg, budget_governor=budget)
+
+    captured_completion: dict[str, object] = {}
+
+    async def fake_acompletion(**kwargs: object) -> object:
+        captured_completion.update(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+    session = AsyncMock()
+    with (
+        patch("src.core.llm_router.litellm.acompletion", side_effect=fake_acompletion),
+        patch("src.core.llm_router._lookup_model_token_rates", return_value=(1e-6, 2e-6)),
+        patch("src.core.llm_router._compute_settled_cost_usd", return_value=0.001),
+    ):
+        await router.call_cloud(
+            session,
+            model=cfg.TAILOR_MODEL,
+            messages=[{"role": "user", "content": "hi"}],
+            stage="tailor",
+        )
+        assert captured_completion.get("api_key") == "AIzaTestGeminiKey123456"
+        assert captured_completion.get("model") == "gemini/gemini-4-hydrogen"
+
+    same_family_dotenv = tmp_path / ".env.bad"
+    same_family_dotenv.write_text(
+        "\n".join(
+            [
+                "TAILOR_MODEL=gemini/gemini-4-hydrogen",
+                "NLI_JUDGE_MODEL=gemini-2.5-flash",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="ADR-002 violation"):
+        Settings(_env_file=same_family_dotenv)

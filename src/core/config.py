@@ -54,6 +54,7 @@ class Settings(BaseSettings):
     # --- Cloud LLM & Embeddings (LiteLLM) ---
     OPENAI_API_KEY: str = ""
     ANTHROPIC_API_KEY: str = ""
+    GEMINI_API_KEY: str = ""
     EMBEDDING_MODEL: str = "text-embedding-3-small"
     CLOUD_MINI_MODEL: str = "openai/gpt-4o-mini"
     TAILOR_MODEL: str = "openai/gpt-4o-mini"
@@ -83,6 +84,14 @@ class Settings(BaseSettings):
     IMAP_PORT: int = Field(default=993, ge=1, le=65535)
     IMAP_USER: str = "apply@apply.yourdomain.com"
     IMAP_PASSWORD: str = ""
+
+    # --- Temporary Email Transport Toggle (set EMAIL_TRANSPORT=resend to disable) ---
+    EMAIL_TRANSPORT: Literal["resend", "gmail_smtp"] = "resend"
+    SMTP_HOST: str = "smtp.gmail.com"
+    SMTP_PORT: int = Field(default=465, ge=1, le=65535)
+    SMTP_USER: str = ""
+    SMTP_PASSWORD: str = ""
+    SMTP_FROM_EMAIL: str = ""
 
     # --- Isolated Playwright Runner ---
     PLAYWRIGHT_RPC_URL: str = "http://juab-playwright:8100"
@@ -141,7 +150,8 @@ def extract_model_family(model_id: str) -> str:
     cleaned = model_id.strip().lower()
     if "/" in cleaned:
         provider, _ = cleaned.split("/", 1)
-        return provider.strip()
+        normalized = provider.strip()
+        return "google" if normalized == "gemini" else normalized
     if cleaned.startswith(("gpt-", "o1", "o3", "o4", "text-embedding-")):
         return "openai"
     if cleaned.startswith("claude-"):
