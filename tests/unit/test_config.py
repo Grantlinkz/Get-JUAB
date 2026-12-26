@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from src.core.config import Settings
+from src.core.config import Settings, extract_model_family
 
 
 def test_settings_calibrated_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -78,3 +78,40 @@ def test_settings_rejects_unknown_dotenv_keys_only(
     typo_env.write_text("GEO_MIN_CONFIDNCE=0.9\n", encoding="utf-8")
     with pytest.raises(ValueError, match="GEO_MIN_CONFIDNCE"):
         Settings(_env_file=typo_env)
+
+
+def test_extract_model_family_and_local_cross_family_validation() -> None:
+    """Local ollama/ and unprefixed models classify by base family and enforce ADR-002."""
+    assert extract_model_family("ollama/qwen2.5:14b") == "qwen"
+    assert extract_model_family("qwen2.5:14b") == "qwen"
+    assert extract_model_family("ollama/llama3.1:8b-instruct") == "meta"
+    assert extract_model_family("ollama/mistral:7b") == "mistral"
+    assert extract_model_family("ollama/gemma2:9b") == "google"
+
+    # Distinct local families pass
+    ok = Settings(
+        _env_file=None,
+        LLM_ROUTE_MODE="local",
+        OLLAMA_MODEL="qwen2.5:14b",
+        OLLAMA_NLI_MODEL="ollama/llama3.1:8b",
+    )
+    assert ok.LLM_ROUTE_MODE == "local"
+
+    # Same-family OLLAMA_MODEL and OLLAMA_NLI_MODEL fail ADR-002
+    with pytest.raises(ValueError, match="ADR-002"):
+        Settings(
+            _env_file=None,
+            LLM_ROUTE_MODE="local",
+            OLLAMA_MODEL="qwen2.5:14b",
+            OLLAMA_NLI_MODEL="ollama/qwen2.5:7b",
+        )
+
+    # Same-family OLLAMA_MODEL and NLI_JUDGE_MODEL in local mode fail ADR-002
+    with pytest.raises(ValueError, match="ADR-002"):
+        Settings(
+            _env_file=None,
+            LLM_ROUTE_MODE="local",
+            OLLAMA_MODEL="qwen2.5:14b",
+            OLLAMA_NLI_MODEL="",
+            NLI_JUDGE_MODEL="ollama/qwen2.5:7b",
+        )
