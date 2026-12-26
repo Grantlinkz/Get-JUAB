@@ -59,6 +59,7 @@ ms-playwright/
 *.har
 artifacts/
 screenshots/
+playwright_sessions/
 
 # PostgreSQL / Local Data / WAL Backups
 pgdata/

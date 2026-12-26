@@ -26,6 +26,51 @@ from src.queue.state_machine import retry_or_fail_job, transition_job_state
 
 logger = get_logger(__name__)
 
+AtsPlatform = Literal["greenhouse", "lever", "ashby", "wellfound", "indeed"]
+_BREAKER_TRIGGER_STATUSES: frozenset[str] = frozenset({"CAPTCHA_PAUSED", "BOT_BLOCKED"})
+
+
+class AtsPlatformCircuitBreaker:
+    """Per-platform circuit breaker pausing execution after consecutive blocks/expiries."""
+
+    def __init__(self, *, threshold: int = 3) -> None:
+        self._threshold = max(1, threshold)
+        self._consecutive_blocks: dict[str, int] = {}
+        self._tripped: set[str] = set()
+
+    def is_tripped(self, platform: AtsPlatform) -> bool:
+        """Return True if execution for `platform` is currently paused."""
+        return platform in self._tripped
+
+    def consecutive_blocks(self, platform: AtsPlatform) -> int:
+        """Return current consecutive block count for `platform`."""
+        return self._consecutive_blocks.get(platform, 0)
+
+    def reset(self, platform: AtsPlatform) -> None:
+        """Manually reset the circuit breaker for `platform` after session refresh."""
+        self._consecutive_blocks.pop(platform, None)
+        self._tripped.discard(platform)
+
+    def record_outcome(self, platform: AtsPlatform, rpc_status: str) -> bool:
+        """Record an RPC outcome; return True if this outcome newly tripped the breaker."""
+        if rpc_status in _BREAKER_TRIGGER_STATUSES:
+            count = self._consecutive_blocks.get(platform, 0) + 1
+            self._consecutive_blocks[platform] = count
+            if count >= self._threshold and platform not in self._tripped:
+                self._tripped.add(platform)
+                logger.warning(
+                    "ats_circuit_breaker_tripped",
+                    ats_platform=platform,
+                    consecutive_blocks=count,
+                    threshold=self._threshold,
+                    stage="ats_circuit_breaker",
+                )
+                return True
+            return False
+        if rpc_status in {"SUBMITTED", "READY_TO_SUBMIT", "PAUSED_QUESTION"}:
+            self._consecutive_blocks[platform] = 0
+        return False
+
 
 class PlaywrightRenderRpcResponse(StrictModel):
     """Validated response from `juab-playwright` `POST /rpc/render`."""
@@ -82,6 +127,7 @@ class AtsRpcClient:
         client: httpx.AsyncClient | None = None,
         timeout_seconds: float | None = None,
         rpc_secret: str | None = None,
+        circuit_breaker: AtsPlatformCircuitBreaker | None = None,
     ) -> None:
         self._settings = settings or get_settings()
         self._base_url = (base_url or self._settings.PLAYWRIGHT_RPC_URL).rstrip("/")
@@ -94,6 +140,7 @@ class AtsRpcClient:
         self._rpc_secret = (
             rpc_secret if rpc_secret is not None else self._settings.PLAYWRIGHT_RPC_SECRET
         )
+        self._circuit_breaker = circuit_breaker
 
     async def _post_json(self, path: str, payload: dict[str, Any]) -> httpx.Response:
         url = f"{self._base_url}{path}"
@@ -122,17 +169,18 @@ class AtsRpcClient:
         *,
         timeout_ms: int = 15000,
         wait_until: str = "networkidle",
+        ats_platform: AtsPlatform | None = None,
     ) -> PlaywrightRenderRpcResponse:
         """Call `POST /rpc/render` on `juab-playwright`."""
+        payload: dict[str, Any] = {
+            "url": url,
+            "timeout_ms": timeout_ms,
+            "wait_until": wait_until,
+        }
+        if ats_platform is not None:
+            payload["ats_platform"] = ats_platform
         try:
-            resp = await self._post_json(
-                "/rpc/render",
-                {
-                    "url": url,
-                    "timeout_ms": timeout_ms,
-                    "wait_until": wait_until,
-                },
-            )
+            resp = await self._post_json("/rpc/render", payload)
             resp.raise_for_status()
             return PlaywrightRenderRpcResponse.model_validate(resp.json())
         except (httpx.HTTPError, ValueError) as exc:
@@ -198,7 +246,7 @@ class AtsRpcClient:
         session_factory: async_sessionmaker[AsyncSession],
         *,
         job_id: UUID,
-        ats_platform: Literal["greenhouse", "lever", "ashby"],
+        ats_platform: AtsPlatform,
         target_url: str,
         pdf_path: str,
         screening_answers: dict[str, str],
@@ -213,6 +261,26 @@ class AtsRpcClient:
         )
         effective_answers = dict(screening_answers)
         attempt_lease_owner = f"{lease_owner}:{uuid4().hex[:12]}"
+
+        if self._circuit_breaker is not None and self._circuit_breaker.is_tripped(ats_platform):
+            logger.warning(
+                "ats_circuit_breaker_skipped_dispatch",
+                job_id=str(job_id),
+                ats_platform=ats_platform,
+                stage="ats_circuit_breaker",
+            )
+            async with session_factory() as session, session.begin():
+                updated = await retry_or_fail_job(
+                    session,
+                    job_id,
+                    stage="ats_circuit_breaker_paused",
+                    max_retries=max_retries,
+                )
+                return AtsSubmissionOutcome(
+                    job_id=job_id,
+                    rpc_status="BOT_BLOCKED",
+                    job_state=JobState(updated.state),
+                )
 
         # 1. Commit SUBMITTING + lease BEFORE external RPC dispatch (crash-recoverability invariant).
         async with session_factory() as session, session.begin():
@@ -421,6 +489,9 @@ class AtsRpcClient:
                     channel="playwright_ats",
                 )
                 final_state = JobState.FAILED
+
+        if self._circuit_breaker is not None:
+            self._circuit_breaker.record_outcome(ats_platform, rpc_result.status)
 
         logger.info(
             "ats_rpc_submit_reconciled",

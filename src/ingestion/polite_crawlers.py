@@ -6,7 +6,7 @@ import asyncio
 import time
 from datetime import UTC, datetime
 from html.parser import HTMLParser
-from typing import ClassVar, Protocol
+from typing import ClassVar, Literal, Protocol
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 from uuid import uuid4
@@ -35,8 +35,11 @@ _JS_SHELL_MARKERS: tuple[str, ...] = (
 class RenderResponseLike(Protocol):
     """Minimal protocol for `juab-playwright` `/rpc/render` response."""
 
-    status: str
-    html_sanitized: str | None
+    @property
+    def status(self) -> str: ...
+
+    @property
+    def html_sanitized(self) -> str | None: ...
 
 
 class PlaywrightRenderClient(Protocol):
@@ -48,6 +51,7 @@ class PlaywrightRenderClient(Protocol):
         *,
         timeout_ms: int = 15000,
         wait_until: str = "networkidle",
+        ats_platform: Literal["greenhouse", "lever", "ashby", "wellfound", "indeed"] | None = None,
     ) -> RenderResponseLike: ...
 
 

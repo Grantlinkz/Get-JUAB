@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
+AtsPlatform = Literal["greenhouse", "lever", "ashby", "wellfound", "indeed"]
+
 PlaybookStatus = Literal[
     "SUBMITTED",
     "SUBMIT_UNKNOWN",
@@ -30,13 +32,28 @@ _CAPTCHA_MARKERS: tuple[str, ...] = (
     "challenges.cloudflare.com/turnstile",
     'data-captcha="true"',
 )
+_LOGIN_WALL_URL_MARKERS: tuple[str, ...] = (
+    "/login",
+    "/signin",
+    "/sign-in",
+    "secure.indeed.com/auth",
+    "/account/login",
+)
+_LOGIN_WALL_HTML_MARKERS: tuple[str, ...] = (
+    "sign in to apply",
+    "log in to apply",
+    "sign in to continue",
+    "please sign in",
+    "create an account to apply",
+    'data-login-wall="true"',
+)
 
 
 @dataclass(frozen=True, slots=True)
 class AtsPlaybookConfig:
     """Deterministic DOM selector configuration for an ATS platform."""
 
-    platform: Literal["greenhouse", "lever", "ashby"]
+    platform: AtsPlatform
     form_selector: str
     resume_input_selector: str
     submit_button_selector: str
@@ -70,6 +87,15 @@ def detect_captcha(html_text: str) -> bool:
     """Return True if page HTML contains a CAPTCHA challenge (never automated)."""
     lowered = html_text.lower()
     return any(marker in lowered for marker in _CAPTCHA_MARKERS)
+
+
+def detect_login_wall(url: str, html_text: str) -> bool:
+    """Return True if URL or HTML indicates an expired session / login wall."""
+    lowered_url = url.lower()
+    if any(marker in lowered_url for marker in _LOGIN_WALL_URL_MARKERS):
+        return True
+    lowered_html = html_text.lower()
+    return any(marker in lowered_html for marker in _LOGIN_WALL_HTML_MARKERS)
 
 
 async def execute_ats_playbook(

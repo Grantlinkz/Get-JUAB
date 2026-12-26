@@ -22,12 +22,15 @@ from fastapi import FastAPI, HTTPException, Request, status
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, TypeAdapter
 
 from playwright_runner.playbooks import (
+    AtsPlatform,
     PlaybookResult,
     run_ashby_playbook,
     run_greenhouse_playbook,
+    run_indeed_playbook,
     run_lever_playbook,
+    run_wellfound_playbook,
 )
-from playwright_runner.playbooks.base import detect_bot_block
+from playwright_runner.playbooks.base import detect_bot_block, detect_login_wall
 from playwright_runner.ssrf import async_validate_target_url, attach_ssrf_route_interceptor
 
 _URL_ADAPTER = TypeAdapter(AnyHttpUrl)
@@ -171,6 +174,7 @@ class RenderRequest(StrictRpcModel):
     url: AnyHttpUrl
     timeout_ms: int = Field(default=15000, ge=1000, le=60000)
     wait_until: Literal["domcontentloaded", "networkidle"] = "networkidle"
+    ats_platform: AtsPlatform | None = None
 
 
 class RenderResponse(StrictRpcModel):
@@ -186,7 +190,7 @@ class SubmitRequest(StrictRpcModel):
     """`POST /rpc/submit` request payload."""
 
     job_id: UUID
-    ats_platform: Literal["greenhouse", "lever", "ashby"]
+    ats_platform: AtsPlatform
     target_url: AnyHttpUrl
     pdf_path: str = Field(min_length=1)
     screening_answers: dict[str, str] = Field(default_factory=dict)
@@ -328,7 +332,37 @@ async def _close_browser_resources(
                 )
 
 
-async def _default_browser_context(app: FastAPI) -> tuple[Any, Any, Any]:
+_AUTH_PLATFORMS: frozenset[str] = frozenset({"wellfound", "indeed"})
+
+
+def resolve_session_state_path(
+    platform: str,
+    *,
+    sessions_dir: Path | None = None,
+) -> Path | None:
+    """Return a valid `<platform>_state.json` path if present and readable, else None."""
+    root = (sessions_dir or Path(os.environ.get("JUAB_SESSIONS_DIR", "/app/sessions"))).resolve()
+    candidate = (root / f"{platform}_state.json").resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return None
+    if not candidate.is_file():
+        return None
+    try:
+        parsed = json.loads(candidate.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(parsed, dict) or not parsed:
+        return None
+    return candidate
+
+
+async def _default_browser_context(
+    app: FastAPI,
+    *,
+    storage_state_path: Path | None = None,
+) -> tuple[Any, Any, Any]:
     """Launch an isolated Chromium context if no test backend is injected."""
     from playwright.async_api import async_playwright
 
@@ -340,7 +374,10 @@ async def _default_browser_context(app: FastAPI) -> tuple[Any, Any, Any]:
             headless=True,
             args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
         )
-        context = await browser.new_context(service_workers="block")
+        ctx_kwargs: dict[str, Any] = {"service_workers": "block"}
+        if storage_state_path is not None:
+            ctx_kwargs["storage_state"] = str(storage_state_path)
+        context = await browser.new_context(**ctx_kwargs)
         return pw, browser, context
     except BaseException:
         await _close_browser_resources(context, browser, pw, stage="browser_startup")
@@ -406,6 +443,7 @@ def create_playwright_app(
     browser_context_factory: Any = None,
     dns_resolver: Any = None,
     artifacts_dir: Path | None = None,
+    sessions_dir: Path | None = None,
     rpc_secret: str | None = None,
 ) -> FastAPI:
     """Create the isolated `juab-playwright` FastAPI RPC server."""
@@ -416,6 +454,7 @@ def create_playwright_app(
         app.state.browser_context_factory = browser_context_factory
         app.state.dns_resolver = dns_resolver
         app.state.artifacts_dir = artifacts_dir
+        app.state.sessions_dir = sessions_dir
         app.state.rpc_secret = (
             rpc_secret if rpc_secret is not None else os.environ.get("PLAYWRIGHT_RPC_SECRET", "")
         )
@@ -432,6 +471,7 @@ def create_playwright_app(
     app.state.browser_context_factory = browser_context_factory
     app.state.dns_resolver = dns_resolver
     app.state.artifacts_dir = artifacts_dir
+    app.state.sessions_dir = sessions_dir
     app.state.rpc_secret = (
         rpc_secret if rpc_secret is not None else os.environ.get("PLAYWRIGHT_RPC_SECRET", "")
     )
@@ -460,6 +500,21 @@ def create_playwright_app(
             _log_event(logging.WARNING, "render_ssrf_blocked", reason=reason)
             return RenderResponse(status="SSRF_BLOCKED")
 
+        storage_state_path: Path | None = None
+        if payload.ats_platform in _AUTH_PLATFORMS:
+            storage_state_path = resolve_session_state_path(
+                payload.ats_platform,
+                sessions_dir=app.state.sessions_dir,
+            )
+            if storage_state_path is None:
+                _log_event(
+                    logging.WARNING,
+                    "auth_session_expired",
+                    ats_platform=payload.ats_platform,
+                    stage="rpc_render",
+                )
+                return RenderResponse(status="BOT_BLOCKED")
+
         sem: asyncio.Semaphore = app.state.browser_semaphore
         async with sem:
             pw = None
@@ -470,7 +525,9 @@ def create_playwright_app(
                 if factory is not None:
                     context = await factory()
                 else:
-                    pw, browser, context = await _default_browser_context(app)
+                    pw, browser, context = await _default_browser_context(
+                        app, storage_state_path=storage_state_path
+                    )
 
                 await attach_ssrf_route_interceptor(context, dns_resolver=app.state.dns_resolver)
                 page = await context.new_page()
@@ -489,6 +546,22 @@ def create_playwright_app(
                 raw_html = await page.content()
                 sanitized_html = sanitize_rendered_html(raw_html)
                 final_parsed = _URL_ADAPTER.validate_python(final_url)
+
+                if payload.ats_platform in _AUTH_PLATFORMS and detect_login_wall(
+                    final_url, sanitized_html
+                ):
+                    _log_event(
+                        logging.WARNING,
+                        "auth_session_expired",
+                        ats_platform=payload.ats_platform,
+                        stage="rpc_render",
+                    )
+                    return RenderResponse(
+                        status="BOT_BLOCKED",
+                        final_url=final_parsed,
+                        http_status=http_status,
+                        html_sanitized=sanitized_html,
+                    )
 
                 if http_status in {404, 410}:
                     return RenderResponse(
@@ -582,6 +655,25 @@ def create_playwright_app(
             )
             return SubmitResponse(status="FAILED")
 
+        storage_state_path: Path | None = None
+        if payload.ats_platform in _AUTH_PLATFORMS:
+            storage_state_path = resolve_session_state_path(
+                payload.ats_platform,
+                sessions_dir=app.state.sessions_dir,
+            )
+            if storage_state_path is None:
+                _log_event(
+                    logging.WARNING,
+                    "auth_session_expired",
+                    job_id=str(payload.job_id),
+                    ats_platform=payload.ats_platform,
+                    stage="rpc_submit",
+                )
+                return SubmitResponse(
+                    status="CAPTCHA_PAUSED",
+                    handoff_url=_build_handoff_url(payload.job_id),
+                )
+
         sem: asyncio.Semaphore = app.state.browser_semaphore
         async with sem:
             pw = None
@@ -592,7 +684,9 @@ def create_playwright_app(
                 if factory is not None:
                     context = await factory()
                 else:
-                    pw, browser, context = await _default_browser_context(app)
+                    pw, browser, context = await _default_browser_context(
+                        app, storage_state_path=storage_state_path
+                    )
 
                 await attach_ssrf_route_interceptor(context, dns_resolver=app.state.dns_resolver)
                 page = await context.new_page()
@@ -611,6 +705,8 @@ def create_playwright_app(
                     "greenhouse": run_greenhouse_playbook,
                     "lever": run_lever_playbook,
                     "ashby": run_ashby_playbook,
+                    "wellfound": run_wellfound_playbook,
+                    "indeed": run_indeed_playbook,
                 }
                 runner = runners[payload.ats_platform]
                 result: PlaybookResult = await runner(

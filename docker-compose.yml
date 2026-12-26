@@ -50,6 +50,28 @@ services:
       - juab_playwright_bridge
       - juab_core_egress
 
+  juab-worker:
+    image: getjuab-juab-core
+    container_name: juab-worker
+    restart: unless-stopped
+    mem_limit: 768m
+    env_file:
+      - .env
+    command: ["python", "-m", "src.worker"]
+    depends_on:
+      juab-db:
+        condition: service_healthy
+      juab-core:
+        condition: service_started
+    volumes:
+      - ./src:/app/src:ro
+      - ./seed:/app/seed:ro
+      - ./artifacts:/app/artifacts
+    networks:
+      - juab_internal
+      - juab_playwright_bridge
+      - juab_core_egress
+
   juab-web:
     build:
       context: ./web
@@ -84,8 +106,10 @@ services:
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-development}
       PLAYWRIGHT_RPC_SECRET: ${PLAYWRIGHT_RPC_SECRET:-}
+      JUAB_SESSIONS_DIR: /app/sessions
     volumes:
       - ./artifacts:/app/artifacts
+      - ./playwright_sessions:/app/sessions:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/healthz', timeout=3)"]
       interval: 15s

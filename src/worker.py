@@ -1,0 +1,634 @@
+"""Background discovery and PostgreSQL lease-worker pipeline for `juab-core`."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import signal
+from collections.abc import Sequence
+from contextlib import suppress
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlparse
+from uuid import uuid4
+
+from pydantic import Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from src.core.budget import BudgetGovernor
+from src.core.config import Settings, get_settings
+from src.core.db import JobRow, create_db_engine, create_session_factory
+from src.core.llm_router import LiteLLMRouter
+from src.core.logging import configure_logging, get_logger
+from src.core.schemas.domain import JobSpec, JobState, StrictModel
+from src.core.schemas.fixtures import MasterResume
+from src.execution.ats_rpc_client import AtsPlatform, AtsPlatformCircuitBreaker, AtsRpcClient
+from src.ingestion.ats_feeds import AtsFeedPoller
+from src.ingestion.freshness import check_url_freshness
+from src.ingestion.polite_crawlers import PlaywrightRenderClient
+from src.ingestion.tier_b_search import TierBSearchClient
+from src.intelligence.dedup import DedupCandidate, ThreeLayerDeduplicator, compute_content_hash
+from src.intelligence.geo_gate import GeoGate
+from src.intelligence.prefilter import (
+    DeterministicHashEmbedder,
+    LiteLLMEmbedder,
+    MultiArchetypePrefilter,
+)
+from src.intelligence.sanitizer import sanitize_text
+from src.intelligence.tailor import ResumeTailor
+from src.interfaces.telegram_bot import TelegramLeadSummary, TelegramSummaryBot
+from src.queue.employer import canonicalize_url, extract_employer_entity, normalize_role_title
+from src.queue.reaper import reap_expired_leases
+from src.queue.state_machine import retry_or_fail_job, transition_job_state
+from src.queue.worker import LeaseWorker, notify_job_event
+from src.synthesis.renderer import ResumeSynthesizer
+
+logger = get_logger(__name__)
+
+_DEFAULT_FEEDS_PATH = Path("seed/feeds.json")
+_DEFAULT_MASTER_RESUME_PATH = Path("seed/master_resume.json")
+_DEFAULT_ARTIFACTS_DIR = Path("artifacts")
+
+
+class AtsBoardTarget(StrictModel):
+    """Configured Tier A ATS board target."""
+
+    board_token: str = Field(min_length=1)
+    company_name: str | None = None
+
+
+class TierAFeedsConfig(StrictModel):
+    """Tier A ATS feed targets."""
+
+    greenhouse: list[AtsBoardTarget] = Field(default_factory=list)
+    lever: list[AtsBoardTarget] = Field(default_factory=list)
+    ashby: list[AtsBoardTarget] = Field(default_factory=list)
+
+
+class TierBFeedsConfig(StrictModel):
+    """Tier B search dork queries."""
+
+    serper_dorks: list[str] = Field(default_factory=list)
+
+
+class FeedsConfig(StrictModel):
+    """Top-level configuration for `seed/feeds.json`."""
+
+    schema_version: str = Field(min_length=1)
+    discovery_interval_seconds: int = Field(default=1800, ge=60, le=86400)
+    max_jobs_per_run: int = Field(default=15, ge=1, le=200)
+    tier_a: TierAFeedsConfig = Field(default_factory=TierAFeedsConfig)
+    tier_b: TierBFeedsConfig = Field(default_factory=TierBFeedsConfig)
+
+
+def load_feeds_config(path: Path | None = None) -> FeedsConfig:
+    """Load and validate `seed/feeds.json`."""
+    target = path or _DEFAULT_FEEDS_PATH
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    return FeedsConfig.model_validate(raw)
+
+
+def load_master_resume(path: Path | None = None) -> MasterResume:
+    """Load and validate `seed/master_resume.json`."""
+    target = path or _DEFAULT_MASTER_RESUME_PATH
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    return MasterResume.model_validate(raw)
+
+
+def infer_ats_platform(canonical_url: str) -> AtsPlatform | None:
+    """Infer Playwright ATS playbook platform from a canonical job URL."""
+    host = urlparse(canonical_url.strip()).netloc.lower().split(":")[0]
+    if host == "greenhouse.io" or host.endswith(".greenhouse.io"):
+        return "greenhouse"
+    if host == "lever.co" or host.endswith(".lever.co"):
+        return "lever"
+    if host == "ashbyhq.com" or host.endswith(".ashbyhq.com"):
+        return "ashby"
+    if host == "wellfound.com" or host.endswith(".wellfound.com"):
+        return "wellfound"
+    if host == "indeed.com" or host.endswith(".indeed.com"):
+        return "indeed"
+    return None
+
+
+def infer_submission_channel(
+    canonical_url: str,
+    recipient_email: str | None = None,
+) -> Literal["playwright_ats", "resend_email"] | None:
+    """Infer execution channel from canonical ATS URL or direct recipient email."""
+    if infer_ats_platform(canonical_url) is not None:
+        return "playwright_ats"
+    if recipient_email and recipient_email.strip():
+        return "resend_email"
+    return None
+
+
+async def ingest_job_specs(
+    session: AsyncSession,
+    specs: Sequence[JobSpec],
+    *,
+    deduplicator: ThreeLayerDeduplicator | None = None,
+    check_freshness: bool = True,
+    render_client: PlaywrightRenderClient | None = None,
+    max_insert: int | None = None,
+) -> int:
+    """Deduplicate, verify freshness, and persist new `DISCOVERED` jobs into PostgreSQL."""
+    dedup = deduplicator or ThreeLayerDeduplicator()
+    inserted = 0
+
+    for spec in specs:
+        if max_insert is not None and inserted >= max_insert:
+            break
+
+        clean_desc = sanitize_text(spec.raw_description_sanitized)
+        if not clean_desc:
+            continue
+
+        canonical = canonicalize_url(str(spec.canonical_url))
+        employer = extract_employer_entity(spec.company_name, canonical)
+        norm_role = normalize_role_title(spec.role_title)
+        content_hash = compute_content_hash(clean_desc)
+        job_id = spec.job_id or uuid4()
+
+        dedup_res = await dedup.evaluate(
+            session,
+            DedupCandidate(
+                job_id=job_id,
+                canonical_url=canonical,
+                ats_req_id=spec.ats_req_id,
+                content_hash=content_hash,
+                employer_entity=employer,
+                normalized_role_title=norm_role,
+                recipient_email=None,
+            ),
+        )
+        if dedup_res.outcome != "unique":
+            continue
+
+        if check_freshness:
+            freshness = await check_url_freshness(canonical, render_client=render_client)
+            if freshness.status != "LIVE_VERIFIED":
+                logger.info(
+                    "ingest_skipped_not_live",
+                    connector=spec.connector,
+                    status=freshness.status,
+                    trace_id=spec.trace_id,
+                    stage="ingestion_freshness",
+                )
+                continue
+            resolved_canonical = canonicalize_url(freshness.final_url)
+            if resolved_canonical and resolved_canonical != canonical:
+                canonical = resolved_canonical
+                employer = extract_employer_entity(spec.company_name, canonical)
+                redirect_dedup = await dedup.evaluate(
+                    session,
+                    DedupCandidate(
+                        job_id=job_id,
+                        canonical_url=canonical,
+                        ats_req_id=spec.ats_req_id,
+                        content_hash=content_hash,
+                        employer_entity=employer,
+                        normalized_role_title=norm_role,
+                        recipient_email=None,
+                    ),
+                )
+                if redirect_dedup.outcome != "unique":
+                    continue
+                dedup_res = redirect_dedup
+
+        channel = infer_submission_channel(canonical, None)
+        row = JobRow(
+            job_id=job_id,
+            source_tier=spec.source_tier,
+            connector=spec.connector,
+            canonical_url=canonical,
+            ats_req_id=spec.ats_req_id,
+            content_hash=content_hash,
+            company_name=spec.company_name,
+            employer_entity=employer,
+            role_title=spec.role_title,
+            normalized_role_title=norm_role,
+            raw_description_sanitized=clean_desc,
+            dedup_flag=dedup_res.dedup_flag,
+            state=JobState.DISCOVERED.value,
+            channel=channel,
+            recipient_email=None,
+            trace_id=spec.trace_id or f"ingest-{uuid4().hex[:12]}",
+            discovered_at=spec.discovered_at,
+        )
+        session.add(row)
+        inserted += 1
+
+    if inserted > 0:
+        await notify_job_event(session, payload=f"discovered:{inserted}")
+
+    return inserted
+
+
+async def run_discovery_once(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    settings: Settings | None = None,
+    feeds_path: Path | None = None,
+) -> int:
+    """Poll configured Tier A ATS boards and Tier B Serper dorks and persist new leads."""
+    cfg = settings or get_settings()
+    feeds = load_feeds_config(feeds_path)
+    poller = AtsFeedPoller()
+    specs: list[JobSpec] = []
+    trace_id = f"discover-{uuid4().hex[:12]}"
+
+    for target in feeds.tier_a.greenhouse:
+        fetched = await poller.fetch_greenhouse(
+            target.board_token,
+            company_name=target.company_name,
+            trace_id=trace_id,
+        )
+        specs.extend(fetched)
+        if len(specs) >= feeds.max_jobs_per_run * 3:
+            break
+
+    for target in feeds.tier_a.lever:
+        fetched = await poller.fetch_lever(
+            target.board_token,
+            company_name=target.company_name,
+            trace_id=trace_id,
+        )
+        specs.extend(fetched)
+
+    for target in feeds.tier_a.ashby:
+        fetched = await poller.fetch_ashby(
+            target.board_token,
+            company_name=target.company_name,
+            trace_id=trace_id,
+        )
+        specs.extend(fetched)
+
+    if cfg.SERPER_API_KEY.strip() and feeds.tier_b.serper_dorks:
+        tier_b = TierBSearchClient(settings=cfg)
+        async with session_factory() as session, session.begin():
+            for dork in feeds.tier_b.serper_dorks:
+                dork_specs = await tier_b.search_dork(session, dork, trace_id=trace_id)
+                specs.extend(dork_specs)
+
+    dedup = ThreeLayerDeduplicator(settings=cfg)
+    render_client = AtsRpcClient(settings=cfg) if cfg.PLAYWRIGHT_RPC_URL.strip() else None
+    async with session_factory() as session, session.begin():
+        inserted = await ingest_job_specs(
+            session,
+            specs,
+            deduplicator=dedup,
+            check_freshness=True,
+            render_client=render_client,
+            max_insert=feeds.max_jobs_per_run,
+        )
+
+    logger.info(
+        "discovery_cycle_completed",
+        fetched_count=len(specs),
+        inserted_count=inserted,
+        trace_id=trace_id,
+        stage="ingestion_discovery",
+    )
+    return inserted
+
+
+class PipelineRunner:
+    """Executes claimed PostgreSQL queue jobs through prefilter, geo-gate, tailor, and synthesis."""
+
+    def __init__(
+        self,
+        *,
+        session_factory: async_sessionmaker[AsyncSession],
+        settings: Settings | None = None,
+        master_resume: MasterResume | None = None,
+        artifacts_dir: Path | None = None,
+        prefilter: MultiArchetypePrefilter | None = None,
+        geo_gate: GeoGate | None = None,
+        tailor: ResumeTailor | None = None,
+        synthesizer: ResumeSynthesizer | None = None,
+        telegram_bot: TelegramSummaryBot | None = None,
+        ats_client: AtsRpcClient | None = None,
+    ) -> None:
+        self._sf = session_factory
+        self._settings = settings or get_settings()
+        self._master_resume = master_resume or load_master_resume()
+        self._artifacts_dir = artifacts_dir or _DEFAULT_ARTIFACTS_DIR
+        self._budget = BudgetGovernor(self._settings)
+        self._router = LiteLLMRouter(settings=self._settings, budget_governor=self._budget)
+        if prefilter is not None:
+            self._prefilter = prefilter
+        else:
+            embedder = (
+                LiteLLMEmbedder(llm_router=self._router, settings=self._settings)
+                if self._settings.OPENAI_API_KEY.strip()
+                else DeterministicHashEmbedder()
+            )
+            self._prefilter = MultiArchetypePrefilter(embedder=embedder, settings=self._settings)
+        self._geo_gate = geo_gate or GeoGate(llm_router=self._router, settings=self._settings)
+        self._tailor = tailor or ResumeTailor(
+            llm_router=self._router, budget_governor=self._budget, settings=self._settings
+        )
+        self._synthesizer = synthesizer or ResumeSynthesizer()
+        self._telegram = telegram_bot or TelegramSummaryBot(settings=self._settings)
+        self._circuit_breaker = AtsPlatformCircuitBreaker()
+        self._ats_client = ats_client or AtsRpcClient(
+            settings=self._settings,
+            circuit_breaker=self._circuit_breaker,
+        )
+
+    async def process_job(self, job: JobRow) -> None:
+        """Advance a single claimed `JobRow` through the pipeline until a HITL/terminal state."""
+        job_id = job.job_id
+        if (
+            job.state == JobState.VERIFIED.value
+            and job.approved_at is not None
+            and job.channel == "playwright_ats"
+            and job.pdf_path
+        ):
+            ats_platform = infer_ats_platform(job.canonical_url)
+            if ats_platform is not None:
+                await self._ats_client.submit_application(
+                    self._sf,
+                    job_id=job_id,
+                    ats_platform=ats_platform,
+                    target_url=job.canonical_url,
+                    pdf_path=job.pdf_path,
+                    screening_answers={},
+                    auto_submit=self._settings.AUTO_SUBMIT,
+                )
+            return
+
+        try:
+            async with self._sf() as session, session.begin():
+                row = (
+                    await session.execute(select(JobRow).where(JobRow.job_id == job_id))
+                ).scalar_one_or_none()
+                if row is None:
+                    return
+
+                state = JobState(row.state)
+                if state in (JobState.DISCOVERED, JobState.RETRY):
+                    try:
+                        pre = await self._prefilter.score_job(
+                            description=row.raw_description_sanitized,
+                            role_title=row.role_title,
+                            job_id=row.job_id,
+                            trace_id=row.trace_id,
+                            session=session,
+                        )
+                    except Exception:
+                        fallback_pre = MultiArchetypePrefilter(
+                            embedder=DeterministicHashEmbedder(),
+                            settings=self._settings,
+                        )
+                        pre = await fallback_pre.score_job(
+                            description=row.raw_description_sanitized,
+                            role_title=row.role_title,
+                            job_id=row.job_id,
+                            trace_id=row.trace_id,
+                            session=session,
+                        )
+                    row.archetype = pre.matched_archetype
+                    if not pre.passed_floor:
+                        await transition_job_state(
+                            session,
+                            row.job_id,
+                            JobState.EXPIRED,
+                            stage="prefilter_below_floor",
+                            clear_lease=True,
+                        )
+                        return
+                    await transition_job_state(
+                        session,
+                        row.job_id,
+                        JobState.DEDUPED,
+                        stage="prefilter_passed",
+                    )
+                    await transition_job_state(
+                        session,
+                        row.job_id,
+                        JobState.LIVE_VERIFIED,
+                        stage="freshness_verified",
+                    )
+                    state = JobState.LIVE_VERIFIED
+
+                if state in (JobState.DEDUPED, JobState.LIVE_VERIFIED):
+                    if state == JobState.DEDUPED:
+                        await transition_job_state(
+                            session,
+                            row.job_id,
+                            JobState.LIVE_VERIFIED,
+                            stage="freshness_verified",
+                        )
+                    geo_res = await self._geo_gate.evaluate_job(
+                        session,
+                        job_id=row.job_id,
+                        raw_description=row.raw_description_sanitized,
+                        role_title=row.role_title,
+                        company_name=row.company_name,
+                        trace_id=row.trace_id,
+                        persist=True,
+                    )
+                    state = geo_res.target_state
+                    if state in (JobState.GEO_REVIEW, JobState.GEO_REJECTED):
+                        row.lease_expires_at = None
+                        row.lease_owner = None
+                        if state == JobState.GEO_REVIEW:
+                            await self._notify_hitl_digest(session, row, state)
+                        return
+
+                if state == JobState.GEO_APPROVED:
+                    spec = JobSpec(
+                        job_id=row.job_id,
+                        source_tier="tier_b" if row.source_tier == "tier_b" else "tier_a",
+                        connector=row.connector,
+                        canonical_url=row.canonical_url,  # type: ignore[arg-type]
+                        ats_req_id=row.ats_req_id,
+                        company_name=row.company_name,
+                        employer_entity=row.employer_entity,
+                        role_title=row.role_title,
+                        raw_description_sanitized=row.raw_description_sanitized,
+                        state=state,
+                        discovered_at=row.discovered_at,
+                        trace_id=row.trace_id,
+                    )
+                    tailor_res = await self._tailor.process_job(
+                        session,
+                        job_row=row,
+                        job_spec=spec,
+                        master_resume=self._master_resume,
+                    )
+                    if tailor_res.final_state != JobState.TAILORED:
+                        row.lease_expires_at = None
+                        row.lease_owner = None
+                        return
+
+                    out_pdf = self._artifacts_dir / str(row.job_id) / "resume.pdf"
+                    synth = await self._synthesizer.synthesize(
+                        resume=self._master_resume,
+                        diffs=tailor_res.diffs,
+                        output_path=out_pdf,
+                        job_id=row.job_id,
+                    )
+                    row.pdf_path = str(out_pdf)
+                    row.pdf_page_count = synth.page_count
+
+                    await transition_job_state(
+                        session,
+                        row.job_id,
+                        JobState.VERIFIED,
+                        stage="synthesis_verified",
+                    )
+
+                    channel = row.channel or infer_submission_channel(
+                        row.canonical_url, row.recipient_email
+                    )
+                    row.channel = channel
+                    next_hitl = (
+                        JobState.AWAITING_APPROVAL if channel is not None else JobState.NO_CHANNEL
+                    )
+                    await transition_job_state(
+                        session,
+                        row.job_id,
+                        next_hitl,
+                        stage="hitl_ready",
+                        clear_lease=True,
+                    )
+                    if next_hitl == JobState.AWAITING_APPROVAL:
+                        await self._notify_hitl_digest(session, row, next_hitl)
+        except Exception as exc:
+            logger.error(
+                "pipeline_job_failed",
+                job_id=str(job_id),
+                error_type=type(exc).__name__,
+                stage="pipeline_worker",
+            )
+            async with self._sf() as err_session, err_session.begin():
+                await retry_or_fail_job(
+                    err_session,
+                    job_id,
+                    stage="pipeline_worker_error",
+                )
+
+    async def _notify_hitl_digest(
+        self,
+        session: AsyncSession,
+        row: JobRow,
+        state: JobState,
+    ) -> None:
+        summary = TelegramLeadSummary(
+            job_id=row.job_id,
+            role_title=row.role_title,
+            company_name=row.company_name,
+            state=state,
+        )
+        await self._telegram.send_digest(session, [summary])
+
+
+async def run_worker(
+    *,
+    once: bool = False,
+    skip_discovery: bool = False,
+    feeds_path: Path | None = None,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """Run discovery and `LeaseWorker` + lease reaper once or as a daemon."""
+    cfg = settings or get_settings()
+    configure_logging(cfg.LOG_LEVEL)
+    engine = create_db_engine(cfg)
+    sf = create_session_factory(engine)
+    feeds = load_feeds_config(feeds_path)
+
+    runner = PipelineRunner(session_factory=sf, settings=cfg)
+    worker = LeaseWorker(
+        session_factory=sf,
+        database_url=cfg.DATABASE_URL,
+        worker_id=f"juab-worker-{uuid4().hex[:8]}",
+        claim_states=[
+            JobState.DISCOVERED,
+            JobState.RETRY,
+            JobState.DEDUPED,
+            JobState.LIVE_VERIFIED,
+            JobState.GEO_APPROVED,
+            JobState.VERIFIED,
+        ],
+        handler=runner.process_job,
+        lease_seconds=120,
+        batch_size=5,
+        fallback_poll_seconds=10.0,
+    )
+
+    try:
+        discovered = 0
+        if not skip_discovery:
+            discovered = await run_discovery_once(sf, settings=cfg, feeds_path=feeds_path)
+
+        if once:
+            async with sf() as session, session.begin():
+                await reap_expired_leases(session)
+            processed = 0
+            while True:
+                batch = await worker.run_once()
+                processed += batch
+                if batch == 0:
+                    break
+            return {"discovered": discovered, "processed": processed}
+
+        stop_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with suppress(NotImplementedError, ValueError, RuntimeError):
+                loop.add_signal_handler(sig, stop_event.set)
+
+        async def _periodic_loops() -> None:
+            last_discovery = asyncio.get_running_loop().time()
+            while not stop_event.is_set():
+                async with sf() as session, session.begin():
+                    await reap_expired_leases(session)
+                now_mono = asyncio.get_running_loop().time()
+                if (
+                    not skip_discovery
+                    and (now_mono - last_discovery) >= feeds.discovery_interval_seconds
+                ):
+                    await run_discovery_once(sf, settings=cfg, feeds_path=feeds_path)
+                    last_discovery = now_mono
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(stop_event.wait(), timeout=30.0)
+
+        worker_task = asyncio.create_task(worker.run())
+        periodic_task = asyncio.create_task(_periodic_loops())
+        await stop_event.wait()
+        await worker.drain(timeout_seconds=float(cfg.DRAIN_TIMEOUT_SECONDS))
+        periodic_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await periodic_task
+        with suppress(asyncio.CancelledError):
+            await worker_task
+        return {"discovered": discovered, "processed": 0}
+    finally:
+        await engine.dispose()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for `python -m src.worker`."""
+    parser = argparse.ArgumentParser(description="Run Get JUAB discovery and queue worker.")
+    parser.add_argument("--once", action="store_true", help="Run one discovery + drain pass.")
+    parser.add_argument("--skip-discovery", action="store_true", help="Skip discovery polling.")
+    parser.add_argument("--feeds", type=Path, default=None, help="Optional feeds.json path.")
+    args = parser.parse_args(argv)
+
+    asyncio.run(
+        run_worker(
+            once=bool(args.once),
+            skip_discovery=bool(args.skip_discovery),
+            feeds_path=args.feeds,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

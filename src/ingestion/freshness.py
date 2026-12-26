@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Literal
+from urllib.parse import urlparse
 from uuid import UUID
 
 import httpx
@@ -55,6 +56,68 @@ def _contains_any(text: str, markers: tuple[str, ...]) -> bool:
     return any(marker in lowered for marker in markers)
 
 
+def _infer_render_platform(url: str) -> Literal["wellfound", "indeed"] | None:
+    host = urlparse(url).netloc.lower().split(":")[0]
+    if host == "wellfound.com" or host.endswith(".wellfound.com"):
+        return "wellfound"
+    if host == "indeed.com" or host.endswith(".indeed.com"):
+        return "indeed"
+    return None
+
+
+async def _verify_via_render_client(
+    target_url: str,
+    *,
+    render_client: PlaywrightRenderClient,
+    ats_platform: Literal["greenhouse", "lever", "ashby", "wellfound", "indeed"] | None = None,
+) -> FreshnessResult:
+    rendered = await render_client.render_page(target_url, ats_platform=ats_platform)
+    rendered_final = canonicalize_url(str(getattr(rendered, "final_url", None) or target_url))
+    rendered_code = getattr(rendered, "http_status", None)
+    if rendered.status in {"EXPIRED_OR_404", "SSRF_BLOCKED"}:
+        return FreshnessResult(
+            status=rendered.status,  # type: ignore[arg-type]
+            final_url=rendered_final,
+            http_status=rendered_code,
+            next_state=JobState.EXPIRED,
+        )
+    if rendered.status == "BOT_BLOCKED":
+        return FreshnessResult(
+            status="BOT_BLOCKED",
+            final_url=rendered_final,
+            http_status=rendered_code,
+            next_state=JobState.RETRY,
+        )
+    if rendered.status == "OK":
+        if rendered_code is not None and int(rendered_code) >= 400:
+            return FreshnessResult(
+                status="FAILED",
+                final_url=rendered_final,
+                http_status=rendered_code,
+                next_state=JobState.RETRY,
+            )
+        html_clean = rendered.html_sanitized or ""
+        if _contains_any(html_clean, _CLOSED_MARKERS):
+            return FreshnessResult(
+                status="EXPIRED_OR_404",
+                final_url=rendered_final,
+                http_status=rendered_code,
+                next_state=JobState.EXPIRED,
+            )
+        return FreshnessResult(
+            status="LIVE_VERIFIED",
+            final_url=rendered_final,
+            http_status=rendered_code,
+            next_state=JobState.LIVE_VERIFIED,
+        )
+    return FreshnessResult(
+        status="FAILED",
+        final_url=rendered_final,
+        http_status=rendered_code,
+        next_state=JobState.RETRY,
+    )
+
+
 async def check_url_freshness(
     url: str,
     *,
@@ -63,6 +126,14 @@ async def check_url_freshness(
     timeout_seconds: float = 15.0,
 ) -> FreshnessResult:
     """Verify whether a job URL is live, redirecting cleanly, expired, or bot-blocked."""
+    render_platform = _infer_render_platform(url)
+    if render_platform is not None and render_client is not None:
+        return await _verify_via_render_client(
+            canonicalize_url(url),
+            render_client=render_client,
+            ats_platform=render_platform,
+        )
+
     try:
         if client is not None:
             resp = await client.get(url, follow_redirects=True, timeout=timeout_seconds)
@@ -115,50 +186,10 @@ async def check_url_freshness(
                 http_status=resp.status_code,
                 next_state=JobState.RETRY,
             )
-        rendered = await render_client.render_page(final_url)
-        rendered_final = canonicalize_url(str(getattr(rendered, "final_url", None) or final_url))
-        rendered_code = getattr(rendered, "http_status", None)
-        if rendered.status in {"EXPIRED_OR_404", "SSRF_BLOCKED"}:
-            return FreshnessResult(
-                status=rendered.status,  # type: ignore[arg-type]
-                final_url=rendered_final,
-                http_status=rendered_code,
-                next_state=JobState.EXPIRED,
-            )
-        if rendered.status == "BOT_BLOCKED":
-            return FreshnessResult(
-                status="BOT_BLOCKED",
-                final_url=rendered_final,
-                http_status=rendered_code,
-                next_state=JobState.RETRY,
-            )
-        if rendered.status == "OK":
-            if rendered_code is not None and int(rendered_code) >= 400:
-                return FreshnessResult(
-                    status="FAILED",
-                    final_url=rendered_final,
-                    http_status=rendered_code,
-                    next_state=JobState.RETRY,
-                )
-            html_clean = rendered.html_sanitized or ""
-            if _contains_any(html_clean, _CLOSED_MARKERS):
-                return FreshnessResult(
-                    status="EXPIRED_OR_404",
-                    final_url=rendered_final,
-                    http_status=rendered_code,
-                    next_state=JobState.EXPIRED,
-                )
-            return FreshnessResult(
-                status="LIVE_VERIFIED",
-                final_url=rendered_final,
-                http_status=rendered_code,
-                next_state=JobState.LIVE_VERIFIED,
-            )
-        return FreshnessResult(
-            status="FAILED",
-            final_url=rendered_final,
-            http_status=rendered_code,
-            next_state=JobState.RETRY,
+        return await _verify_via_render_client(
+            final_url,
+            render_client=render_client,
+            ats_platform=render_platform,
         )
 
     if resp.status_code >= 400:

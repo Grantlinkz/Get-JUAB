@@ -13,6 +13,8 @@ _ATS_SLUG_HOSTS: dict[str, int] = {
     "apply.workable.com": 0,
 }
 
+_AGGREGATOR_HOSTS: frozenset[str] = frozenset({"wellfound.com", "indeed.com"})
+
 _CAREERS_SUBDOMAINS: tuple[str, ...] = (
     "www.",
     "careers.",
@@ -39,6 +41,10 @@ _TRACKING_PARAMS: frozenset[str] = frozenset(
         "lever-source",
         "ref",
         "source",
+        "from",
+        "tk",
+        "vjs",
+        "advn",
     }
 )
 
@@ -85,7 +91,11 @@ def extract_employer_entity(company_name: str, canonical_url: str) -> str:
             if slug:
                 return slug
 
-    if host and "." in host and host not in _ATS_SLUG_HOSTS:
+    is_aggregator = host in _AGGREGATOR_HOSTS or any(
+        host.endswith(f".{agg}") for agg in _AGGREGATOR_HOSTS
+    )
+
+    if host and "." in host and host not in _ATS_SLUG_HOSTS and not is_aggregator:
         parts = host.split(".")
         if len(parts) >= 2:
             # e.g. stripe.com -> stripe.com, careers.acme.co.uk -> acme.co.uk
