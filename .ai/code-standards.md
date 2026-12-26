@@ -30,13 +30,13 @@
    - Normalize `employer_entity` across ATS slugs and direct domains.
    - Enforce (1) 14-day discovery dedup (canonicalized URL / `ats_req_id` / content hash; ANN `> 0.88`), (2) 90-day `applied_ledger` (indefinite per `ats_req_id`, `email+company+title` for email), and (3) submitted-embedding agency-repost check + 14-day `employer_entity` cooldown.
 2. **Calibrated Geo & Timezone Gate (`src/intelligence/`)**:
-   - Multi-archetype pre-filter floor `> 0.55` (`nomic-embed-text` / `text-embedding-3-small`).
-   - Cloud `GeoEvaluation` outputs `authorization_verdict`, `timezone_overlap_hours`, `evidence_span`, `confidence_method`, `calibrated_score`.
+   - Multi-archetype pre-filter floor `> 0.55` (`text-embedding-3-small` `Vector(1536)` in `cloud` mode; `ollama/nomic-embed-text` `Vector(768)` in `local` mode, routed to separate `pgvector` columns with lazy backfill and no runtime cross-space fallback so cosine thresholds and `> 0.88` ANN dedup remain consistent).
+   - `GeoEvaluation` (via `CLOUD_MINI_MODEL` in `cloud` mode or `OLLAMA_MODEL` in `local` mode) outputs `authorization_verdict`, `timezone_overlap_hours`, `evidence_span`, `confidence_method`, `calibrated_score`.
    - Route `calibrated_score < 0.85` or `timezone_overlap_hours < 3.0` to `GEO_REVIEW` (never silent discard).
 3. **XML-Delimited Prompt Sanitization & Dual Gatekeeper (`src/intelligence/`)**:
    - Strip hidden HTML/zero-width characters and wrap all untrusted fields (JD, company, title, URL, forwarded email body) in `<untrusted_job_description>...</untrusted_job_description>`.
    - Rewrite-constrained generator selects immutable `master_resume.json` bullet IDs only.
-   - **Dual Gatekeeper**: Cross-family NLI judge (`ENTAILED`, `EXAGGERATED`, `UNSUPPORTED`) + deterministic arithmetically aware numeric-consistency validator (`output <= source`). Max `2` retries before falling back to unedited `master_resume.json` bullets.
+   - **Dual Gatekeeper**: Cross-family NLI judge (`ENTAILED`, `EXAGGERATED`, `UNSUPPORTED`) + deterministic arithmetically aware numeric-consistency validator (`output <= source`). Max `2` retries before falling back to unedited `master_resume.json` bullets. `NLI_JUDGE_MODEL` (cloud or `ollama/...`) and `OLLAMA_NLI_MODEL` must belong to a distinct underlying model family from `TAILOR_MODEL` and `OLLAMA_MODEL` (ADR-002); cloud NLI remains recommended over local 7B–14B NLI when single-GPU VRAM model-swap thrashing or subtle scope-inflation precision is a concern.
 4. **Deterministic WeasyPrint Synthesis & Fit Loop (`src/synthesis/`)**:
    - Render single-column embedded-font HTML/CSS via `WeasyPrint`.
    - Deterministically trim lowest-relevance bullets until cleanly `1–2` pages while preserving `>= 2` bullets per recent role.
@@ -44,7 +44,7 @@
 5. **Budget Governor & HITL Ergonomics (`src/core/`, `src/interfaces/`)**:
    - Enforce `<= $50/month` total spend (`~$17/mo` fixed VPS + Serper/Resend/domain, leaving `~$33/mo` variable LLM budget; `<= $0.10/app` tailoring).
    - Daily variable LLM soft-throttle at `$1.10/day` (automatically throttles Tier B polling); hard-stop at `$1.60/day` or `$49.00/month` (pauses non-essential cloud LLM calls and alerts via Telegram).
-   - Local Ollama (`qwen2.5:14b` over Tailscale) timeout `> 3s` fails over automatically to cloud-mini models.
+   - Env-controlled `LLM_ROUTE_MODE=local|cloud` (default `cloud`): `local` routes all LLM + embedding stages to Tailscale Ollama (`OLLAMA_TIMEOUT_SECONDS=3.0` for triage, `OLLAMA_TAILOR_TIMEOUT_SECONDS=20.0` for `geo_eval`/tailoring/NLI) with no cloud fallback (deferring outages to `RETRY` without burning `retry_count`); `cloud` skips Ollama (`0ms` wait). Workers claim with `lease_seconds=180` and release non-submit leases cleanly on `SIGTERM` cancellation.
    - Cap daily human interrupts at `<= 12/day` (archetype similarity `> 0.72` pre-approval gate) and default `AUTO_SUBMIT=False`.
    - **Phase 3 Selective Fast-Path Autonomy (`AUTO_SUBMIT=True` Opt-In, Day 22+)**: Permitted only after `>= 50` human-reviewed apps with `0` gate escapes, `0` duplicate sends, and `>= 5%` recruiter reply rate (or positive A/B uplift); auto-submits only leads with `calibrated_score >= 0.96`, `>= 4.0h` UTC+1 overlap, `100% ENTAILED` NLI audit, `0` numeric edits, and `0` sensitive/novel screening questions.
 6. **4 GB VPS Concurrency Discipline (`src/main.py`, `playwright_runner/`)**:
