@@ -24,6 +24,7 @@ This roadmap tracks the milestones detailed in `tasks/Get JUAB Implementation Pl
 - **ADR-004: Isolated Egress-Only `juab-playwright` Container**: Isolates Chromium's crash domain and blocks `juab-core`, `juab-db`, `127.0.0.1`, RFC 1918, and `169.254.169.254` at the Docker network boundary.
 - **ADR-005: Deterministic `SUBMIT_UNKNOWN` & Transactional Outbox Safety**: Prioritizes zero unflagged duplicates over silent retries—interrupted Playwright RPCs route to `SUBMIT_UNKNOWN`, and email retries check IMAP for deterministic `Message-ID` first.
 - **ADR-006: Continuous PostgreSQL WAL Archiving (PITR) over Daily `pg_dump`**: Eliminates the 24-hour RPO duplicate-application risk on restore.
+- **ADR-007: Authenticated Wellfound & Indeed Playbooks via Local `storage_state` Refresh (Post-v1.1)**: Authenticates `wellfound.com` and `indeed.com` via locally refreshed Playwright `storage_state` mounted read-only into `juab-playwright` (`/app/sessions`), avoiding `xvfb`/`novnc` RAM bloat and plaintext credentials, with explicit acceptance of ToS/account-lock risk mitigated by `AUTO_SUBMIT=False`, `≤ 12/day` HITL caps, and a per-platform circuit breaker.
 
 ---
 

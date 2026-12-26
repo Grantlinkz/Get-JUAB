@@ -898,6 +898,10 @@ components:
           type: string
           enum: [domcontentloaded, networkidle]
           default: networkidle
+        ats_platform:
+          type: ["string", "null"]
+          enum: [greenhouse, lever, ashby, wellfound, indeed, null]
+          default: null
 
     PlaywrightRenderResponse:
       type: object
@@ -925,7 +929,7 @@ components:
           format: uuid
         ats_platform:
           type: string
-          enum: [greenhouse, lever, ashby]
+          enum: [greenhouse, lever, ashby, wellfound, indeed]
         target_url:
           type: string
           format: uri
@@ -951,7 +955,7 @@ components:
       properties:
         status:
           type: string
-          enum: [SUBMITTED, READY_TO_SUBMIT, PAUSED_QUESTION, CAPTCHA_PAUSED, BOT_BLOCKED, FAILED]
+          enum: [SUBMITTED, SUBMIT_UNKNOWN, READY_TO_SUBMIT, PAUSED_QUESTION, CAPTCHA_PAUSED, BOT_BLOCKED, FAILED]
         missing_question:
           type: ["string", "null"]
         handoff_url:
