@@ -52,6 +52,53 @@ def _render_ats_html(platform: str, query: dict[str, list[str]]) -> tuple[int, s
         else ""
     )
 
+    if query.get("login") == ["1"]:
+        return (
+            200,
+            '<html><body data-login-wall="true">Please sign in to apply</body></html>',
+        )
+
+    if platform == "wellfound":
+        note_req = "required" if query.get("missing_note") == ["1"] else ""
+        return 200, (
+            f"<html><body>{captcha_snippet}{ssrf_snippet}"
+            '<form data-wellfound-form="true">'
+            '<input name="full_name" required />'
+            '<input name="email" type="email" required />'
+            '<input type="file" name="resume" />'
+            f'<textarea name="wellfound_intro_note" {note_req}></textarea>'
+            f"{extra_req}"
+            '<button type="submit" data-wellfound-submit="true">Submit</button>'
+            "</form>"
+            '<div data-wellfound-confirmation="true" data-confirmation-id="WF-CONF-004">Confirmed</div>'
+            "</body></html>"
+        )
+    if platform == "indeed":
+        if query.get("external") == ["1"]:
+            return 200, (
+                '<html><body><a data-indeed-external-apply="true" href="https://boards.greenhouse.io/acme/jobs/1">Apply</a></body></html>'
+            )
+        step = query.get("step", ["1"])[0]
+        if step == "1":
+            return 200, (
+                f"<html><body>{captcha_snippet}{ssrf_snippet}"
+                '<form data-indeed-form="true">'
+                '<input name="full_name" required />'
+                '<input name="email" type="email" required />'
+                '<input type="file" name="resume" />'
+                '<button type="button" data-indeed-next="true" data-next-url="https://mock-ats.example.com/indeed/apply?step=2">Continue</button>'
+                "</form>"
+                "</body></html>"
+            )
+        return 200, (
+            f"<html><body>{captcha_snippet}{ssrf_snippet}"
+            '<form data-indeed-form="true">'
+            f"{extra_req}"
+            '<button type="submit" data-indeed-submit="true">Submit</button>'
+            "</form>"
+            '<div data-indeed-confirmation="true" data-confirmation-id="INDEED-CONF-005">Confirmed</div>'
+            "</body></html>"
+        )
     if platform == "greenhouse":
         return 200, (
             f"<html><body>{captcha_snippet}{ssrf_snippet}"
@@ -112,7 +159,13 @@ class MockAtsServer:
                     self.end_headers()
                     self.wfile.write(b"Job has expired")
                     return
-                if parsed.path in {"/greenhouse/apply", "/lever/apply", "/ashby/apply"}:
+                if parsed.path in {
+                    "/greenhouse/apply",
+                    "/lever/apply",
+                    "/ashby/apply",
+                    "/wellfound/apply",
+                    "/indeed/apply",
+                }:
                     platform = parsed.path.split("/")[1]
                     code, html = _render_ats_html(platform, query)
                     self.send_response(code)
@@ -237,8 +290,9 @@ def _matches_selector(el: _DomInput, selector: str) -> bool:
 class FakePlaywrightElement:
     """Fake Playwright ElementHandle backed by `_DomInput`."""
 
-    def __init__(self, node: _DomInput) -> None:
+    def __init__(self, node: _DomInput, page: FakePlaywrightPage | None = None) -> None:
         self._node = node
+        self._page = page
 
     async def fill(self, value: str) -> None:
         self._node.value = value
@@ -247,6 +301,9 @@ class FakePlaywrightElement:
         self._node.files = [files] if isinstance(files, str) else list(files)
 
     async def click(self) -> None:
+        next_url = self._node.attrs.get("data-next-url")
+        if next_url and self._page is not None:
+            await self._page.goto(next_url)
         return None
 
     async def get_attribute(self, name: str) -> str | None:
@@ -313,7 +370,7 @@ class FakePlaywrightPage:
     async def query_selector(self, selector: str) -> FakePlaywrightElement | None:
         for el in self._elements:
             if _matches_selector(el, selector):
-                return FakePlaywrightElement(el)
+                return FakePlaywrightElement(el, self)
         return None
 
     async def evaluate(self, script: str, _arg: Any = None) -> Any:
@@ -342,7 +399,7 @@ class FakePlaywrightPage:
                 )
         return None
 
-    async def screenshot(self, *, path: str) -> None:
+    async def screenshot(self, *, path: str, **_kwargs: Any) -> None:
         Path(path).write_bytes(b"PNG_FAKE_CONFIRMATION")
 
 
