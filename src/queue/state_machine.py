@@ -419,6 +419,7 @@ async def _ensure_applied_ledger_entry(
         applied_at=applied_at,
         expires_at=expires_at,
         description_embedding=job.description_embedding,
+        description_embedding_768=job.description_embedding_768,
     )
     session.add(entry)
     return entry

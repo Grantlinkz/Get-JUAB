@@ -23,9 +23,26 @@ _LOCAL_FAILOVER_EXCEPTIONS = (
     TimeoutError,
     httpx.TimeoutException,
     httpx.ConnectError,
+    httpx.HTTPError,
     ConnectionError,
     OSError,
 )
+
+
+def is_local_transport_error(exc: BaseException) -> bool:
+    """Return True if `exc` indicates local Ollama is unreachable or timed out."""
+    if isinstance(exc, _LOCAL_FAILOVER_EXCEPTIONS):
+        return True
+    litellm_timeout = getattr(litellm, "Timeout", None)
+    litellm_conn = getattr(litellm, "APIConnectionError", None)
+    litellm_service = getattr(litellm, "ServiceUnavailableError", None)
+    extra_types = tuple(
+        t for t in (litellm_timeout, litellm_conn, litellm_service) if isinstance(t, type)
+    )
+    if extra_types and isinstance(exc, extra_types):
+        return True
+    msg = str(exc).lower()
+    return "timeout" in msg or "timed out" in msg or "connection" in msg
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,47 +164,16 @@ class LiteLLMRouter:
         temperature: float = 0.0,
         max_tokens: int = 1024,
         response_format: dict[str, Any] | None = None,
+        local_model: str | None = None,
+        fallback_model: str | None = None,
+        timeout_seconds: float | None = None,
     ) -> LLMCallResult:
-        """Try Tailscale Ollama with `OLLAMA_TIMEOUT_SECONDS`; failover to `CLOUD_MINI_MODEL`."""
-        ollama_model = (
-            self._settings.OLLAMA_MODEL
-            if self._settings.OLLAMA_MODEL.startswith("ollama/")
-            else f"ollama/{self._settings.OLLAMA_MODEL}"
-        )
-        started = time.perf_counter()
-        kwargs: dict[str, Any] = {
-            "model": ollama_model,
-            "messages": messages,
-            "api_base": self._settings.OLLAMA_TAILSCALE_URL,
-            "timeout": self._settings.OLLAMA_TIMEOUT_SECONDS,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
-        if response_format is not None:
-            kwargs["response_format"] = response_format
-
-        try:
-            response = await asyncio.wait_for(
-                litellm.acompletion(**kwargs),
-                timeout=self._settings.OLLAMA_TIMEOUT_SECONDS,
-            )
-        except Exception as exc:
-            if (
-                not isinstance(exc, _LOCAL_FAILOVER_EXCEPTIONS)
-                and "timeout" not in str(exc).lower()
-            ):
-                raise
-            logger.warning(
-                "ollama_failover_to_cloud_mini",
-                trace_id=trace_id,
-                job_id=str(job_id) if job_id else None,
-                stage=stage,
-                timeout_seconds=self._settings.OLLAMA_TIMEOUT_SECONDS,
-                error_type=type(exc).__name__,
-            )
+        """Route strictly via `LLM_ROUTE_MODE` (`cloud` direct or `local` Ollama with no fallback)."""
+        effective_fallback = fallback_model or self._settings.CLOUD_MINI_MODEL
+        if self._settings.LLM_ROUTE_MODE == "cloud":
             return await self.call_cloud(
                 session,
-                model=self._settings.CLOUD_MINI_MODEL,
+                model=effective_fallback,
                 messages=messages,
                 stage=stage,
                 job_id=job_id,
@@ -195,9 +181,61 @@ class LiteLLMRouter:
                 temperature=temperature,
                 max_tokens=max_tokens,
                 response_format=response_format,
-                route="cloud_mini_fallback",
-                used_fallback=True,
+                route="cloud_direct",
+                used_fallback=False,
             )
+
+        raw_local = (local_model or self._settings.OLLAMA_MODEL).strip()
+        ollama_model = raw_local if raw_local.startswith("ollama/") else f"ollama/{raw_local}"
+        effective_timeout = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else self._settings.OLLAMA_TIMEOUT_SECONDS
+        )
+        return await self._call_ollama(
+            session,
+            ollama_model=ollama_model,
+            messages=messages,
+            stage=stage,
+            job_id=job_id,
+            trace_id=trace_id,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format=response_format,
+            timeout_seconds=effective_timeout,
+        )
+
+    async def _call_ollama(
+        self,
+        session: AsyncSession,
+        *,
+        ollama_model: str,
+        messages: list[dict[str, str]],
+        stage: str,
+        job_id: UUID | None = None,
+        trace_id: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int = 1024,
+        response_format: dict[str, Any] | None = None,
+        timeout_seconds: float,
+    ) -> LLMCallResult:
+        """Execute a local Ollama completion at $0.00 cost with no cloud fallback."""
+        started = time.perf_counter()
+        kwargs: dict[str, Any] = {
+            "model": ollama_model,
+            "messages": messages,
+            "api_base": self._settings.OLLAMA_TAILSCALE_URL,
+            "timeout": timeout_seconds,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if response_format is not None:
+            kwargs["response_format"] = response_format
+
+        response = await asyncio.wait_for(
+            litellm.acompletion(**kwargs),
+            timeout=timeout_seconds,
+        )
 
         duration_ms = (time.perf_counter() - started) * 1000.0
         await self._budget.record_spend(
@@ -244,7 +282,21 @@ class LiteLLMRouter:
         used_fallback: bool = False,
         estimated_cost_usd: float = 0.0,
     ) -> LLMCallResult:
-        """Execute a cloud LLM call guarded by `BudgetGovernor`."""
+        """Execute a cloud LLM call guarded by `BudgetGovernor` (or local `ollama/` model)."""
+        if model.strip().lower().startswith("ollama/"):
+            return await self._call_ollama(
+                session,
+                ollama_model=model.strip(),
+                messages=messages,
+                stage=stage,
+                job_id=job_id,
+                trace_id=trace_id,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_format=response_format,
+                timeout_seconds=self._settings.OLLAMA_TAILOR_TIMEOUT_SECONDS,
+            )
+
         computed_estimate = estimate_cloud_cost_usd(
             model=model,
             messages=messages,
@@ -350,9 +402,51 @@ class LiteLLMRouter:
         trace_id: str | None = None,
         estimated_cost_usd: float = 0.0,
     ) -> list[list[float]]:
-        """Compute cloud embeddings via LiteLLM guarded by `BudgetGovernor`."""
+        """Compute embeddings via LiteLLM, routing to local Ollama or cloud per `LLM_ROUTE_MODE`."""
         if not texts:
             return []
+
+        is_local_route = (model is None and self._settings.LLM_ROUTE_MODE == "local") or (
+            model is not None and model.strip().lower().startswith("ollama/")
+        )
+        if is_local_route:
+            raw_embed = (model or self._settings.OLLAMA_EMBEDDING_MODEL).strip()
+            ollama_embed_model = (
+                raw_embed if raw_embed.startswith("ollama/") else f"ollama/{raw_embed}"
+            )
+            started = time.perf_counter()
+            response = await asyncio.wait_for(
+                litellm.aembedding(
+                    model=ollama_embed_model,
+                    input=texts,
+                    api_base=self._settings.OLLAMA_TAILSCALE_URL,
+                    timeout=self._settings.OLLAMA_TAILOR_TIMEOUT_SECONDS,
+                ),
+                timeout=self._settings.OLLAMA_TAILOR_TIMEOUT_SECONDS,
+            )
+            duration_ms = (time.perf_counter() - started) * 1000.0
+            vectors = self._parse_embedding_vectors(response, expected_count=len(texts))
+            await self._budget.record_spend(
+                session,
+                service="llm_local",
+                stage=stage,
+                model_or_provider=ollama_embed_model,
+                cost_usd=0.0,
+                job_id=job_id,
+                route="local_ollama",
+            )
+            logger.info(
+                "embedding_call_completed",
+                trace_id=trace_id,
+                job_id=str(job_id) if job_id else None,
+                stage=stage,
+                route="local_ollama",
+                model=ollama_embed_model,
+                count=len(vectors),
+                cost_usd=0.0,
+                duration_ms=round(duration_ms, 2),
+            )
+            return vectors
 
         embed_model = model or self._settings.EMBEDDING_MODEL
         in_rate, _ = _lookup_model_token_rates(embed_model)
@@ -414,16 +508,7 @@ class LiteLLMRouter:
             )
             reported_cost = settled_cost
 
-        data = getattr(response, "data", None)
-        if not isinstance(data, list) or len(data) != len(texts):
-            raise ValueError("Embedding response data count does not match input texts")
-
-        vectors: list[list[float]] = []
-        for item in data:
-            emb = item["embedding"] if isinstance(item, dict) else getattr(item, "embedding", None)
-            if not isinstance(emb, list):
-                raise ValueError("Invalid embedding vector in LiteLLM response")
-            vectors.append([float(v) for v in emb])
+        vectors = self._parse_embedding_vectors(response, expected_count=len(texts))
 
         logger.info(
             "embedding_call_completed",
@@ -436,4 +521,18 @@ class LiteLLMRouter:
             cost_usd=round(reported_cost, 6),
             duration_ms=round(duration_ms, 2),
         )
+        return vectors
+
+    @staticmethod
+    def _parse_embedding_vectors(response: Any, *, expected_count: int) -> list[list[float]]:
+        data = getattr(response, "data", None)
+        if not isinstance(data, list) or len(data) != expected_count:
+            raise ValueError("Embedding response data count does not match input texts")
+
+        vectors: list[list[float]] = []
+        for item in data:
+            emb = item["embedding"] if isinstance(item, dict) else getattr(item, "embedding", None)
+            if not isinstance(emb, list):
+                raise ValueError("Invalid embedding vector in LiteLLM response")
+            vectors.append([float(v) for v in emb])
         return vectors

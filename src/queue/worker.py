@@ -156,7 +156,33 @@ class LeaseWorker:
             return 0
 
         async def _run_job(target: JobRow) -> None:
-            await self._handler(target)
+            try:
+                await self._handler(target)
+            except asyncio.CancelledError:
+                try:
+                    async with self._session_factory() as rel_session, rel_session.begin():
+                        row = (
+                            await rel_session.execute(
+                                select(JobRow)
+                                .where(JobRow.job_id == target.job_id)
+                                .with_for_update()
+                            )
+                        ).scalar_one_or_none()
+                        if row is not None and row.state not in (
+                            JobState.SUBMITTING.value,
+                            JobState.SENDING.value,
+                        ):
+                            row.lease_owner = None
+                            row.lease_expires_at = None
+                            row.updated_at = datetime.now(UTC)
+                except Exception as rel_exc:
+                    logger.warning(
+                        "lease_release_on_cancel_failed",
+                        job_id=str(target.job_id),
+                        error_type=type(rel_exc).__name__,
+                        stage="queue_drain",
+                    )
+                raise
 
         batch_tasks: list[asyncio.Task[None]] = []
         for job in jobs:

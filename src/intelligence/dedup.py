@@ -82,6 +82,7 @@ class ThreeLayerDeduplicator:
         settings: Settings | None = None,
     ) -> None:
         cfg = settings or get_settings()
+        self._settings = cfg
         self._discovery_window_days = discovery_window_days
         self._employer_cooldown_days = (
             cfg.EMPLOYER_COOLDOWN_DAYS if employer_cooldown_days is None else employer_cooldown_days
@@ -207,26 +208,33 @@ class ThreeLayerDeduplicator:
             )
 
         if candidate.description_embedding is not None:
-            rows = (
-                await session.execute(
-                    select(AppliedLedgerRow.job_id, AppliedLedgerRow.description_embedding).where(
-                        AppliedLedgerRow.description_embedding.is_not(None),
-                        or_(
-                            AppliedLedgerRow.expires_at.is_(None),
-                            AppliedLedgerRow.expires_at > reference,
-                        ),
-                    )
+            active_col = (
+                AppliedLedgerRow.description_embedding_768
+                if self._settings.LLM_ROUTE_MODE == "local"
+                else AppliedLedgerRow.description_embedding
+            )
+            distance_expr = active_col.cosine_distance(candidate.description_embedding)
+            max_distance = 1.0 - self._dup_threshold
+            ann_stmt = (
+                select(AppliedLedgerRow.job_id, distance_expr.label("cosine_distance"))
+                .where(
+                    active_col.is_not(None),
+                    or_(
+                        AppliedLedgerRow.expires_at.is_(None),
+                        AppliedLedgerRow.expires_at > reference,
+                    ),
+                    distance_expr < max_distance,
                 )
-            ).all()
-            for row_job_id, row_emb in rows:
-                if row_emb is not None:
-                    sim = cosine_similarity(candidate.description_embedding, list(row_emb))
-                    if sim > self._dup_threshold:
-                        return DedupResult(
-                            outcome="applied_duplicate",
-                            reason="agency_repost_embedding_match",
-                            matched_job_id=row_job_id,
-                        )
+                .order_by(distance_expr.asc())
+                .limit(1)
+            )
+            ann_match = (await session.execute(ann_stmt)).first()
+            if ann_match is not None:
+                return DedupResult(
+                    outcome="applied_duplicate",
+                    reason="agency_repost_embedding_match",
+                    matched_job_id=ann_match[0],
+                )
         return None
 
     async def _check_discovery_window(
@@ -261,7 +269,12 @@ class ThreeLayerDeduplicator:
                 matched_job_id=exact_match,
             )
 
-        composite_stmt = select(JobRow.job_id, JobRow.description_embedding).where(
+        job_emb_col = (
+            JobRow.description_embedding_768
+            if self._settings.LLM_ROUTE_MODE == "local"
+            else JobRow.description_embedding
+        )
+        composite_stmt = select(JobRow.job_id, job_emb_col).where(
             and_(
                 JobRow.job_id != candidate.job_id,
                 JobRow.discovered_at >= window_cutoff,

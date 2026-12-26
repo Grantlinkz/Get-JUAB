@@ -8,6 +8,7 @@ import json
 import signal
 from collections.abc import Sequence
 from contextlib import suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -17,10 +18,10 @@ from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from src.core.budget import BudgetGovernor
+from src.core.budget import BudgetExceededError, BudgetGovernor
 from src.core.config import Settings, get_settings
 from src.core.db import JobRow, create_db_engine, create_session_factory
-from src.core.llm_router import LiteLLMRouter
+from src.core.llm_router import LiteLLMRouter, is_local_transport_error
 from src.core.logging import configure_logging, get_logger
 from src.core.schemas.domain import JobSpec, JobState, StrictModel
 from src.core.schemas.fixtures import MasterResume
@@ -30,9 +31,11 @@ from src.ingestion.freshness import check_url_freshness
 from src.ingestion.polite_crawlers import PlaywrightRenderClient
 from src.ingestion.tier_b_search import TierBSearchClient
 from src.intelligence.dedup import DedupCandidate, ThreeLayerDeduplicator, compute_content_hash
+from src.intelligence.embedding_backfill import active_embedding_attr, backfill_active_embeddings
 from src.intelligence.geo_gate import GeoGate
 from src.intelligence.prefilter import (
     DeterministicHashEmbedder,
+    Embedder,
     LiteLLMEmbedder,
     MultiArchetypePrefilter,
 )
@@ -130,12 +133,16 @@ async def ingest_job_specs(
     specs: Sequence[JobSpec],
     *,
     deduplicator: ThreeLayerDeduplicator | None = None,
+    embedder: Embedder | None = None,
+    settings: Settings | None = None,
     check_freshness: bool = True,
     render_client: PlaywrightRenderClient | None = None,
     max_insert: int | None = None,
 ) -> int:
     """Deduplicate, verify freshness, and persist new `DISCOVERED` jobs into PostgreSQL."""
-    dedup = deduplicator or ThreeLayerDeduplicator()
+    cfg = settings or get_settings()
+    dedup = deduplicator or ThreeLayerDeduplicator(settings=cfg)
+    emb_attr = active_embedding_attr(cfg)
     inserted = 0
 
     for spec in specs:
@@ -152,6 +159,15 @@ async def ingest_job_specs(
         content_hash = compute_content_hash(clean_desc)
         job_id = spec.job_id or uuid4()
 
+        desc_vec: list[float] | None = None
+        if embedder is not None:
+            [desc_vec] = await embedder.embed(
+                [f"{spec.role_title}\n{clean_desc}".strip()],
+                session=session,
+                job_id=job_id,
+                trace_id=spec.trace_id,
+            )
+
         dedup_res = await dedup.evaluate(
             session,
             DedupCandidate(
@@ -161,6 +177,7 @@ async def ingest_job_specs(
                 content_hash=content_hash,
                 employer_entity=employer,
                 normalized_role_title=norm_role,
+                description_embedding=desc_vec,
                 recipient_email=None,
             ),
         )
@@ -191,6 +208,7 @@ async def ingest_job_specs(
                         content_hash=content_hash,
                         employer_entity=employer,
                         normalized_role_title=norm_role,
+                        description_embedding=desc_vec,
                         recipient_email=None,
                     ),
                 )
@@ -218,6 +236,8 @@ async def ingest_job_specs(
             trace_id=spec.trace_id or f"ingest-{uuid4().hex[:12]}",
             discovered_at=spec.discovered_at,
         )
+        if desc_vec is not None:
+            setattr(row, emb_attr, desc_vec)
         session.add(row)
         inserted += 1
 
@@ -318,14 +338,19 @@ class PipelineRunner:
         self._artifacts_dir = artifacts_dir or _DEFAULT_ARTIFACTS_DIR
         self._budget = BudgetGovernor(self._settings)
         self._router = LiteLLMRouter(settings=self._settings, budget_governor=self._budget)
+        self._embedder: Embedder | None = None
         if prefilter is not None:
             self._prefilter = prefilter
         else:
-            embedder = (
+            use_litellm_embedder = self._settings.LLM_ROUTE_MODE == "local" or bool(
+                self._settings.OPENAI_API_KEY.strip()
+            )
+            embedder: Embedder = (
                 LiteLLMEmbedder(llm_router=self._router, settings=self._settings)
-                if self._settings.OPENAI_API_KEY.strip()
+                if use_litellm_embedder
                 else DeterministicHashEmbedder()
             )
+            self._embedder = embedder
             self._prefilter = MultiArchetypePrefilter(embedder=embedder, settings=self._settings)
         self._geo_gate = geo_gate or GeoGate(llm_router=self._router, settings=self._settings)
         self._tailor = tailor or ResumeTailor(
@@ -370,7 +395,15 @@ class PipelineRunner:
                     return
 
                 state = JobState(row.state)
-                if state in (JobState.DISCOVERED, JobState.RETRY):
+                if state == JobState.RETRY:
+                    if row.geo_evaluation is not None:
+                        state = JobState.GEO_APPROVED
+                    elif row.archetype is not None:
+                        state = JobState.LIVE_VERIFIED
+                    else:
+                        state = JobState.DISCOVERED
+
+                if state == JobState.DISCOVERED:
                     try:
                         pre = await self._prefilter.score_job(
                             description=row.raw_description_sanitized,
@@ -379,19 +412,31 @@ class PipelineRunner:
                             trace_id=row.trace_id,
                             session=session,
                         )
-                    except Exception:
-                        fallback_pre = MultiArchetypePrefilter(
-                            embedder=DeterministicHashEmbedder(),
-                            settings=self._settings,
-                        )
-                        pre = await fallback_pre.score_job(
-                            description=row.raw_description_sanitized,
-                            role_title=row.role_title,
-                            job_id=row.job_id,
-                            trace_id=row.trace_id,
-                            session=session,
-                        )
+                    except Exception as exc:
+                        if self._settings.LLM_ROUTE_MODE == "local" and is_local_transport_error(
+                            exc
+                        ):
+                            defer_until = datetime.now(UTC) + timedelta(minutes=5)
+                            if row.state == JobState.RETRY.value:
+                                row.next_retry_at = defer_until
+                                row.lease_owner = None
+                                row.lease_expires_at = None
+                                row.updated_at = datetime.now(UTC)
+                            else:
+                                await transition_job_state(
+                                    session,
+                                    row.job_id,
+                                    JobState.RETRY,
+                                    stage="prefilter_ollama_defer",
+                                    next_retry_at=defer_until,
+                                    clear_lease=True,
+                                )
+                            return
+                        raise
                     row.archetype = pre.matched_archetype
+                    emb_attr = active_embedding_attr(self._settings)
+                    if pre.job_embedding and getattr(row, emb_attr) is None:
+                        setattr(row, emb_attr, list(pre.job_embedding))
                     if not pre.passed_floor:
                         await transition_job_state(
                             session,
@@ -461,7 +506,12 @@ class PipelineRunner:
                         job_spec=spec,
                         master_resume=self._master_resume,
                     )
-                    if tailor_res.final_state != JobState.TAILORED:
+                    if tailor_res.final_state not in (
+                        JobState.TAILORED,
+                        JobState.VERIFIED,
+                        JobState.AWAITING_APPROVAL,
+                        JobState.NO_CHANNEL,
+                    ):
                         row.lease_expires_at = None
                         row.lease_owner = None
                         return
@@ -476,12 +526,13 @@ class PipelineRunner:
                     row.pdf_path = str(out_pdf)
                     row.pdf_page_count = synth.page_count
 
-                    await transition_job_state(
-                        session,
-                        row.job_id,
-                        JobState.VERIFIED,
-                        stage="synthesis_verified",
-                    )
+                    if tailor_res.final_state == JobState.TAILORED:
+                        await transition_job_state(
+                            session,
+                            row.job_id,
+                            JobState.VERIFIED,
+                            stage="synthesis_verified",
+                        )
 
                     channel = row.channel or infer_submission_channel(
                         row.canonical_url, row.recipient_email
@@ -490,13 +541,17 @@ class PipelineRunner:
                     next_hitl = (
                         JobState.AWAITING_APPROVAL if channel is not None else JobState.NO_CHANNEL
                     )
-                    await transition_job_state(
-                        session,
-                        row.job_id,
-                        next_hitl,
-                        stage="hitl_ready",
-                        clear_lease=True,
-                    )
+                    if JobState(row.state) != next_hitl:
+                        await transition_job_state(
+                            session,
+                            row.job_id,
+                            next_hitl,
+                            stage="hitl_ready",
+                            clear_lease=True,
+                        )
+                    else:
+                        row.lease_expires_at = None
+                        row.lease_owner = None
                     if next_hitl == JobState.AWAITING_APPROVAL:
                         await self._notify_hitl_digest(session, row, next_hitl)
         except Exception as exc:
@@ -556,12 +611,30 @@ async def run_worker(
             JobState.VERIFIED,
         ],
         handler=runner.process_job,
-        lease_seconds=120,
+        lease_seconds=180,
         batch_size=5,
         fallback_poll_seconds=10.0,
     )
 
     try:
+        if isinstance(runner._embedder, LiteLLMEmbedder):
+            try:
+                async with sf() as bf_session, bf_session.begin():
+                    await backfill_active_embeddings(
+                        bf_session, embedder=runner._embedder, settings=cfg
+                    )
+            except Exception as bf_exc:
+                if not isinstance(bf_exc, BudgetExceededError) and not is_local_transport_error(
+                    bf_exc
+                ):
+                    raise
+                logger.warning(
+                    "startup_embedding_backfill_deferred",
+                    route_mode=cfg.LLM_ROUTE_MODE,
+                    error_type=type(bf_exc).__name__,
+                    stage="embedding_backfill",
+                )
+
         discovered = 0
         if not skip_discovery:
             discovered = await run_discovery_once(sf, settings=cfg, feeds_path=feeds_path)

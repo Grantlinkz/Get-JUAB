@@ -47,9 +47,13 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "postgresql+asyncpg://juab:juab_dev_password@localhost:5432/juab"
 
     # --- Local Workstation Ollama over Tailscale ---
+    LLM_ROUTE_MODE: Literal["local", "cloud"] = "cloud"
     OLLAMA_TAILSCALE_URL: str = "http://100.64.0.10:11434"
     OLLAMA_MODEL: str = "qwen2.5:14b"
     OLLAMA_TIMEOUT_SECONDS: float = Field(default=3.0, gt=0.0, le=30.0)
+    OLLAMA_TAILOR_TIMEOUT_SECONDS: float = Field(default=20.0, gt=0.0, le=120.0)
+    OLLAMA_EMBEDDING_MODEL: str = "ollama/nomic-embed-text"
+    OLLAMA_NLI_MODEL: str = ""
 
     # --- Cloud LLM & Embeddings (LiteLLM) ---
     OPENAI_API_KEY: str = ""
@@ -142,27 +146,62 @@ class Settings(BaseSettings):
                 "ADR-002 violation: TAILOR_MODEL and NLI_JUDGE_MODEL must belong to "
                 f"distinct model families (both resolved to '{tailor_family}')"
             )
+        ollama_family = extract_model_family(self.OLLAMA_MODEL)
+        ollama_nli = self.OLLAMA_NLI_MODEL.strip()
+        if ollama_nli:
+            ollama_nli_family = extract_model_family(ollama_nli)
+            if ollama_nli_family == ollama_family:
+                raise ValueError(
+                    "ADR-002 violation: OLLAMA_MODEL and OLLAMA_NLI_MODEL must belong to "
+                    f"distinct model families (both resolved to '{ollama_nli_family}')"
+                )
+            if ollama_nli_family == tailor_family:
+                raise ValueError(
+                    "ADR-002 violation: TAILOR_MODEL and OLLAMA_NLI_MODEL must belong to "
+                    f"distinct model families (both resolved to '{ollama_nli_family}')"
+                )
+        elif self.LLM_ROUTE_MODE == "local" and judge_family == ollama_family:
+            raise ValueError(
+                "ADR-002 violation: OLLAMA_MODEL and NLI_JUDGE_MODEL must belong to "
+                f"distinct model families in local mode (both resolved to '{judge_family}')"
+            )
         return self
+
+
+def _classify_base_model_family(model_name: str) -> str:
+    """Classify an unprefixed model name (with optional `:tag`) into its base family."""
+    base = model_name.strip().lower().split(":", 1)[0]
+    if base.startswith(("gpt-", "o1", "o3", "o4", "text-embedding-")):
+        return "openai"
+    if base.startswith("claude-"):
+        return "anthropic"
+    if base.startswith("gemini-"):
+        return "google"
+    if base.startswith("qwen"):
+        return "qwen"
+    if base.startswith("llama"):
+        return "meta"
+    if base.startswith(("mistral", "mixtral")):
+        return "mistral"
+    if base.startswith("gemma"):
+        return "google"
+    if base.startswith("deepseek"):
+        return "deepseek"
+    if base.startswith("phi"):
+        return "microsoft"
+    return base.split("-", 1)[0]
 
 
 def extract_model_family(model_id: str) -> str:
     """Extract normalized provider/model family from a LiteLLM model identifier."""
     cleaned = model_id.strip().lower()
     if "/" in cleaned:
-        provider, _ = cleaned.split("/", 1)
+        provider, rest = cleaned.split("/", 1)
         normalized = provider.strip()
+        if normalized == "ollama":
+            return _classify_base_model_family(rest)
         return "google" if normalized == "gemini" else normalized
-    if cleaned.startswith(("gpt-", "o1", "o3", "o4", "text-embedding-")):
-        return "openai"
-    if cleaned.startswith("claude-"):
-        return "anthropic"
-    if cleaned.startswith("gemini-"):
-        return "google"
-    if cleaned.startswith("qwen"):
-        return "ollama"
-    if cleaned.startswith("llama"):
-        return "meta"
-    return cleaned.split("-", 1)[0].split(":", 1)[0]
+    return _classify_base_model_family(cleaned)
 
 
 @lru_cache(maxsize=1)

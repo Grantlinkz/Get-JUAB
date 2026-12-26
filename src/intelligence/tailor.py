@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.core.budget import BudgetExceededError, BudgetGovernor
 from src.core.config import Settings, get_settings
 from src.core.db import JobRow, TailoringAuditRow
-from src.core.llm_router import LiteLLMRouter, estimate_cloud_cost_usd
+from src.core.llm_router import LiteLLMRouter, estimate_cloud_cost_usd, is_local_transport_error
 from src.core.logging import get_logger
 from src.core.metrics import NLI_GATEKEEPER_OUTCOMES_TOTAL
 from src.core.schemas.domain import (
@@ -125,9 +125,8 @@ class ResumeTailor:
             f"{wrapped_context}\n\n"
             f"IMMUTABLE_MASTER_BULLETS:\n{json.dumps(bullet_payload, ensure_ascii=False)}"
         )
-        result = await self._llm_router.call_cloud(
+        result = await self._llm_router.call_local_first(
             session,
-            model=self._settings.TAILOR_MODEL,
             messages=[
                 {"role": "system", "content": self._system_prompt},
                 {"role": "user", "content": user_content},
@@ -138,7 +137,8 @@ class ResumeTailor:
             temperature=0.0,
             max_tokens=2048,
             response_format={"type": "json_object"},
-            route="tailor_generator",
+            fallback_model=self._settings.TAILOR_MODEL,
+            timeout_seconds=self._settings.OLLAMA_TAILOR_TIMEOUT_SECONDS,
         )
         try:
             return _parse_tailor_response(result.content)
@@ -182,20 +182,29 @@ class ResumeTailor:
                 break
 
             try:
-                gen_estimate = self._safe_estimate_cost(
-                    model=self._settings.TAILOR_MODEL,
-                    messages=[
-                        {"role": "system", "content": self._system_prompt},
-                        {"role": "user", "content": wrapped_context},
-                    ],
-                    max_tokens=1536,
+                is_local_tailor = (
+                    self._settings.LLM_ROUTE_MODE == "local"
+                    or self._settings.TAILOR_MODEL.strip().lower().startswith("ollama/")
+                )
+                gen_estimate = (
+                    0.0
+                    if is_local_tailor
+                    else self._safe_estimate_cost(
+                        model=self._settings.TAILOR_MODEL,
+                        messages=[
+                            {"role": "system", "content": self._system_prompt},
+                            {"role": "user", "content": wrapped_context},
+                        ],
+                        max_tokens=1536,
+                    )
                 )
                 await self._budget.check_tailoring_app_cap(
                     session, job_spec.job_id, estimated_cost_usd=gen_estimate
                 )
-                await self._budget.check_cloud_call_allowed(
-                    session, estimated_cost_usd=gen_estimate
-                )
+                if not is_local_tailor:
+                    await self._budget.check_cloud_call_allowed(
+                        session, estimated_cost_usd=gen_estimate
+                    )
             except BudgetExceededError as exc:
                 if exc.scope == "per_app":
                     # Per-app cap reached (even before initial attempt) -> master fallback.
@@ -233,12 +242,25 @@ class ResumeTailor:
                 )
 
             try:
-                judge_estimate = self._safe_estimate_cost(
-                    model=self._settings.NLI_JUDGE_MODEL,
-                    messages=[
-                        {"role": "user", "content": json.dumps([c.claim_text for c in candidates])},
-                    ],
-                    max_tokens=1024,
+                effective_judge = (
+                    self._settings.OLLAMA_NLI_MODEL.strip()
+                    if self._settings.LLM_ROUTE_MODE == "local"
+                    and self._settings.OLLAMA_NLI_MODEL.strip()
+                    else self._settings.NLI_JUDGE_MODEL
+                )
+                judge_estimate = (
+                    0.0
+                    if effective_judge.strip().lower().startswith("ollama/")
+                    else self._safe_estimate_cost(
+                        model=effective_judge,
+                        messages=[
+                            {
+                                "role": "user",
+                                "content": json.dumps([c.claim_text for c in candidates]),
+                            },
+                        ],
+                        max_tokens=1024,
+                    )
                 )
                 await self._budget.check_tailoring_app_cap(
                     session, job_spec.job_id, estimated_cost_usd=judge_estimate
@@ -299,6 +321,38 @@ class ResumeTailor:
         ordered_audits = [final_audits[b.bullet_id] for b in bullets]
         total_cost = await self._budget.get_job_tailoring_spend(session, job_spec.job_id)
         return ordered_diffs, ordered_audits, fallback_ids, total_cost
+
+    @staticmethod
+    async def _defer_without_retry_burn(
+        session: AsyncSession,
+        *,
+        job_row: JobRow,
+        defer_until: datetime,
+        stage: str,
+    ) -> None:
+        if job_row.state == JobState.RETRY.value:
+            locked = (
+                (
+                    await session.execute(
+                        select(JobRow).where(JobRow.job_id == job_row.job_id).with_for_update()
+                    )
+                ).scalar_one()
+                if isinstance(session, AsyncSession)
+                else job_row
+            )
+            locked.next_retry_at = defer_until
+            locked.lease_owner = None
+            locked.lease_expires_at = None
+            locked.updated_at = datetime.now(UTC)
+            return
+        await transition_job_state(
+            session,
+            job_row.job_id,
+            JobState.RETRY,
+            stage=stage,
+            next_retry_at=defer_until,
+            clear_lease=True,
+        )
 
     @staticmethod
     def _safe_estimate_cost(
@@ -408,31 +462,12 @@ class ResumeTailor:
             if exc.scope in ("daily_hard", "monthly_hard"):
                 # Defer without incrementing retry_count toward FAILED.
                 defer_until = datetime.now(UTC) + timedelta(minutes=30)
-                if job_row.state == JobState.RETRY.value:
-                    locked = (
-                        (
-                            await session.execute(
-                                select(JobRow)
-                                .where(JobRow.job_id == job_row.job_id)
-                                .with_for_update()
-                            )
-                        ).scalar_one()
-                        if isinstance(session, AsyncSession)
-                        else job_row
-                    )
-                    locked.next_retry_at = defer_until
-                    locked.lease_owner = None
-                    locked.lease_expires_at = None
-                    locked.updated_at = datetime.now(UTC)
-                else:
-                    await transition_job_state(
-                        session,
-                        job_row.job_id,
-                        JobState.RETRY,
-                        stage="tailoring_budget_defer",
-                        next_retry_at=defer_until,
-                        clear_lease=True,
-                    )
+                await self._defer_without_retry_burn(
+                    session,
+                    job_row=job_row,
+                    defer_until=defer_until,
+                    stage="tailoring_budget_defer",
+                )
                 logger.warning(
                     "tailoring_deferred_budget_cap",
                     trace_id=job_spec.trace_id,
@@ -492,6 +527,30 @@ class ResumeTailor:
                 total_cost_usd=spend,
             )
         except Exception as exc:
+            if self._settings.LLM_ROUTE_MODE == "local" and is_local_transport_error(exc):
+                defer_until = datetime.now(UTC) + timedelta(minutes=5)
+                await self._defer_without_retry_burn(
+                    session,
+                    job_row=job_row,
+                    defer_until=defer_until,
+                    stage="tailoring_ollama_defer",
+                )
+                logger.warning(
+                    "tailoring_deferred_ollama_unavailable",
+                    trace_id=job_spec.trace_id,
+                    job_id=str(job_row.job_id),
+                    error_type=type(exc).__name__,
+                )
+                return TailoringResult(
+                    job_id=job_row.job_id,
+                    final_state=JobState.RETRY,
+                    diffs=(),
+                    audits=(),
+                    fallback_count=0,
+                    total_cost_usd=await self._budget.get_job_tailoring_spend(
+                        session, job_row.job_id
+                    ),
+                )
             logger.error(
                 "tailoring_transient_failure",
                 trace_id=job_spec.trace_id,

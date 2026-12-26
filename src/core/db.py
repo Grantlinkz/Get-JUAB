@@ -62,6 +62,9 @@ class JobRow(Base):
     normalized_role_title: Mapped[str] = mapped_column(String(255), nullable=False)
     raw_description_sanitized: Mapped[str] = mapped_column(Text, nullable=False)
     description_embedding: Mapped[list[float] | None] = mapped_column(Vector(1536), nullable=True)
+    description_embedding_768: Mapped[list[float] | None] = mapped_column(
+        Vector(768), nullable=True
+    )
     dedup_flag: Mapped[str] = mapped_column(String(32), nullable=False, default="none")
     state: Mapped[str] = mapped_column(
         String(32), nullable=False, default=JobState.DISCOVERED.value
@@ -121,6 +124,18 @@ class JobRow(Base):
             "normalized_role_title",
             "discovered_at",
         ),
+        Index(
+            "ix_jobs_description_embedding_hnsw",
+            "description_embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"description_embedding": "vector_cosine_ops"},
+        ),
+        Index(
+            "ix_jobs_description_embedding_768_hnsw",
+            "description_embedding_768",
+            postgresql_using="hnsw",
+            postgresql_ops={"description_embedding_768": "vector_cosine_ops"},
+        ),
     )
 
 
@@ -144,6 +159,9 @@ class AppliedLedgerRow(Base):
     )
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     description_embedding: Mapped[list[float] | None] = mapped_column(Vector(1536), nullable=True)
+    description_embedding_768: Mapped[list[float] | None] = mapped_column(
+        Vector(768), nullable=True
+    )
 
     __table_args__ = (
         CheckConstraint(
@@ -153,6 +171,18 @@ class AppliedLedgerRow(Base):
         Index("ix_applied_ledger_ats_req_id", "ats_req_id"),
         Index("ix_applied_ledger_employer_applied", "employer_entity", "applied_at"),
         Index("ix_applied_ledger_email_key", "email_company_title_key"),
+        Index(
+            "ix_applied_ledger_description_embedding_hnsw",
+            "description_embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"description_embedding": "vector_cosine_ops"},
+        ),
+        Index(
+            "ix_applied_ledger_description_embedding_768_hnsw",
+            "description_embedding_768",
+            postgresql_using="hnsw",
+            postgresql_ops={"description_embedding_768": "vector_cosine_ops"},
+        ),
     )
 
 

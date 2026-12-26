@@ -7,17 +7,20 @@ import math
 from bisect import bisect_left
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
 
 import httpx
 from pydantic import Field, ValidationError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.budget import BudgetExceededError
 from src.core.config import Settings, get_settings
-from src.core.llm_router import LiteLLMRouter
+from src.core.db import JobRow
+from src.core.llm_router import LiteLLMRouter, is_local_transport_error
 from src.core.logging import get_logger
 from src.core.metrics import GEO_GATE_OUTCOMES_TOTAL
 from src.core.schemas.domain import GeoEvaluation, JobState, StrictModel
@@ -369,9 +372,8 @@ class GeoGate:
 
         llm_cost_usd = 0.0
         try:
-            llm_res = await self._llm_router.call_cloud(
+            llm_res = await self._llm_router.call_local_first(
                 session,
-                model=self._settings.CLOUD_MINI_MODEL,
                 messages=messages,
                 stage="geo_eval",
                 job_id=job_id,
@@ -379,6 +381,8 @@ class GeoGate:
                 temperature=0.0,
                 max_tokens=512,
                 response_format={"type": "json_object"},
+                fallback_model=self._settings.CLOUD_MINI_MODEL,
+                timeout_seconds=self._settings.OLLAMA_TAILOR_TIMEOUT_SECONDS,
             )
             llm_cost_usd = llm_res.cost_usd
             parsed = _parse_geo_response(llm_res.content)
@@ -396,7 +400,46 @@ class GeoGate:
                 cost_usd=0.0,
                 deferred_for_budget=True,
             )
-        except (ValidationError, json.JSONDecodeError, httpx.HTTPError, TimeoutError) as exc:
+        except Exception as exc:
+            if self._settings.LLM_ROUTE_MODE == "local" and is_local_transport_error(exc):
+                logger.warning(
+                    "geo_eval_deferred_ollama_unavailable",
+                    trace_id=trace_id,
+                    job_id=str(job_id) if job_id else None,
+                    error_type=type(exc).__name__,
+                )
+                if persist and job_id is not None:
+                    defer_until = datetime.now(UTC) + timedelta(minutes=5)
+                    row = (
+                        await session.execute(
+                            select(JobRow).where(JobRow.job_id == job_id).with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if row is not None and row.state == JobState.RETRY.value:
+                        row.next_retry_at = defer_until
+                        row.lease_owner = None
+                        row.lease_expires_at = None
+                        row.updated_at = datetime.now(UTC)
+                    else:
+                        await transition_job_state(
+                            session,
+                            job_id=job_id,
+                            target_state=JobState.RETRY,
+                            stage="geo_eval_ollama_defer",
+                            next_retry_at=defer_until,
+                            clear_lease=True,
+                        )
+                return GeoGateResult(
+                    job_id=job_id,
+                    evaluation=None,
+                    target_state=JobState.RETRY,
+                    raw_confidence=0.0,
+                    cost_usd=llm_cost_usd,
+                )
+            if not isinstance(
+                exc, (ValidationError, json.JSONDecodeError, httpx.HTTPError, TimeoutError)
+            ) and not is_local_transport_error(exc):
+                raise
             logger.warning(
                 "geo_eval_transient_error",
                 trace_id=trace_id,

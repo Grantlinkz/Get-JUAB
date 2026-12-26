@@ -62,13 +62,13 @@ class LiteLLMEmbedder:
         job_id: UUID | None = None,
         trace_id: str | None = None,
     ) -> list[list[float]]:
-        """Compute embeddings via `LiteLLMRouter.embed_cloud`."""
+        """Compute embeddings via `LiteLLMRouter.embed_cloud` (respecting `LLM_ROUTE_MODE`)."""
         if session is None:
             raise ValueError("LiteLLMEmbedder requires an AsyncSession for BudgetGovernor tracking")
         return await self._router.embed_cloud(
             session,
             texts=texts,
-            model=self._settings.EMBEDDING_MODEL,
+            model=None,
             stage=self._stage,
             job_id=job_id,
             trace_id=trace_id,
@@ -119,6 +119,7 @@ class PrefilterResult:
     passed_floor: bool
     hitl_preapproval_eligible: bool
     archetype_scores: dict[str, float]
+    job_embedding: tuple[float, ...] = ()
 
 
 def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
@@ -166,7 +167,7 @@ class MultiArchetypePrefilter:
         self._config = archetypes_config or load_archetypes_config(archetypes_path)
         self._floor = self._settings.PREFILTER_ARCHETYPE_FLOOR
         self._hitl_gate = self._settings.HITL_PREAPPROVAL_GATE
-        self._archetype_vectors: dict[str, list[float]] | None = None
+        self._archetype_vectors_by_mode: dict[str, dict[str, list[float]]] = {}
 
     async def _ensure_archetype_vectors(
         self,
@@ -174,17 +175,20 @@ class MultiArchetypePrefilter:
         session: AsyncSession | None,
         trace_id: str | None,
     ) -> dict[str, list[float]]:
-        if self._archetype_vectors is not None:
-            return self._archetype_vectors
+        mode = self._settings.LLM_ROUTE_MODE
+        cached = self._archetype_vectors_by_mode.get(mode)
+        if cached is not None:
+            return cached
         texts = [format_archetype_text(a) for a in self._config.archetypes]
         vectors = await self._embedder.embed(texts, session=session, trace_id=trace_id)
         if len(vectors) != len(self._config.archetypes):
             raise ValueError("Archetype embedding count mismatch")
-        self._archetype_vectors = {
+        mode_vectors = {
             archetype.archetype_id: vec
             for archetype, vec in zip(self._config.archetypes, vectors, strict=True)
         }
-        return self._archetype_vectors
+        self._archetype_vectors_by_mode[mode] = mode_vectors
+        return mode_vectors
 
     async def score_job(
         self,
@@ -232,4 +236,5 @@ class MultiArchetypePrefilter:
             passed_floor=passed_floor,
             hitl_preapproval_eligible=hitl_preapproval_eligible,
             archetype_scores=scores,
+            job_embedding=tuple(job_vector),
         )
