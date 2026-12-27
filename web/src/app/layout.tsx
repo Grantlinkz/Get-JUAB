@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { CandidateTimezoneBadge } from "@/components/CandidateTimezoneBadge";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -39,9 +40,7 @@ export default function RootLayout({
                 </Link>
               </nav>
             </div>
-            <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
-              Tailscale HITL · UTC+1
-            </span>
+            <CandidateTimezoneBadge />
           </div>
         </header>
         <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">{children}</main>

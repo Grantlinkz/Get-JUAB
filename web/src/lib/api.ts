@@ -1,5 +1,6 @@
 import type {
   DeleteResumeResponse,
+  HealthResponse,
   JobSpec,
   LeadDiffResponse,
   LeadsListResponse,
@@ -199,4 +200,8 @@ export async function deleteResume(profileId: string): Promise<DeleteResumeRespo
   return requestJson<DeleteResumeResponse>(`/v1/resumes/${profileId}`, {
     method: "DELETE",
   });
+}
+
+export async function fetchHealth(): Promise<HealthResponse> {
+  return requestJson<HealthResponse>("/healthz");
 }

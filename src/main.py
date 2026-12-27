@@ -179,11 +179,14 @@ def create_app(
         )
 
     @app.get("/healthz", response_model=HealthResponse)
-    async def get_healthz() -> HealthResponse:
+    async def get_healthz(request: Request) -> HealthResponse:
+        settings: Settings = getattr(request.app.state, "settings", cfg)
         return HealthResponse(
             status="ok",
             service="juab-core",
             version="1.1.0",
+            candidate_country=settings.CANDIDATE_COUNTRY,
+            candidate_timezone=settings.CANDIDATE_TIMEZONE,
             timestamp=datetime.now(UTC),
         )
 

@@ -156,11 +156,26 @@ class ScreeningGuard:
         }
         if "desired_salary" in approved_canonicals:
             sal = sens.desired_salary_range
-            values["desired_salary"] = (
-                f"{sal.currency_preference} {sal.usd_annual_min}-{sal.usd_annual_max}"
-                if sal.currency_preference == "USD"
-                else f"{sal.ngn_annual_min}-{sal.ngn_annual_max} NGN"
-            )
+            if sal.currency_preference == "USD":
+                values["desired_salary"] = f"USD {sal.usd_annual_min}-{sal.usd_annual_max}"
+            elif (
+                sal.currency_preference == "NGN"
+                and sal.ngn_annual_min is not None
+                and sal.ngn_annual_max is not None
+            ):
+                values["desired_salary"] = f"{sal.ngn_annual_min}-{sal.ngn_annual_max} NGN"
+            elif (
+                sal.local_currency
+                and sal.local_annual_min is not None
+                and sal.local_annual_max is not None
+            ):
+                values["desired_salary"] = (
+                    f"{sal.local_currency} {sal.local_annual_min}-{sal.local_annual_max}"
+                )
+            else:
+                values["desired_salary"] = (
+                    f"{sal.currency_preference} {sal.usd_annual_min}-{sal.usd_annual_max}"
+                )
         if "visa_sponsorship_required" in approved_canonicals:
             values["visa_sponsorship_required"] = "Yes" if sens.visa_sponsorship_required else "No"
         if "notice_period_days" in approved_canonicals:

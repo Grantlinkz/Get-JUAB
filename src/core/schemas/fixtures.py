@@ -142,34 +142,51 @@ class ResumeProfileUpdate(StrictModel):
 
 
 class DesiredSalaryRange(StrictModel):
-    """FX-dated compensation band."""
+    """FX-dated compensation band (USD baseline with optional local-currency bounds)."""
 
     as_of_date: date
-    fx_rate_ngn_per_usd: float = Field(gt=0.0)
+    fx_rate_ngn_per_usd: float | None = Field(default=None, gt=0.0)
     usd_annual_min: int = Field(gt=0)
     usd_annual_max: int = Field(gt=0)
-    ngn_annual_min: int = Field(gt=0)
-    ngn_annual_max: int = Field(gt=0)
-    currency_preference: Literal["USD", "NGN", "EUR", "GBP"]
+    ngn_annual_min: int | None = Field(default=None, gt=0)
+    ngn_annual_max: int | None = Field(default=None, gt=0)
+    local_currency: str | None = Field(default=None, min_length=3, max_length=3)
+    local_annual_min: int | None = Field(default=None, gt=0)
+    local_annual_max: int | None = Field(default=None, gt=0)
+    currency_preference: str = Field(min_length=3, max_length=3)
 
     @model_validator(mode="after")
     def _validate_bounds(self) -> "DesiredSalaryRange":
         if self.usd_annual_min > self.usd_annual_max:
             raise ValueError("usd_annual_min must not exceed usd_annual_max")
-        if self.ngn_annual_min > self.ngn_annual_max:
-            raise ValueError("ngn_annual_min must not exceed ngn_annual_max")
-        expected_ngn_min = round(self.usd_annual_min * self.fx_rate_ngn_per_usd)
-        expected_ngn_max = round(self.usd_annual_max * self.fx_rate_ngn_per_usd)
-        if self.ngn_annual_min != expected_ngn_min:
+        if (self.ngn_annual_min is None) != (self.ngn_annual_max is None):
+            raise ValueError("ngn_annual_min and ngn_annual_max must both be set or both omitted")
+        if self.ngn_annual_min is not None and self.ngn_annual_max is not None:
+            if self.ngn_annual_min > self.ngn_annual_max:
+                raise ValueError("ngn_annual_min must not exceed ngn_annual_max")
+            if self.fx_rate_ngn_per_usd is not None:
+                expected_ngn_min = round(self.usd_annual_min * self.fx_rate_ngn_per_usd)
+                expected_ngn_max = round(self.usd_annual_max * self.fx_rate_ngn_per_usd)
+                if self.ngn_annual_min != expected_ngn_min:
+                    raise ValueError(
+                        f"ngn_annual_min ({self.ngn_annual_min}) must equal "
+                        f"round(usd_annual_min * fx_rate_ngn_per_usd) ({expected_ngn_min})"
+                    )
+                if self.ngn_annual_max != expected_ngn_max:
+                    raise ValueError(
+                        f"ngn_annual_max ({self.ngn_annual_max}) must equal "
+                        f"round(usd_annual_max * fx_rate_ngn_per_usd) ({expected_ngn_max})"
+                    )
+        if (self.local_annual_min is None) != (self.local_annual_max is None):
             raise ValueError(
-                f"ngn_annual_min ({self.ngn_annual_min}) must equal "
-                f"round(usd_annual_min * fx_rate_ngn_per_usd) ({expected_ngn_min})"
+                "local_annual_min and local_annual_max must both be set or both omitted"
             )
-        if self.ngn_annual_max != expected_ngn_max:
-            raise ValueError(
-                f"ngn_annual_max ({self.ngn_annual_max}) must equal "
-                f"round(usd_annual_max * fx_rate_ngn_per_usd) ({expected_ngn_max})"
-            )
+        if (
+            self.local_annual_min is not None
+            and self.local_annual_max is not None
+            and self.local_annual_min > self.local_annual_max
+        ):
+            raise ValueError("local_annual_min must not exceed local_annual_max")
         return self
 
 

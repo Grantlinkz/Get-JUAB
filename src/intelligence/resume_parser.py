@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import docx
 import pymupdf
@@ -266,9 +267,16 @@ def check_candidate_facts_consistency(
     except Exception:
         return warnings
 
-    if resume.profile.utc_offset_hours != 1:
+    tz_name = get_settings().CANDIDATE_TIMEZONE
+    try:
+        offset_delta = datetime.now(UTC).astimezone(ZoneInfo(tz_name)).utcoffset()
+        expected_offset_hours = round(offset_delta.total_seconds() / 3600) if offset_delta else 0
+    except ZoneInfoNotFoundError:
+        expected_offset_hours = 1
+    if resume.profile.utc_offset_hours != expected_offset_hours:
         warnings.append(
-            f"Parsed profile utc_offset_hours ({resume.profile.utc_offset_hours}) differs from UTC+1"
+            f"Parsed profile utc_offset_hours ({resume.profile.utc_offset_hours}) "
+            f"differs from {tz_name} (UTC{expected_offset_hours:+d})"
         )
     if (
         facts.low_stakes_autofill.full_name.strip().lower()

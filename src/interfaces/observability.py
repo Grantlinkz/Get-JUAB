@@ -129,4 +129,6 @@ async def get_observability_summary(request: Request) -> ObservabilitySummary:
             fallback_to_master_rate=round(fallback_to_master_rate, 4),
             median_dwell_seconds=round(median_dwell, 2) if median_dwell is not None else None,
             connector_health=connector_health,
+            candidate_country=settings.CANDIDATE_COUNTRY,
+            candidate_timezone=settings.CANDIDATE_TIMEZONE,
         )

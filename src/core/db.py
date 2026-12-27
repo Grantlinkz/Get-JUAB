@@ -412,14 +412,14 @@ class SerperCacheRow(Base):
 
 
 class TelegramInterruptLogRow(Base):
-    """Durable daily interrupt log keyed by Africa/Lagos (UTC+1) date for <= 12/day cap."""
+    """Durable daily interrupt log keyed by candidate local date for <= 12/day cap."""
 
     __tablename__ = "telegram_interrupt_log"
 
     interrupt_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), primary_key=True, default=uuid4
     )
-    lagos_date: Mapped[date] = mapped_column(Date, nullable=False)
+    local_date: Mapped[date] = mapped_column(Date, nullable=False)
     job_id: Mapped[UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("jobs.job_id", ondelete="SET NULL"), nullable=True
     )
@@ -434,7 +434,7 @@ class TelegramInterruptLogRow(Base):
             "priority IN ('high', 'digest')",
             name="ck_telegram_interrupt_priority",
         ),
-        Index("ix_telegram_interrupt_log_lagos_date", "lagos_date"),
+        Index("ix_telegram_interrupt_log_local_date", "local_date"),
     )
 
 

@@ -18,12 +18,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.budget import BudgetExceededError
+from src.core.candidate_profile import CandidateGeoProfile, resolve_candidate_geo_profile
 from src.core.config import Settings, get_settings
 from src.core.db import JobRow
 from src.core.llm_router import LiteLLMRouter, is_local_transport_error
 from src.core.logging import get_logger
 from src.core.metrics import GEO_GATE_OUTCOMES_TOTAL
 from src.core.schemas.domain import GeoEvaluation, JobState, StrictModel
+from src.core.schemas.fixtures import CandidateFacts
 from src.intelligence.sanitizer import wrap_untrusted_context
 from src.queue.state_machine import retry_or_fail_job, transition_job_state
 
@@ -315,6 +317,22 @@ def _parse_geo_response(raw_json: str) -> _RawGeoResponse:
     return _RawGeoResponse.model_validate(json.loads(cleaned))
 
 
+def _render_geo_prompt(template: str, profile: CandidateGeoProfile) -> str:
+    """Render `geo_eval_v1.txt` placeholders safely without breaking literal JSON braces."""
+    replacements = {
+        "{candidate_country}": profile.country,
+        "{candidate_timezone}": profile.timezone,
+        "{candidate_working_hours}": profile.working_hours,
+        "{min_overlap_hours}": f"{profile.min_overlap_hours:.1f}",
+        "{work_authorization_summary}": profile.format_work_authorization_summary(),
+        "{preferred_regions}": profile.format_preferred_regions(),
+    }
+    rendered = template
+    for token, value in replacements.items():
+        rendered = rendered.replace(token, value)
+    return rendered
+
+
 class GeoGate:
     """Calibrated GeoEvaluation gate routing leads to GEO_APPROVED, GEO_REVIEW, or GEO_REJECTED."""
 
@@ -323,19 +341,51 @@ class GeoGate:
         *,
         llm_router: LiteLLMRouter | None = None,
         calibrator: IsotonicCalibrator | None = None,
+        calibrator_is_custom: bool = False,
         settings: Settings | None = None,
         prompt_path: Path | None = None,
+        candidate_facts: CandidateFacts | None = None,
+        facts_path: Path | None = None,
     ) -> None:
         self._settings = settings or get_settings()
         self._llm_router = llm_router or LiteLLMRouter(settings=self._settings)
-        self._calibrator = calibrator
+        is_default_ng = (
+            self._settings.CANDIDATE_TIMEZONE == "Africa/Lagos"
+            and self._settings.CANDIDATE_COUNTRY == "NG"
+        )
+        if calibrator is not None and not is_default_ng and not calibrator_is_custom:
+            logger.warning(
+                "geo_calibrator_bypassed_for_non_default_region",
+                candidate_country=self._settings.CANDIDATE_COUNTRY,
+                candidate_timezone=self._settings.CANDIDATE_TIMEZONE,
+                stage="geo_gate",
+            )
+            self._calibrator: IsotonicCalibrator | None = None
+        else:
+            self._calibrator = calibrator
+        self._profile = resolve_candidate_geo_profile(
+            self._settings,
+            candidate_facts,
+            facts_path=facts_path,
+        )
         path = prompt_path or _DEFAULT_GEO_PROMPT_PATH
-        self._system_prompt = path.read_text(encoding="utf-8")
+        self._system_prompt = _render_geo_prompt(path.read_text(encoding="utf-8"), self._profile)
+
+    @property
+    def system_prompt(self) -> str:
+        """Return the rendered Geo-Gate system prompt."""
+        return self._system_prompt
 
     def route_evaluation(self, evaluation: GeoEvaluation) -> JobState:
         """Route a `GeoEvaluation` deterministically to `GEO_APPROVED`, `GEO_REVIEW`, or `GEO_REJECTED`."""
         min_conf = self._settings.GEO_MIN_CONFIDENCE
-        min_overlap = self._settings.GEO_MIN_UTC1_OVERLAP_HOURS
+        is_default_ng = (
+            self._settings.CANDIDATE_TIMEZONE == "Africa/Lagos"
+            and self._settings.CANDIDATE_COUNTRY == "NG"
+        )
+        if evaluation.confidence_method == "raw_cloud_v1" and not is_default_ng:
+            min_conf = max(min_conf, 0.90)
+        min_overlap = self._settings.GEO_MIN_TIMEZONE_OVERLAP_HOURS
 
         if (
             evaluation.authorization_verdict == "AMBIGUOUS"

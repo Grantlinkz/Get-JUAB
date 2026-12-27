@@ -199,7 +199,7 @@ export default function LeadDetailPage() {
               <span className="font-semibold text-white">{geo_evaluation.authorization_verdict}</span>
             </div>
             <div>
-              UTC+1 Overlap:{" "}
+              Timezone Overlap:{" "}
               <span className="font-semibold text-white">
                 {geo_evaluation.timezone_overlap_hours.toFixed(1)}h
               </span>

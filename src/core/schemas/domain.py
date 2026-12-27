@@ -62,7 +62,7 @@ class JobSpec(StrictModel):
 
 
 class GeoEvaluation(StrictModel):
-    """Calibrated geographical and UTC+1 timezone eligibility verdict."""
+    """Calibrated geographical and candidate-timezone eligibility verdict."""
 
     eligible: bool
     authorization_verdict: Literal["ELIGIBLE", "INELIGIBLE", "AMBIGUOUS"]
@@ -171,3 +171,5 @@ class ObservabilitySummary(StrictModel):
     fallback_to_master_rate: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
     median_dwell_seconds: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     connector_health: dict[str, dict[str, Annotated[float, Field(allow_inf_nan=False)] | int]]
+    candidate_country: str = "NG"
+    candidate_timezone: str = "Africa/Lagos"

@@ -343,11 +343,20 @@ async def run_discovery_once(
         specs.extend(fetched)
 
     render_client = AtsRpcClient(settings=cfg) if cfg.PLAYWRIGHT_RPC_URL.strip() else None
+    enabled_boards = {b.strip().lower() for b in cfg.ENABLED_NICHE_BOARDS}
     if feeds.tier_a.boards:
         board_crawler = PoliteBoardCrawler(render_client=render_client)
         for board_name in feeds.tier_a.boards:
             if len(specs) >= feeds.max_jobs_per_run * 3:
                 break
+            if board_name.strip().lower() not in enabled_boards:
+                logger.info(
+                    "tier_a_board_disabled_by_config",
+                    board=board_name,
+                    trace_id=trace_id,
+                    stage="ingestion_discovery",
+                )
+                continue
             if board_name not in board_crawler.BOARD_URLS:
                 logger.warning(
                     "unknown_tier_a_board_skipped",
@@ -446,7 +455,11 @@ class PipelineRunner:
             self._embedder = embedder
             self._prefilter = MultiArchetypePrefilter(embedder=embedder, settings=self._settings)
         self._profile_router = profile_router or ResumeProfileRouter(settings=self._settings)
-        self._geo_gate = geo_gate or GeoGate(llm_router=self._router, settings=self._settings)
+        self._geo_gate = geo_gate or GeoGate(
+            llm_router=self._router,
+            settings=self._settings,
+            candidate_facts=self._candidate_facts,
+        )
         self._tailor = tailor or ResumeTailor(
             llm_router=self._router, budget_governor=self._budget, settings=self._settings
         )

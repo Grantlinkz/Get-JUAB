@@ -191,6 +191,15 @@ export interface DeleteResumeResponse {
   action: "archived" | "deleted";
 }
 
+export interface HealthResponse {
+  status: "ok";
+  service: string;
+  version: string;
+  candidate_country: string;
+  candidate_timezone: string;
+  timestamp: string;
+}
+
 export interface ObservabilitySummary {
   funnel_counts: Record<string, number>;
   monthly_spend_usd: number;
@@ -201,4 +210,6 @@ export interface ObservabilitySummary {
   fallback_to_master_rate: number;
   median_dwell_seconds: number | null;
   connector_health: Record<string, Record<string, number>>;
+  candidate_country?: string;
+  candidate_timezone?: string;
 }

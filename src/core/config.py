@@ -1,12 +1,16 @@
 """12-Factor environment configuration for Get JUAB (get-juab v1.1)."""
 
+import json
+import re
 from functools import lru_cache
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     DotEnvSettingsSource,
+    NoDecode,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
 )
@@ -71,8 +75,17 @@ class Settings(BaseSettings):
     BUDGET_DAILY_HARD_USD: float = Field(default=1.60, gt=0.0, allow_inf_nan=False)
     TAILORING_COST_CAP_PER_APP_USD: float = Field(default=0.10, gt=0.0, le=0.50)
 
+    # --- Global Candidate Profile & Regional Connectors ---
+    CANDIDATE_COUNTRY: str = Field(default="NG", min_length=2, max_length=2)
+    CANDIDATE_TIMEZONE: str = Field(default="Africa/Lagos")
+    CANDIDATE_WORKING_HOURS: str = Field(default="09:00-18:00")
+    ENABLED_NICHE_BOARDS: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=("trulyremotework", "trulyremote", "myjobmag", "jobberman")
+    )
+
     # --- Calibrated Gate Thresholds ---
     GEO_MIN_CONFIDENCE: float = Field(default=0.85, ge=0.0, le=1.0)
+    GEO_MIN_TIMEZONE_OVERLAP_HOURS: float = Field(default=3.0, ge=0.0, le=24.0)
     GEO_MIN_UTC1_OVERLAP_HOURS: float = Field(default=3.0, ge=0.0, le=24.0)
     PREFILTER_ARCHETYPE_FLOOR: float = Field(default=0.55, ge=0.0, le=1.0)
     HITL_PREAPPROVAL_GATE: float = Field(default=0.72, ge=0.0, le=1.0)
@@ -136,6 +149,66 @@ class Settings(BaseSettings):
                 env_parse_enums=dotenv_settings.env_parse_enums,
             )
         return (init_settings, env_settings, strict_dotenv, file_secret_settings)
+
+    @field_validator("CANDIDATE_COUNTRY")
+    @classmethod
+    def _validate_candidate_country(cls, value: str) -> str:
+        normalized = value.strip().upper()
+        if not re.fullmatch(r"[A-Z]{2}", normalized):
+            raise ValueError("CANDIDATE_COUNTRY must be a 2-letter ISO 3166-1 alpha-2 code")
+        return normalized
+
+    @field_validator("CANDIDATE_TIMEZONE")
+    @classmethod
+    def _validate_candidate_timezone(cls, value: str) -> str:
+        cleaned = value.strip()
+        try:
+            ZoneInfo(cleaned)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"Invalid IANA timezone for CANDIDATE_TIMEZONE: {cleaned!r}") from exc
+        return cleaned
+
+    @field_validator("CANDIDATE_WORKING_HOURS")
+    @classmethod
+    def _validate_candidate_working_hours(cls, value: str) -> str:
+        cleaned = value.strip()
+        match = re.fullmatch(r"(\d{2}):(\d{2})-(\d{2}):(\d{2})", cleaned)
+        if not match:
+            raise ValueError("CANDIDATE_WORKING_HOURS must match HH:MM-HH:MM (e.g. 09:00-18:00)")
+        sh, sm, eh, em = (int(g) for g in match.groups())
+        if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59):
+            raise ValueError("CANDIDATE_WORKING_HOURS contains out-of-range hour or minute")
+        if (sh * 60 + sm) >= (eh * 60 + em):
+            raise ValueError("CANDIDATE_WORKING_HOURS start must precede end")
+        return cleaned
+
+    @field_validator("ENABLED_NICHE_BOARDS", mode="before")
+    @classmethod
+    def _normalize_enabled_niche_boards(cls, value: Any) -> tuple[str, ...]:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return ()
+            if stripped.startswith("["):
+                parsed = json.loads(stripped)
+                if not isinstance(parsed, list):
+                    raise ValueError("ENABLED_NICHE_BOARDS JSON value must be a list")
+                return tuple(str(item).strip().lower() for item in parsed if str(item).strip())
+            return tuple(part.strip().lower() for part in stripped.split(",") if part.strip())
+        if isinstance(value, (list, tuple, set)):
+            return tuple(str(item).strip().lower() for item in value if str(item).strip())
+        raise ValueError("ENABLED_NICHE_BOARDS must be a comma-separated string or list")
+
+    @model_validator(mode="after")
+    def _sync_timezone_overlap_alias(self) -> "Settings":
+        if (
+            "GEO_MIN_UTC1_OVERLAP_HOURS" in self.model_fields_set
+            and "GEO_MIN_TIMEZONE_OVERLAP_HOURS" not in self.model_fields_set
+        ):
+            self.GEO_MIN_TIMEZONE_OVERLAP_HOURS = self.GEO_MIN_UTC1_OVERLAP_HOURS
+        else:
+            self.GEO_MIN_UTC1_OVERLAP_HOURS = self.GEO_MIN_TIMEZONE_OVERLAP_HOURS
+        return self
 
     @model_validator(mode="after")
     def _validate_budget_caps(self) -> "Settings":
