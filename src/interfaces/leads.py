@@ -277,7 +277,7 @@ async def list_leads(
             filters.append(JobRow.archetype == archetype.strip())
 
         count_stmt = select(func.count()).select_from(JobRow).where(*filters)
-        total = int((await session.execute(count_stmt)).scalar_one())
+        total = (await session.execute(count_stmt)).scalar_one()
 
         items_stmt = (
             select(JobRow)
