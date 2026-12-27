@@ -246,9 +246,9 @@ async def _rerender_pdf_for_job(
 
     resolved_artifacts = artifacts_dir.resolve()
     resolved_output = output_path.resolve()
-    should_store_relative = (
-        bool(job.pdf_path) and not Path(job.pdf_path).is_absolute()
-    ) or (not job.pdf_path and not artifacts_dir.is_absolute())
+    should_store_relative = (bool(job.pdf_path) and not Path(job.pdf_path).is_absolute()) or (
+        not job.pdf_path and not artifacts_dir.is_absolute()
+    )
     if should_store_relative and resolved_output.is_relative_to(resolved_artifacts):
         job.pdf_path = resolved_output.relative_to(resolved_artifacts).as_posix()
     else:
