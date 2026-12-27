@@ -25,6 +25,7 @@ This roadmap tracks the milestones detailed in `tasks/Get JUAB Implementation Pl
 - **ADR-005: Deterministic `SUBMIT_UNKNOWN` & Transactional Outbox Safety**: Prioritizes zero unflagged duplicates over silent retries—interrupted Playwright RPCs route to `SUBMIT_UNKNOWN`, and email retries check IMAP for deterministic `Message-ID` first.
 - **ADR-006: Continuous PostgreSQL WAL Archiving (PITR) over Daily `pg_dump`**: Eliminates the 24-hour RPO duplicate-application risk on restore.
 - **ADR-007: Authenticated Wellfound & Indeed Playbooks via Local `storage_state` Refresh (Post-v1.1)**: Authenticates `wellfound.com` and `indeed.com` via locally refreshed Playwright `storage_state` mounted read-only into `juab-playwright` (`/app/sessions`), avoiding `xvfb`/`novnc` RAM bloat and plaintext credentials, with explicit acceptance of ToS/account-lock risk mitigated by `AUTO_SUBMIT=False`, `≤ 12/day` HITL caps, and a per-platform circuit breaker.
+- **ADR-008: Niche Board Playbooks (`trulyremotework`, `trulyremote`, `myjobmag`, `jobberman`) (Post-v1.1)**: Extends `AtsPlatform`, `_AGGREGATOR_HOSTS`, `PoliteBoardCrawler` detail/off-site resolution, and `juab-playwright` with dedicated playbooks for `trulyremotework.com`, `trulyremote.co`, `myjobmag.com` (authenticated `storage_state`), and `jobberman.com` (multi-step authenticated `storage_state`), routing off-site redirects/`mailto:` targets to `NO_CHANNEL` and wiring `seed/candidate_facts.json` into `PipelineRunner.process_job()`.
 
 ---
 
