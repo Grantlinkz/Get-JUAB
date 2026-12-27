@@ -137,6 +137,9 @@ async def test_geo_gate_evaluate_job_handles_budget_exceeded() -> None:
         async def call_cloud(self, *args: object, **kwargs: object) -> object:
             raise BudgetExceededError(scope="daily_hard", spent_usd=1.60, limit_usd=1.60)
 
+        async def call_local_first(self, *args: object, **kwargs: object) -> object:
+            raise BudgetExceededError(scope="daily_hard", spent_usd=1.60, limit_usd=1.60)
+
     class _DummySession:
         pass
 

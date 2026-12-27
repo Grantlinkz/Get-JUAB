@@ -301,6 +301,22 @@ class FakePlaywrightElement:
         self._node.files = [files] if isinstance(files, str) else list(files)
 
     async def click(self) -> None:
+        if self._page is not None:
+            attrs = self._node.attrs
+            is_continue = (
+                attrs.get("data-indeed-next") == "true"
+                or attrs.get("data-testid") == "continue-button"
+                or "ia-continuebutton" in attrs.get("class", "").lower()
+                or "continue" in (self._node.inner_text or "").lower()
+            )
+            if is_continue:
+                self._page.continue_clicks += 1
+            elif (
+                attrs.get("type") == "submit"
+                or attrs.get("data-indeed-submit") == "true"
+                or attrs.get("data-wellfound-submit") == "true"
+            ):
+                self._page.final_submit_clicks += 1
         next_url = self._node.attrs.get("data-next-url")
         if next_url and self._page is not None:
             await self._page.goto(next_url)
@@ -343,6 +359,8 @@ class FakePlaywrightPage:
         self.url = ""
         self._html = ""
         self._elements: list[_DomInput] = []
+        self.continue_clicks = 0
+        self.final_submit_clicks = 0
 
     async def goto(self, url: str, **_kwargs: Any) -> _FakeHttpResponse:
         if self._context.route_handler is not None:

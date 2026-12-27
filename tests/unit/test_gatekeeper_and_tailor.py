@@ -155,6 +155,7 @@ async def test_tailor_retries_twice_then_falls_back_to_master_and_routes_channel
             duration_ms=10.0,
         )
 
+    router.call_local_first = AsyncMock(side_effect=fake_gen_or_judge)
     router.call_cloud = AsyncMock(side_effect=fake_gen_or_judge)
     gk = DualGatekeeper(llm_router=router, settings=settings)
     tailor = ResumeTailor(

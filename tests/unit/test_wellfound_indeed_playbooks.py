@@ -116,8 +116,17 @@ async def test_missing_storage_state_returns_captcha_paused_and_bot_blocked(
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
     ctx = _MappedFakeContext(mock_ats.base_url)
+    created_pages: list[_MappedFakePage] = []
 
     async def _factory() -> _MappedFakeContext:
+        orig_new_page = ctx.new_page
+
+        async def _tracked_new_page() -> _MappedFakePage:
+            page = await orig_new_page()
+            created_pages.append(page)
+            return page
+
+        ctx.new_page = _tracked_new_page  # type: ignore[method-assign]
         return ctx
 
     app = create_playwright_app(
@@ -169,8 +178,17 @@ async def test_wellfound_and_indeed_playbooks_ready_to_submit_with_auto_submit_f
     (sessions_dir / f"{platform}_state.json").write_text('{"cookies": []}', encoding="utf-8")
 
     ctx = _MappedFakeContext(mock_ats.base_url)
+    created_pages: list[_MappedFakePage] = []
 
     async def _factory() -> _MappedFakeContext:
+        orig_new_page = ctx.new_page
+
+        async def _tracked_new_page() -> _MappedFakePage:
+            page = await orig_new_page()
+            created_pages.append(page)
+            return page
+
+        ctx.new_page = _tracked_new_page  # type: ignore[method-assign]
         return ctx
 
     app = create_playwright_app(
@@ -201,6 +219,7 @@ async def test_wellfound_and_indeed_playbooks_ready_to_submit_with_auto_submit_f
     body = resp.json()
     assert body["status"] == "READY_TO_SUBMIT"
     assert body["handoff_url"] is not None
+    assert created_pages and created_pages[-1].final_submit_clicks == 0
 
 
 @pytest.mark.asyncio
@@ -218,8 +237,17 @@ async def test_wellfound_missing_intro_note_and_indeed_external_redirect(
     (sessions_dir / "indeed_state.json").write_text('{"cookies": []}', encoding="utf-8")
 
     ctx = _MappedFakeContext(mock_ats.base_url)
+    created_pages: list[_MappedFakePage] = []
 
     async def _factory() -> _MappedFakeContext:
+        orig_new_page = ctx.new_page
+
+        async def _tracked_new_page() -> _MappedFakePage:
+            page = await orig_new_page()
+            created_pages.append(page)
+            return page
+
+        ctx.new_page = _tracked_new_page  # type: ignore[method-assign]
         return ctx
 
     app = create_playwright_app(
