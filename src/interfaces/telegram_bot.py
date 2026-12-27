@@ -49,6 +49,7 @@ class TelegramLeadSummary:
     role_title: str
     company_name: str
     state: JobState
+    matched_profile_id: UUID | None = None
     matched_profile_name: str | None = None
     matched_keywords: tuple[str, ...] = ()
 
@@ -91,11 +92,12 @@ def format_high_priority_alert(lead: TelegramLeadSummary, web_base_url: str) -> 
     base = web_base_url.rstrip("/")
     role = _sanitize_label(lead.role_title)
     company = _sanitize_label(lead.company_name)
-    profile_line = (
-        f"\nProfile: {_sanitize_label(lead.matched_profile_name)}"
-        if lead.matched_profile_name
-        else ""
-    )
+    if lead.matched_profile_id is not None:
+        profile_line = f"\nProfile ID: {lead.matched_profile_id}"
+    elif lead.matched_profile_name:
+        profile_line = "\nProfile: matched"
+    else:
+        profile_line = ""
     kw_line = (
         f"\nKeywords: {', '.join(_sanitize_label(k) for k in lead.matched_keywords[:5])}"
         if lead.matched_keywords
@@ -118,8 +120,10 @@ def format_digest_summary(leads: Sequence[TelegramLeadSummary], web_base_url: st
         role = _sanitize_label(lead.role_title)
         company = _sanitize_label(lead.company_name)
         suffix = ""
-        if lead.matched_profile_name:
-            suffix += f" [Profile: {_sanitize_label(lead.matched_profile_name)}]"
+        if lead.matched_profile_id is not None:
+            suffix += f" [Profile ID: {lead.matched_profile_id}]"
+        elif lead.matched_profile_name:
+            suffix += " [Profile: matched]"
         if lead.matched_keywords:
             kws = ", ".join(_sanitize_label(k) for k in lead.matched_keywords[:4])
             suffix += f" [KW: {kws}]"

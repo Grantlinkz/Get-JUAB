@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -129,7 +130,10 @@ def extract_employer_entity(company_name: str, canonical_url: str) -> str:
             return ".".join(parts[-2:])
 
     fallback = _normalize_company_name(company_name)
-    return fallback or "unknown"
+    if fallback:
+        return fallback
+    digest = hashlib.sha256(canonicalize_url(canonical_url).encode("utf-8")).hexdigest()[:12]
+    return f"unknown-{digest}"
 
 
 def infer_ats_platform(canonical_url: str) -> AtsPlatform | None:

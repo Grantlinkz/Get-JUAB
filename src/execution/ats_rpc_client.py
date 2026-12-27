@@ -48,9 +48,12 @@ class AtsPlatformCircuitBreaker:
         self._cooldown_seconds = max(0.0, cooldown_seconds)
         self._consecutive_blocks: dict[str, int] = {}
         self._tripped_at: dict[str, float] = {}
+        self._probe_in_progress: set[str] = set()
 
     def is_tripped(self, platform: AtsPlatform) -> bool:
         """Return True if execution for `platform` is currently paused."""
+        if platform in self._probe_in_progress:
+            return True
         tripped_ts = self._tripped_at.get(platform)
         if tripped_ts is None:
             return False
@@ -58,11 +61,20 @@ class AtsPlatformCircuitBreaker:
             self._cooldown_seconds > 0.0
             and (time.monotonic() - tripped_ts) >= self._cooldown_seconds
         ):
-            # Allow a single controlled recovery probe after cooldown expires.
+            # Allow only the first caller after cooldown to dispatch a single recovery probe.
             self._tripped_at.pop(platform, None)
             self._consecutive_blocks[platform] = max(0, self._threshold - 1)
+            self._probe_in_progress.add(platform)
             return False
         return True
+
+    def is_probe_in_progress(self, platform: AtsPlatform) -> bool:
+        """Return True if a post-cooldown recovery probe is currently in flight."""
+        return platform in self._probe_in_progress
+
+    def release_probe(self, platform: AtsPlatform) -> None:
+        """Clear in-flight probe state if a probe is cancelled or fails before outcome recording."""
+        self._probe_in_progress.discard(platform)
 
     def consecutive_blocks(self, platform: AtsPlatform) -> int:
         """Return current consecutive block count for `platform`."""
@@ -72,9 +84,11 @@ class AtsPlatformCircuitBreaker:
         """Manually reset the circuit breaker for `platform` after session refresh."""
         self._consecutive_blocks.pop(platform, None)
         self._tripped_at.pop(platform, None)
+        self._probe_in_progress.discard(platform)
 
     def record_outcome(self, platform: AtsPlatform, rpc_status: str) -> bool:
         """Record an RPC outcome; return True if this outcome newly tripped the breaker."""
+        self._probe_in_progress.discard(platform)
         if rpc_status in _BREAKER_TRIGGER_STATUSES:
             count = self._consecutive_blocks.get(platform, 0) + 1
             self._consecutive_blocks[platform] = count
@@ -327,233 +341,241 @@ class AtsRpcClient:
                 )
 
         # 1. Commit SUBMITTING + lease BEFORE external RPC dispatch (crash-recoverability invariant).
-        async with session_factory() as session, session.begin():
-            job = (
-                await session.execute(
-                    select(JobRow).where(JobRow.job_id == job_id).with_for_update()
-                )
-            ).scalar_one_or_none()
-            if job is None:
-                raise ValueError(f"Job {job_id} not found")
-            if job.state == JobState.SUBMITTING.value:
-                raise ValueError(
-                    f"Job {job_id} already has an active or unreconciled SUBMITTING attempt"
-                )
-            if getattr(job, "approved_at", None) is None:
-                raise ValueError(f"Job {job_id} has no committed operator approval")
-            if getattr(job, "channel", None) != "playwright_ats":
-                raise ValueError(
-                    f"Job {job_id} channel {getattr(job, 'channel', None)!r} is not authorized for playwright_ats"
-                )
-            if job.state not in {
-                JobState.VERIFIED.value,
-                JobState.RETRY.value,
-                JobState.CAPTCHA_PAUSED.value,
-            }:
-                raise ValueError(
-                    f"Job {job_id} state {job.state!r} is not authorized for ATS submission"
-                )
-            if str(target_url) != str(job.canonical_url):
-                raise ValueError(f"Job {job_id} target_url does not match committed canonical_url")
-            committed_pdf = getattr(job, "pdf_path", None)
-            if not isinstance(committed_pdf, str) or not committed_pdf.strip():
-                raise ValueError(f"Job {job_id} has no committed pdf_path")
-            if pdf_path != committed_pdf:
-                raise ValueError(f"Job {job_id} pdf_path does not match committed pdf_path")
-            if not bool(getattr(job, "approve_sensitive_fields", False)):
-                approved_list = []
-            override = getattr(job, "screening_answers_override", None)
-            if isinstance(override, Mapping):
-                # Per-job override takes precedence over base facts answers.
-                for key, val in override.items():
-                    effective_answers[str(key)] = str(val)
-            if auto_submit:
-                unapproved = [
-                    key
-                    for key in effective_answers
-                    if is_sensitive_field(key)
-                    and not is_sensitive_field_approved(key, approved_list)
-                ]
-                if unapproved:
-                    raise ValueError(
-                        "Unapproved sensitive screening answers cannot be auto-submitted: "
-                        + ", ".join(sorted(unapproved))
-                    )
-            now = datetime.now(UTC)
-            lease_expires = now + timedelta(seconds=max(60, int(self._timeout) + 30))
-            job.lease_owner = attempt_lease_owner
-            job.lease_expires_at = lease_expires
-            await transition_job_state(
-                session,
-                job_id,
-                JobState.SUBMITTING,
-                stage="ats_rpc_pre_dispatch",
-                clear_lease=False,
-                channel="playwright_ats",
-            )
-
-        # 2. Dispatch RPC; route any interruption/timeout/transport error to SUBMIT_UNKNOWN.
+        outcome_recorded = False
         try:
-            resp = await self._post_json(
-                "/rpc/submit",
-                {
-                    "job_id": str(job_id),
-                    "ats_platform": ats_platform,
-                    "target_url": target_url,
-                    "pdf_path": pdf_path,
-                    "screening_answers": effective_answers,
-                    "auto_submit": auto_submit,
-                    "approved_sensitive_fields": approved_list,
-                },
-            )
-            resp.raise_for_status()
-            rpc_result = PlaywrightSubmitRpcResponse.model_validate(resp.json())
-        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
-            return await self._mark_submit_unknown(
-                session_factory,
-                job_id=job_id,
-                reason=type(exc).__name__,
-                attempt_lease_owner=attempt_lease_owner,
-            )
-        except asyncio.CancelledError:
-            await self._mark_submit_unknown(
-                session_factory,
-                job_id=job_id,
-                reason="CancelledError",
-                attempt_lease_owner=attempt_lease_owner,
-            )
-            raise
-
-        # 3. Map RPC status -> JobState in PostgreSQL.
-        ledger_written = False
-        async with session_factory() as session, session.begin():
-            job = (
-                await session.execute(
-                    select(JobRow).where(JobRow.job_id == job_id).with_for_update()
+            async with session_factory() as session, session.begin():
+                job = (
+                    await session.execute(
+                        select(JobRow).where(JobRow.job_id == job_id).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if job is None:
+                    raise ValueError(f"Job {job_id} not found")
+                if job.state == JobState.SUBMITTING.value:
+                    raise ValueError(
+                        f"Job {job_id} already has an active or unreconciled SUBMITTING attempt"
+                    )
+                if getattr(job, "approved_at", None) is None:
+                    raise ValueError(f"Job {job_id} has no committed operator approval")
+                if getattr(job, "channel", None) != "playwright_ats":
+                    raise ValueError(
+                        f"Job {job_id} channel {getattr(job, 'channel', None)!r} is not authorized for playwright_ats"
+                    )
+                if job.state not in {
+                    JobState.VERIFIED.value,
+                    JobState.RETRY.value,
+                    JobState.CAPTCHA_PAUSED.value,
+                }:
+                    raise ValueError(
+                        f"Job {job_id} state {job.state!r} is not authorized for ATS submission"
+                    )
+                if str(target_url) != str(job.canonical_url):
+                    raise ValueError(
+                        f"Job {job_id} target_url does not match committed canonical_url"
+                    )
+                committed_pdf = getattr(job, "pdf_path", None)
+                if not isinstance(committed_pdf, str) or not committed_pdf.strip():
+                    raise ValueError(f"Job {job_id} has no committed pdf_path")
+                if pdf_path != committed_pdf:
+                    raise ValueError(f"Job {job_id} pdf_path does not match committed pdf_path")
+                if not bool(getattr(job, "approve_sensitive_fields", False)):
+                    approved_list = []
+                override = getattr(job, "screening_answers_override", None)
+                if isinstance(override, Mapping):
+                    # Per-job override takes precedence over base facts answers.
+                    for key, val in override.items():
+                        effective_answers[str(key)] = str(val)
+                if auto_submit:
+                    unapproved = [
+                        key
+                        for key in effective_answers
+                        if is_sensitive_field(key)
+                        and not is_sensitive_field_approved(key, approved_list)
+                    ]
+                    if unapproved:
+                        raise ValueError(
+                            "Unapproved sensitive screening answers cannot be auto-submitted: "
+                            + ", ".join(sorted(unapproved))
+                        )
+                now = datetime.now(UTC)
+                lease_expires = now + timedelta(seconds=max(60, int(self._timeout) + 30))
+                job.lease_owner = attempt_lease_owner
+                job.lease_expires_at = lease_expires
+                await transition_job_state(
+                    session,
+                    job_id,
+                    JobState.SUBMITTING,
+                    stage="ats_rpc_pre_dispatch",
+                    clear_lease=False,
+                    channel="playwright_ats",
                 )
-            ).scalar_one()
 
-            if job.state != JobState.SUBMITTING.value or job.lease_owner != attempt_lease_owner:
-                current_state = JobState(job.state)
-                logger.warning(
-                    "ats_rpc_attempt_ownership_lost",
-                    job_id=str(job_id),
-                    current_state=current_state.value,
-                    rpc_status=rpc_result.status,
-                    stage="ats_rpc_submit",
+            # 2. Dispatch RPC; route any interruption/timeout/transport error to SUBMIT_UNKNOWN.
+            try:
+                resp = await self._post_json(
+                    "/rpc/submit",
+                    {
+                        "job_id": str(job_id),
+                        "ats_platform": ats_platform,
+                        "target_url": target_url,
+                        "pdf_path": pdf_path,
+                        "screening_answers": effective_answers,
+                        "auto_submit": auto_submit,
+                        "approved_sensitive_fields": approved_list,
+                    },
                 )
-                return AtsSubmissionOutcome(
+                resp.raise_for_status()
+                rpc_result = PlaywrightSubmitRpcResponse.model_validate(resp.json())
+            except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+                return await self._mark_submit_unknown(
+                    session_factory,
                     job_id=job_id,
-                    rpc_status=rpc_result.status,
-                    job_state=current_state,
-                    handoff_url=rpc_result.handoff_url,
-                    missing_question=rpc_result.missing_question,
-                    confirmation_id=rpc_result.confirmation_id,
-                    confirmation_screenshot_path=rpc_result.confirmation_screenshot_path,
-                    ledger_written=False,
+                    reason=type(exc).__name__,
+                    attempt_lease_owner=attempt_lease_owner,
                 )
+            except asyncio.CancelledError:
+                await self._mark_submit_unknown(
+                    session_factory,
+                    job_id=job_id,
+                    reason="CancelledError",
+                    attempt_lease_owner=attempt_lease_owner,
+                )
+                raise
 
-            if rpc_result.status == "SUBMITTED":
-                has_confirmation = bool(
-                    rpc_result.confirmation_id and rpc_result.confirmation_id.strip()
-                )
-                if not auto_submit or not has_confirmation:
-                    # Safety guard: auto_submit authorizes the attempt; require positive ATS evidence.
+            # 3. Map RPC status -> JobState in PostgreSQL.
+            ledger_written = False
+            async with session_factory() as session, session.begin():
+                job = (
+                    await session.execute(
+                        select(JobRow).where(JobRow.job_id == job_id).with_for_update()
+                    )
+                ).scalar_one()
+
+                if job.state != JobState.SUBMITTING.value or job.lease_owner != attempt_lease_owner:
+                    current_state = JobState(job.state)
+                    logger.warning(
+                        "ats_rpc_attempt_ownership_lost",
+                        job_id=str(job_id),
+                        current_state=current_state.value,
+                        rpc_status=rpc_result.status,
+                        stage="ats_rpc_submit",
+                    )
+                    return AtsSubmissionOutcome(
+                        job_id=job_id,
+                        rpc_status=rpc_result.status,
+                        job_state=current_state,
+                        handoff_url=rpc_result.handoff_url,
+                        missing_question=rpc_result.missing_question,
+                        confirmation_id=rpc_result.confirmation_id,
+                        confirmation_screenshot_path=rpc_result.confirmation_screenshot_path,
+                        ledger_written=False,
+                    )
+
+                if rpc_result.status == "SUBMITTED":
+                    has_confirmation = bool(
+                        rpc_result.confirmation_id and rpc_result.confirmation_id.strip()
+                    )
+                    if not auto_submit or not has_confirmation:
+                        # Safety guard: auto_submit authorizes the attempt; require positive ATS evidence.
+                        await transition_job_state(
+                            session,
+                            job_id,
+                            JobState.SUBMIT_UNKNOWN,
+                            stage=(
+                                "ats_rpc_missing_confirmation"
+                                if auto_submit
+                                else "ats_rpc_auto_submit_guard"
+                            ),
+                            clear_lease=True,
+                            channel="playwright_ats",
+                        )
+                        final_state = JobState.SUBMIT_UNKNOWN
+                    else:
+                        await transition_job_state(
+                            session,
+                            job_id,
+                            JobState.SUBMITTED,
+                            stage="ats_rpc_submitted",
+                            clear_lease=True,
+                            channel="playwright_ats",
+                        )
+                        ledger_written = True
+                        final_state = JobState.SUBMITTED
+                elif rpc_result.status == "SUBMIT_UNKNOWN":
                     await transition_job_state(
                         session,
                         job_id,
                         JobState.SUBMIT_UNKNOWN,
-                        stage=(
-                            "ats_rpc_missing_confirmation"
-                            if auto_submit
-                            else "ats_rpc_auto_submit_guard"
-                        ),
+                        stage="ats_rpc_submit_unknown",
                         clear_lease=True,
                         channel="playwright_ats",
                     )
                     final_state = JobState.SUBMIT_UNKNOWN
+                elif rpc_result.status in {"READY_TO_SUBMIT", "CAPTCHA_PAUSED"}:
+                    await transition_job_state(
+                        session,
+                        job_id,
+                        JobState.CAPTCHA_PAUSED,
+                        stage="ats_rpc_handoff",
+                        clear_lease=True,
+                        channel="playwright_ats",
+                    )
+                    final_state = JobState.CAPTCHA_PAUSED
+                elif rpc_result.status == "PAUSED_QUESTION":
+                    job.missing_question = rpc_result.missing_question
+                    job.approved_at = None
+                    await transition_job_state(
+                        session,
+                        job_id,
+                        JobState.PAUSED_QUESTION,
+                        stage="ats_rpc_missing_question",
+                        clear_lease=True,
+                        channel="playwright_ats",
+                    )
+                    final_state = JobState.PAUSED_QUESTION
+                elif rpc_result.status == "BOT_BLOCKED":
+                    updated = await retry_or_fail_job(
+                        session,
+                        job_id,
+                        stage="ats_rpc_bot_blocked",
+                        max_retries=max_retries,
+                    )
+                    final_state = JobState(updated.state)
+                elif rpc_result.status == "NO_CHANNEL":
+                    next_channel: Literal["playwright_ats", "resend_email"] | None = None
+                    if rpc_result.redirect_url and rpc_result.redirect_url.lower().startswith(
+                        "mailto:"
+                    ):
+                        mailto_addr = rpc_result.redirect_url[7:].split("?", 1)[0].strip()
+                        if mailto_addr:
+                            job.recipient_email = mailto_addr
+                            next_channel = "resend_email"
+                    await transition_job_state(
+                        session,
+                        job_id,
+                        JobState.NO_CHANNEL,
+                        stage="ats_rpc_offsite_redirect",
+                        clear_lease=True,
+                        channel=next_channel,
+                    )
+                    final_state = JobState.NO_CHANNEL
                 else:
                     await transition_job_state(
                         session,
                         job_id,
-                        JobState.SUBMITTED,
-                        stage="ats_rpc_submitted",
+                        JobState.FAILED,
+                        stage="ats_rpc_failed",
                         clear_lease=True,
                         channel="playwright_ats",
                     )
-                    ledger_written = True
-                    final_state = JobState.SUBMITTED
-            elif rpc_result.status == "SUBMIT_UNKNOWN":
-                await transition_job_state(
-                    session,
-                    job_id,
-                    JobState.SUBMIT_UNKNOWN,
-                    stage="ats_rpc_submit_unknown",
-                    clear_lease=True,
-                    channel="playwright_ats",
-                )
-                final_state = JobState.SUBMIT_UNKNOWN
-            elif rpc_result.status in {"READY_TO_SUBMIT", "CAPTCHA_PAUSED"}:
-                await transition_job_state(
-                    session,
-                    job_id,
-                    JobState.CAPTCHA_PAUSED,
-                    stage="ats_rpc_handoff",
-                    clear_lease=True,
-                    channel="playwright_ats",
-                )
-                final_state = JobState.CAPTCHA_PAUSED
-            elif rpc_result.status == "PAUSED_QUESTION":
-                job.missing_question = rpc_result.missing_question
-                job.approved_at = None
-                await transition_job_state(
-                    session,
-                    job_id,
-                    JobState.PAUSED_QUESTION,
-                    stage="ats_rpc_missing_question",
-                    clear_lease=True,
-                    channel="playwright_ats",
-                )
-                final_state = JobState.PAUSED_QUESTION
-            elif rpc_result.status == "BOT_BLOCKED":
-                updated = await retry_or_fail_job(
-                    session,
-                    job_id,
-                    stage="ats_rpc_bot_blocked",
-                    max_retries=max_retries,
-                )
-                final_state = JobState(updated.state)
-            elif rpc_result.status == "NO_CHANNEL":
-                next_channel: Literal["playwright_ats", "resend_email"] | None = None
-                if rpc_result.redirect_url and rpc_result.redirect_url.lower().startswith(
-                    "mailto:"
-                ):
-                    mailto_addr = rpc_result.redirect_url[7:].split("?", 1)[0].strip()
-                    if mailto_addr:
-                        job.recipient_email = mailto_addr
-                        next_channel = "resend_email"
-                await transition_job_state(
-                    session,
-                    job_id,
-                    JobState.NO_CHANNEL,
-                    stage="ats_rpc_offsite_redirect",
-                    clear_lease=True,
-                    channel=next_channel,
-                )
-                final_state = JobState.NO_CHANNEL
-            else:
-                await transition_job_state(
-                    session,
-                    job_id,
-                    JobState.FAILED,
-                    stage="ats_rpc_failed",
-                    clear_lease=True,
-                    channel="playwright_ats",
-                )
-                final_state = JobState.FAILED
+                    final_state = JobState.FAILED
 
-        if self._circuit_breaker is not None:
-            self._circuit_breaker.record_outcome(ats_platform, rpc_result.status)
+            if self._circuit_breaker is not None:
+                self._circuit_breaker.record_outcome(ats_platform, rpc_result.status)
+                outcome_recorded = True
+        finally:
+            if self._circuit_breaker is not None and not outcome_recorded:
+                self._circuit_breaker.release_probe(ats_platform)
 
         logger.info(
             "ats_rpc_submit_reconciled",

@@ -12,12 +12,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import docx
 import pymupdf
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.budget import BudgetGovernor
@@ -44,6 +44,8 @@ DAILY_PARSE_CALL_LIMIT = 20
 _ALLOWED_EXTENSIONS = frozenset({".pdf", ".docx", ".txt", ".json"})
 
 _PARSE_SEMAPHORE = asyncio.Semaphore(1)
+_PARSE_QUOTA_LOCK_KEY = 900_106
+_PARSE_QUOTA_LOCAL_LOCK = asyncio.Lock()
 _DEFAULT_CANDIDATE_FACTS_PATH = (
     Path(__file__).resolve().parents[2] / "seed" / "candidate_facts.json"
 )
@@ -163,33 +165,33 @@ async def extract_text_from_upload(filename: str, data: bytes) -> tuple[str, str
     if ext == ".txt":
         return ext, normalize_resume_text(data.decode("utf-8"))
 
-    async with _PARSE_SEMAPHORE:
-        if ext == ".pdf":
-            raw_text = await asyncio.wait_for(
-                asyncio.to_thread(_extract_pdf_text_sync, data),
-                timeout=PARSE_TIMEOUT_SECONDS,
-            )
-        else:
-            raw_text = await asyncio.wait_for(
-                asyncio.to_thread(_extract_docx_text_sync, data),
-                timeout=PARSE_TIMEOUT_SECONDS,
-            )
+    loop = asyncio.get_running_loop()
+    await asyncio.wait_for(_PARSE_SEMAPHORE.acquire(), timeout=PARSE_TIMEOUT_SECONDS)
+    try:
+        extract_fn = _extract_pdf_text_sync if ext == ".pdf" else _extract_docx_text_sync
+        fut = loop.run_in_executor(None, extract_fn, data)
+    except BaseException:
+        _PARSE_SEMAPHORE.release()
+        raise
+    fut.add_done_callback(lambda _f: _PARSE_SEMAPHORE.release())
+    raw_text = await asyncio.wait_for(asyncio.shield(fut), timeout=PARSE_TIMEOUT_SECONDS)
     normalized = normalize_resume_text(raw_text)
     if not normalized.strip():
         raise ResumeUploadValidationError("No readable text could be extracted from resume")
     return ext, normalized
 
 
-async def check_daily_parse_limit(
+async def reserve_daily_parse_slot(
     session: AsyncSession,
     *,
+    stage: str,
     daily_limit: int = DAILY_PARSE_CALL_LIMIT,
     now: datetime | None = None,
-) -> None:
-    """Guard against repeated upload/parse bursts tripping the Tier B daily soft throttle."""
+) -> UUID | None:
+    """Atomically reserve one daily resume parse/keyword quota slot before model dispatch."""
     ref = now or datetime.now(UTC)
     day_start = datetime(ref.year, ref.month, ref.day, tzinfo=UTC)
-    stmt = (
+    count_stmt = (
         select(func.count())
         .select_from(SpendLedgerRow)
         .where(
@@ -198,10 +200,55 @@ async def check_daily_parse_limit(
             SpendLedgerRow.status != "released",
         )
     )
-    count = int((await session.execute(stmt)).scalar_one())
-    if count >= daily_limit:
-        raise ResumeParseQuotaError(
-            f"Daily resume parse/keyword limit ({daily_limit}) reached; try again tomorrow"
+    if not isinstance(session, AsyncSession) or session.bind is None:
+        async with _PARSE_QUOTA_LOCAL_LOCK:
+            count = int((await session.execute(count_stmt)).scalar_one())
+            if count >= daily_limit:
+                raise ResumeParseQuotaError(
+                    f"Daily resume parse/keyword limit ({daily_limit}) reached; try again tomorrow"
+                )
+        return None
+
+    slot_id = uuid4()
+    dialect_name = getattr(getattr(session.bind, "dialect", None), "name", None)
+    async with _PARSE_QUOTA_LOCAL_LOCK:
+        ledger_session = AsyncSession(bind=session.bind, expire_on_commit=False)
+        async with ledger_session, ledger_session.begin():
+            if dialect_name != "sqlite":
+                await ledger_session.execute(
+                    text("SELECT pg_advisory_xact_lock(:key)"),
+                    {"key": _PARSE_QUOTA_LOCK_KEY},
+                )
+            count = int((await ledger_session.execute(count_stmt)).scalar_one())
+            if count >= daily_limit:
+                raise ResumeParseQuotaError(
+                    f"Daily resume parse/keyword limit ({daily_limit}) reached; try again tomorrow"
+                )
+            ledger_session.add(
+                SpendLedgerRow(
+                    spend_id=slot_id,
+                    job_id=None,
+                    service="llm_local",
+                    stage=stage,
+                    model_or_provider="quota_slot",
+                    cost_usd=0.0,
+                    status="reserved",
+                    recorded_at=ref,
+                )
+            )
+    return slot_id
+
+
+async def release_daily_parse_slot(session: AsyncSession, slot_id: UUID | None) -> None:
+    """Release an atomic daily parse/keyword quota reservation after the model call finishes."""
+    if slot_id is None or not isinstance(session, AsyncSession) or session.bind is None:
+        return
+    ledger_session = AsyncSession(bind=session.bind, expire_on_commit=False)
+    async with ledger_session, ledger_session.begin():
+        await ledger_session.execute(
+            update(SpendLedgerRow)
+            .where(SpendLedgerRow.spend_id == slot_id)
+            .values(status="released")
         )
 
 
@@ -387,7 +434,7 @@ async def parse_uploaded_resume(
                     bullet.metrics = extract_bullet_metrics(bullet.text)
         is_confirmed = True
     else:
-        await check_daily_parse_limit(session)
+        slot_id = await reserve_daily_parse_slot(session, stage="resume_parse")
         prompt_messages = [
             {
                 "role": "system",
@@ -405,15 +452,18 @@ async def parse_uploaded_resume(
                 ),
             },
         ]
-        llm_res = await router.call_local_first(
-            session,
-            messages=prompt_messages,
-            stage="resume_parse",
-            trace_id=trace_id,
-            temperature=0.0,
-            max_tokens=2048,
-            response_format={"type": "json_object"},
-        )
+        try:
+            llm_res = await router.call_local_first(
+                session,
+                messages=prompt_messages,
+                stage="resume_parse",
+                trace_id=trace_id,
+                temperature=0.0,
+                max_tokens=2048,
+                response_format={"type": "json_object"},
+            )
+        finally:
+            await release_daily_parse_slot(session, slot_id)
         try:
             parsed_dict = json.loads(llm_res.content)
         except json.JSONDecodeError as exc:
@@ -473,7 +523,7 @@ async def generate_entailed_keywords(
     if auto_generate:
         cfg = settings or get_settings()
         router = llm_router or LiteLLMRouter(settings=cfg, budget_governor=BudgetGovernor(cfg))
-        await check_daily_parse_limit(session)
+        slot_id = await reserve_daily_parse_slot(session, stage="resume_keywords")
         resume_summary = {
             "skills": resume.skills,
             "titles": [r.title for r in resume.roles],
@@ -515,6 +565,8 @@ async def generate_entailed_keywords(
                 trace_id=trace_id,
                 stage="resume_keywords",
             )
+        finally:
+            await release_daily_parse_slot(session, slot_id)
 
     return _normalize_keywords([*manual, *llm_suggestions, *deterministic])
 

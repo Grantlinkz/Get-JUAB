@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import Settings, get_settings
@@ -177,14 +177,25 @@ async def backfill_active_embeddings(
         )
         if not missing_profiles:
             break
+        captured_versions = [(p, int(p.version)) for p in missing_profiles]
         texts = [_format_profile_text(p) for p in missing_profiles]
         vectors = await embedder.embed(texts, session=session, trace_id="backfill-profiles")
         batch_count = 0
-        for p_row, vec in zip(missing_profiles, vectors, strict=True):
+        for (p_row, expected_version), vec in zip(captured_versions, vectors, strict=True):
             if vec is not None:
-                setattr(p_row, profile_attr, vec)
-                profiles_backfilled += 1
-                batch_count += 1
+                res = await session.execute(
+                    update(ResumeProfileRow)
+                    .where(
+                        ResumeProfileRow.profile_id == p_row.profile_id,
+                        ResumeProfileRow.version == expected_version,
+                        profile_col.is_(None),
+                    )
+                    .values(**{profile_attr: vec})
+                )
+                updated = int(getattr(res, "rowcount", 0) or 0)
+                if updated > 0:
+                    profiles_backfilled += updated
+                    batch_count += updated
         if batch_count == 0 or len(missing_profiles) < batch_size:
             break
 

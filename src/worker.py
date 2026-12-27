@@ -209,7 +209,7 @@ async def ingest_job_specs(
 
         canonical = canonicalize_url(str(spec.canonical_url))
         employer = extract_employer_entity(spec.company_name, canonical)
-        if is_synthetic_telegram_permalink(canonical) and employer == "unknown":
+        if is_synthetic_telegram_permalink(canonical) and employer.startswith("unknown"):
             employer = spec.employer_entity
         norm_role = normalize_role_title(spec.role_title)
         content_hash = compute_content_hash(clean_desc)
@@ -220,7 +220,6 @@ async def ingest_job_specs(
             [desc_vec] = await embedder.embed(
                 [f"{spec.role_title}\n{clean_desc}".strip()],
                 session=session,
-                job_id=job_id,
                 trace_id=spec.trace_id,
             )
 
@@ -756,21 +755,12 @@ class PipelineRunner:
         row: JobRow,
         state: JobState,
     ) -> None:
-        matched_profile_name: str | None = None
-        if row.matched_profile_id is not None:
-            matched_profile_name = (
-                await session.execute(
-                    select(ResumeProfileRow.name).where(
-                        ResumeProfileRow.profile_id == row.matched_profile_id
-                    )
-                )
-            ).scalar_one_or_none()
         summary = TelegramLeadSummary(
             job_id=row.job_id,
             role_title=row.role_title,
             company_name=row.company_name,
             state=state,
-            matched_profile_name=matched_profile_name,
+            matched_profile_id=row.matched_profile_id,
             matched_keywords=tuple(row.matched_keywords or ()),
         )
         await self._telegram.send_digest(session, [summary])
@@ -830,7 +820,19 @@ async def run_worker(
 
         discovered = 0
         if not skip_discovery:
-            discovered = await run_discovery_once(sf, settings=cfg, feeds_path=feeds_path)
+            try:
+                discovered = await run_discovery_once(sf, settings=cfg, feeds_path=feeds_path)
+            except Exception as disc_exc:
+                if not isinstance(disc_exc, BudgetExceededError) and not is_local_transport_error(
+                    disc_exc
+                ):
+                    raise
+                logger.warning(
+                    "startup_discovery_deferred",
+                    route_mode=cfg.LLM_ROUTE_MODE,
+                    error_type=type(disc_exc).__name__,
+                    stage="ingestion_discovery",
+                )
 
         if once:
             async with sf() as session, session.begin():
@@ -859,8 +861,21 @@ async def run_worker(
                     not skip_discovery
                     and (now_mono - last_discovery) >= feeds.discovery_interval_seconds
                 ):
-                    await run_discovery_once(sf, settings=cfg, feeds_path=feeds_path)
-                    last_discovery = now_mono
+                    try:
+                        await run_discovery_once(sf, settings=cfg, feeds_path=feeds_path)
+                    except Exception as disc_exc:
+                        if not isinstance(
+                            disc_exc, BudgetExceededError
+                        ) and not is_local_transport_error(disc_exc):
+                            raise
+                        logger.warning(
+                            "periodic_discovery_deferred",
+                            route_mode=cfg.LLM_ROUTE_MODE,
+                            error_type=type(disc_exc).__name__,
+                            stage="ingestion_discovery",
+                        )
+                    finally:
+                        last_discovery = now_mono
                 with suppress(TimeoutError):
                     await asyncio.wait_for(stop_event.wait(), timeout=30.0)
 

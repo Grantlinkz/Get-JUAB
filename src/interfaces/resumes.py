@@ -82,6 +82,16 @@ def _get_settings(request: Request) -> Settings:
     return getattr(request.app.state, "settings", None) or get_settings()
 
 
+def _validate_and_normalize_name(raw_name: str) -> str:
+    trimmed = raw_name.strip()
+    if not trimmed or len(trimmed) > 120:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Profile name must be between 1 and 120 non-whitespace characters",
+        )
+    return trimmed
+
+
 def _parse_keywords_form(raw: str | None) -> list[str]:
     if not raw or not raw.strip():
         return []
@@ -208,6 +218,7 @@ async def create_resume(
     llm_router: LiteLLMRouter | None = getattr(request.app.state, "llm_router", None)
     embedder: Embedder | None = getattr(request.app.state, "profile_embedder", None)
 
+    normalized_name = _validate_and_normalize_name(name)
     try:
         data = await _read_upload_bounded(file)
     except ResumeUploadValidationError as exc:
@@ -265,7 +276,7 @@ async def create_resume(
 
         emb_attr, emb_vec = await compute_profile_embedding(
             session,
-            name=name.strip(),
+            name=normalized_name,
             keywords=parsed.keywords,
             resume=parsed.resume,
             embedder=embedder,
@@ -276,7 +287,7 @@ async def create_resume(
         now = datetime.now(UTC)
         row = ResumeProfileRow(
             profile_id=profile_id,
-            name=name.strip(),
+            name=normalized_name,
             version=1,
             keywords=parsed.keywords,
             resume_json=parsed.resume.model_dump(mode="json"),
@@ -311,6 +322,7 @@ async def replace_resume(
     llm_router: LiteLLMRouter | None = getattr(request.app.state, "llm_router", None)
     embedder: Embedder | None = getattr(request.app.state, "profile_embedder", None)
 
+    normalized_name = _validate_and_normalize_name(name) if name is not None else None
     try:
         data = await _read_upload_bounded(file)
     except ResumeUploadValidationError as exc:
@@ -361,7 +373,7 @@ async def replace_resume(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)
             ) from exc
 
-        next_name = name.strip() if name and name.strip() else row.name
+        next_name = normalized_name if normalized_name is not None else row.name
         emb_attr, emb_vec = await compute_profile_embedding(
             session,
             name=next_name,
@@ -473,6 +485,7 @@ async def update_resume(
     facts_path: Path | None = getattr(request.app.state, "candidate_facts_path", None)
     embedder: Embedder | None = getattr(request.app.state, "profile_embedder", None)
 
+    normalized_name = _validate_and_normalize_name(body.name) if body.name is not None else None
     async with sf() as session, session.begin():
         row = (
             await session.execute(
@@ -490,8 +503,8 @@ async def update_resume(
             )
 
         needs_reembed = False
-        if body.name is not None:
-            row.name = body.name.strip()
+        if normalized_name is not None:
+            row.name = normalized_name
             needs_reembed = True
         if body.keywords is not None:
             row.keywords = [k.strip().lower() for k in body.keywords if k.strip()]

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
+import socket
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from typing import Any, ClassVar, Literal, Protocol
@@ -30,6 +33,117 @@ _JS_SHELL_MARKERS: tuple[str, ...] = (
     'id="app"></div>',
     "loading...",
 )
+
+
+_HTML_VOID_ELEMENTS: frozenset[str] = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+)
+_DENIED_HOSTS: frozenset[str] = frozenset(
+    {
+        "juab-core",
+        "juab-db",
+        "juab-web",
+        "juab-playwright",
+        "localhost",
+        "localhost.localdomain",
+    }
+)
+_DENIED_SUFFIXES: tuple[str, ...] = (".internal", ".local", ".localhost")
+_BLOCKED_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+
+def _default_dns_resolver(host: str) -> list[str]:
+    infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    return [str(info[4][0]) for info in infos if info[4]]
+
+
+def _is_ip_blocked(raw_ip: str) -> bool:
+    cleaned = raw_ip.strip().split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return True
+    if (
+        isinstance(addr, ipaddress.IPv6Address)
+        and addr.ipv4_mapped is not None
+        and _is_ip_blocked(str(addr.ipv4_mapped))
+    ):
+        return True
+    if (
+        addr.is_loopback
+        or addr.is_private
+        or addr.is_link_local
+        or addr.is_reserved
+        or addr.is_multicast
+        or addr.is_unspecified
+    ):
+        return True
+    return any(addr in net for net in _BLOCKED_NETWORKS)
+
+
+def _is_hostname_denied(hostname: str) -> bool:
+    host = hostname.strip().lower().rstrip(".")
+    if not host or host in _DENIED_HOSTS:
+        return True
+    return any(host.endswith(suffix) for suffix in _DENIED_SUFFIXES)
+
+
+def _validate_crawler_url(
+    url: str,
+    *,
+    dns_resolver: Callable[[str], list[str]] | None = None,
+    skip_dns: bool = False,
+) -> bool:
+    parsed = urlparse(url.strip())
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if _is_hostname_denied(hostname):
+        return False
+    try:
+        ipaddress.ip_address(hostname)
+        return not _is_ip_blocked(hostname)
+    except ValueError:
+        pass
+
+    if skip_dns:
+        return True
+
+    resolver = dns_resolver or _default_dns_resolver
+    try:
+        resolved_ips = resolver(hostname)
+    except OSError:
+        return False
+    if not resolved_ips:
+        return False
+    return not any(_is_ip_blocked(ip_str) for ip_str in resolved_ips)
 
 
 _EXTERNAL_ATS_HOSTS: frozenset[str] = frozenset(
@@ -225,6 +339,8 @@ class _DetailPageHTMLParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
+        if tag_l in _HTML_VOID_ELEMENTS:
+            return
         if tag_l in {"script", "style", "noscript", "nav", "header", "footer"}:
             self._skip_depth += 1
             return
@@ -268,6 +384,8 @@ class _DetailPageHTMLParser(HTMLParser):
             self._body_parts.append(text)
 
     def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in _HTML_VOID_ELEMENTS:
+            return
         if self._skip_depth > 0:
             self._skip_depth -= 1
             return
@@ -311,6 +429,7 @@ class PoliteBoardCrawler:
         user_agent: str = "GetJUABBot/1.1 (+https://apply.yourdomain.com)",
         default_delay_seconds: float = 1.0,
         timeout_seconds: float = 15.0,
+        dns_resolver: Callable[[str], list[str]] | None = None,
     ) -> None:
         self._external_client = client
         self._render_client = render_client
@@ -318,9 +437,19 @@ class PoliteBoardCrawler:
         self._user_agent = user_agent
         self._default_delay_seconds = max(0.0, default_delay_seconds)
         self._timeout = timeout_seconds
+        self._dns_resolver = dns_resolver
         self._robots_cache: dict[str, RobotFileParser] = {}
         self._last_host_fetch: dict[str, float] = {}
         self._host_locks: dict[str, asyncio.Lock] = {}
+
+    async def _is_url_safe(self, url: str) -> bool:
+        skip_dns = self._external_client is not None and self._dns_resolver is None
+        return await asyncio.to_thread(
+            _validate_crawler_url,
+            url,
+            dns_resolver=self._dns_resolver,
+            skip_dns=skip_dns,
+        )
 
     async def _fetch_once(self, url: str) -> tuple[int, str, str | None]:
         headers = {"User-Agent": self._user_agent}
@@ -339,6 +468,8 @@ class PoliteBoardCrawler:
     async def _fetch_text(self, url: str) -> tuple[int, str]:
         current_url = url
         for _ in range(10):
+            if not await self._is_url_safe(current_url):
+                raise httpx.HTTPError(f"Blocked unsafe URL: {current_url}")
             status_code, text, location = await self._fetch_once(current_url)
             if location:
                 current_url = urljoin(current_url, location)
@@ -347,6 +478,10 @@ class PoliteBoardCrawler:
         return status_code, text
 
     async def _get_robot_parser(self, url: str) -> RobotFileParser:
+        if not await self._is_url_safe(url):
+            rp = RobotFileParser()
+            rp.parse(["User-agent: *", "Disallow: /"])
+            return rp
         parsed = urlparse(url)
         origin = f"{parsed.scheme}://{parsed.netloc}"
         cached = self._robots_cache.get(origin)
@@ -389,6 +524,8 @@ class PoliteBoardCrawler:
     ) -> tuple[int, str, str] | None:
         current_url = target_url
         for _ in range(10):
+            if not await self._is_url_safe(current_url):
+                return None
             rp = await self._get_robot_parser(current_url)
             if not rp.can_fetch(self._user_agent, current_url):
                 return None
@@ -396,7 +533,10 @@ class PoliteBoardCrawler:
             await self._respect_rate_limit(host, rp)
             status_code, html_text, next_location = await self._fetch_once(current_url)
             if next_location:
-                current_url = urljoin(current_url, next_location)
+                next_url = urljoin(current_url, next_location)
+                if not await self._is_url_safe(next_url):
+                    return None
+                current_url = next_url
                 continue
             return status_code, html_text, current_url
         return None
