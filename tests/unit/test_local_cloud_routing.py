@@ -346,15 +346,17 @@ async def test_active_embedding_attr_and_backfill() -> None:
     jobs_res.scalars.return_value.all.return_value = [job]
     ledger_res = MagicMock()
     ledger_res.all.return_value = [(ledger, job)]
+    profiles_res = MagicMock()
+    profiles_res.scalars.return_value.all.return_value = []
 
     session = AsyncMock()
-    session.execute = AsyncMock(side_effect=[jobs_res, ledger_res])
+    session.execute = AsyncMock(side_effect=[jobs_res, ledger_res, profiles_res])
 
     embedder = MagicMock()
     embedder.embed = AsyncMock(return_value=[[0.25] * 768])
 
     counts = await backfill_active_embeddings(session, embedder=embedder, settings=local_cfg)
-    assert counts == {"jobs_backfilled": 1, "ledger_backfilled": 1}
+    assert counts == {"jobs_backfilled": 1, "ledger_backfilled": 1, "profiles_backfilled": 0}
     assert job.description_embedding_768 is not None and len(job.description_embedding_768) == 768
     assert job.description_embedding is None
     assert ledger.description_embedding_768 == job.description_embedding_768

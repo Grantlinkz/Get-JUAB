@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   deleteResume,
   fetchResumeDetail,
@@ -23,6 +23,7 @@ export default function ResumesPage() {
   // Upload form state
   const [uploadName, setUploadName] = useState("");
   const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const uploadFileInputRef = useRef<HTMLInputElement | null>(null);
   const [uploadKeywords, setUploadKeywords] = useState("");
   const [autoGenerateKeywords, setAutoGenerateKeywords] = useState(true);
 
@@ -69,6 +70,9 @@ export default function ResumesPage() {
       const detail = await uploadResume(fd);
       setUploadName("");
       setUploadFile(null);
+      if (uploadFileInputRef.current) {
+        uploadFileInputRef.current.value = "";
+      }
       setUploadKeywords("");
       setStatusMessage(`Uploaded '${detail.profile.name}' (v${detail.profile.version}).`);
       await load();
@@ -80,7 +84,7 @@ export default function ResumesPage() {
   }
 
   async function handleReplace(profileId: string, file: File | null) {
-    if (!file) return;
+    if (submitting || !file) return;
     setSubmitting(true);
     setError(null);
     setStatusMessage(null);
@@ -94,6 +98,13 @@ export default function ResumesPage() {
       );
       if (editingDetail?.profile.profile_id === profileId) {
         setEditingDetail(detail);
+        const drafts: Record<string, string> = {};
+        for (const role of detail.profile.resume_json.roles) {
+          for (const bullet of role.bullets) {
+            drafts[bullet.bullet_id] = bullet.text;
+          }
+        }
+        setBulletDrafts(drafts);
       }
       await load();
     } catch (err) {
@@ -121,6 +132,7 @@ export default function ResumesPage() {
   }
 
   async function handleRemoveKeyword(profile: ResumeProfileSummary, kw: string) {
+    if (submitting) return;
     const next = profile.keywords.filter((item) => item !== kw);
     setSubmitting(true);
     setError(null);
@@ -312,6 +324,7 @@ export default function ResumesPage() {
               Resume File (.pdf, .docx, .txt, .json &le; 5 MB)
             </label>
             <input
+              ref={uploadFileInputRef}
               type="file"
               required
               accept=".pdf,.docx,.txt,.json"
@@ -425,15 +438,22 @@ export default function ResumesPage() {
                   >
                     Review Bullets
                   </button>
-                  <label className="cursor-pointer rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700">
+                  <label
+                    className={`rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 ${
+                      submitting ? "cursor-not-allowed opacity-50" : "cursor-pointer hover:bg-slate-700"
+                    }`}
+                  >
                     Replace Resume
                     <input
                       type="file"
+                      disabled={submitting}
                       accept=".pdf,.docx,.txt,.json"
                       className="hidden"
-                      onChange={(e) =>
-                        void handleReplace(profile.profile_id, e.target.files?.[0] ?? null)
-                      }
+                      onChange={(e) => {
+                        const chosen = e.target.files?.[0] ?? null;
+                        e.target.value = "";
+                        void handleReplace(profile.profile_id, chosen);
+                      }}
                     />
                   </label>
                   <button
@@ -479,8 +499,9 @@ export default function ResumesPage() {
                       {kw}
                       <button
                         type="button"
+                        disabled={submitting}
                         onClick={() => void handleRemoveKeyword(profile, kw)}
-                        className="text-slate-400 hover:text-rose-300"
+                        className="text-slate-400 hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-50"
                         aria-label={`Remove ${kw}`}
                       >
                         &times;

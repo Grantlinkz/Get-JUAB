@@ -273,8 +273,17 @@ async def test_niche_board_playbooks_ready_submitted_question_captcha_and_bot_bl
         (sessions_dir / f"{platform}_state.json").write_text('{"cookies": []}', encoding="utf-8")
 
     ctx = _MappedFakeContext(mock_ats.base_url)
+    created_pages: list[_MappedFakePage] = []
 
     async def _factory() -> _MappedFakeContext:
+        orig_new_page = ctx.new_page
+
+        async def _tracked_new_page() -> _MappedFakePage:
+            page = await orig_new_page()
+            created_pages.append(page)
+            return page
+
+        ctx.new_page = _tracked_new_page  # type: ignore[method-assign]
         return ctx
 
     app = create_playwright_app(
@@ -294,6 +303,8 @@ async def test_niche_board_playbooks_ready_submitted_question_captcha_and_bot_bl
     }
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         ready = await client.post("/rpc/submit", json={**base_payload, "auto_submit": False})
+        assert len(created_pages) == 1
+        assert created_pages[0].final_submit_clicks == 0
         submitted = await client.post("/rpc/submit", json={**base_payload, "auto_submit": True})
         missing_qs = "step=2&missing=1" if platform == "jobberman" else "missing=1"
         paused_q = await client.post(
@@ -344,8 +355,17 @@ async def test_auth_missing_session_and_offsite_no_channel_handling(
     sessions_dir.mkdir()
 
     ctx = _MappedFakeContext(mock_ats.base_url)
+    created_pages: list[_MappedFakePage] = []
 
     async def _factory() -> _MappedFakeContext:
+        orig_new_page = ctx.new_page
+
+        async def _tracked_new_page() -> _MappedFakePage:
+            page = await orig_new_page()
+            created_pages.append(page)
+            return page
+
+        ctx.new_page = _tracked_new_page  # type: ignore[method-assign]
         return ctx
 
     app = create_playwright_app(

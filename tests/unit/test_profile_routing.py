@@ -74,8 +74,9 @@ def _make_resume(*, email: str, headline: str, skills: list[str]) -> MasterResum
 
 
 class _ScalarResult:
-    def __init__(self, rows: list[Any]) -> None:
+    def __init__(self, rows: list[Any], *, rowcount: int = 0) -> None:
         self._rows = rows
+        self.rowcount = rowcount
 
     def scalars(self) -> _ScalarResult:
         return self
@@ -90,6 +91,22 @@ class _FakeRoutingSession:
 
     async def execute(self, stmt: Any) -> _ScalarResult:
         sql = str(stmt)
+        if sql.lstrip().startswith("UPDATE resume_profiles"):
+            params = stmt.compile().params
+            target_id = params.get("profile_id_1")
+            target_version = params.get("version_1")
+            updated = 0
+            for p in self._profiles:
+                if (target_id is None or p.profile_id == target_id) and (
+                    target_version is None or p.version == target_version
+                ):
+                    if "embedding_1536" in params and p.embedding_1536 is None:
+                        p.embedding_1536 = params["embedding_1536"]
+                        updated += 1
+                    elif "embedding_768" in params and p.embedding_768 is None:
+                        p.embedding_768 = params["embedding_768"]
+                        updated += 1
+            return _ScalarResult([], rowcount=updated)
         if "FROM resume_profiles" in sql:
             if "embedding_1536 IS NULL" in sql or "embedding_768 IS NULL" in sql:
                 return _ScalarResult(
@@ -249,6 +266,7 @@ def test_build_screening_answers_and_telegram_summary_profile_metadata() -> None
     assert answers["email"] == "ai-profile@example.com"
     assert answers["phone"] == "+2348000000002"
 
+    profile_id = uuid4()
     msg = format_digest_summary(
         [
             TelegramLeadSummary(
@@ -256,12 +274,14 @@ def test_build_screening_answers_and_telegram_summary_profile_metadata() -> None
                 role_title="ML Engineer",
                 company_name="Acme",
                 state=JobState.AWAITING_APPROVAL,
+                matched_profile_id=profile_id,
                 matched_profile_name="AI/ML Engineer",
                 matched_keywords=("pytorch", "rag"),
             )
         ],
         "http://100.64.0.1:3000",
     )
-    assert "Profile: AI/ML Engineer" in msg
+    assert f"Profile ID: {profile_id}" in msg
+    assert "AI/ML Engineer" not in msg
     assert "KW: pytorch, rag" in msg
     assert "ai-profile@example.com" not in msg
