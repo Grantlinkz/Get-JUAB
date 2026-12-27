@@ -44,7 +44,7 @@ class JobSpec(StrictModel):
     """Normalized job lead record tracked through the 21-state machine."""
 
     job_id: UUID
-    source_tier: Literal["tier_a", "tier_b"]
+    source_tier: Literal["tier_a", "tier_b", "tier_c"]
     connector: str = Field(min_length=1)
     canonical_url: AnyHttpUrl
     ats_req_id: str | None = None
@@ -116,7 +116,7 @@ class AppliedLedgerEntry(StrictModel):
     canonical_url: AnyHttpUrl
     role_title: str = Field(min_length=1)
     email_company_title_key: str | None = None
-    channel: Literal["playwright_ats", "resend_email"]
+    channel: Literal["playwright_ats", "resend_email", "manual_external"]
     applied_at: AwareDatetime
     expires_at: AwareDatetime | None = None
     description_embedding: list[float] | None = None

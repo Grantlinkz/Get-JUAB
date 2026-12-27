@@ -30,6 +30,7 @@ from src.core.db import (
 from src.core.logging import bind_log_context, configure_logging, get_logger
 from src.core.metrics import refresh_jobs_state_metrics
 from src.core.schemas.operational import ErrorResponse, HealthResponse, ReadyResponse
+from src.interfaces.ingest import router as ingest_router
 from src.interfaces.leads import router as leads_router
 from src.interfaces.observability import compute_funnel_counts
 from src.interfaces.observability import router as observability_router
@@ -252,6 +253,7 @@ def create_app(
     app.include_router(resumes_router)
     app.include_router(observability_router)
     app.include_router(webhooks_router)
+    app.include_router(ingest_router)
     return app
 
 

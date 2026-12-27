@@ -36,6 +36,7 @@ DIGEST_STATES: frozenset[JobState] = frozenset(
     {
         JobState.AWAITING_APPROVAL,
         JobState.GEO_REVIEW,
+        JobState.NO_CHANNEL,
     }
 )
 
@@ -87,7 +88,7 @@ def format_high_priority_alert(lead: TelegramLeadSummary, web_base_url: str) -> 
 
 
 def format_digest_summary(leads: Sequence[TelegramLeadSummary], web_base_url: str) -> str:
-    """Format a PII-free batched digest summary for `AWAITING_APPROVAL` / `GEO_REVIEW`."""
+    """Format a PII-free batched digest summary for `AWAITING_APPROVAL` / `GEO_REVIEW` / `NO_CHANNEL`."""
     base = web_base_url.rstrip("/")
     lines = [f"[GET JUAB DIGEST] {len(leads)} lead(s) awaiting review:"]
     for lead in leads:

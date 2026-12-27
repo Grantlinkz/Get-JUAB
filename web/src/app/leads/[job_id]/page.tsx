@@ -262,41 +262,117 @@ export default function LeadDetailPage() {
       )}
 
       {job.state === "NO_CHANNEL" && (
-        <section className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 space-y-3">
-          <h2 className="text-sm font-semibold text-amber-200">Supply Execution Channel</h2>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <input
-              type="url"
-              value={atsUrl}
-              onChange={(e) => setAtsUrl(e.target.value)}
-              placeholder="ATS URL (https://boards.greenhouse.io/...)"
-              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-            />
-            <input
-              type="email"
-              value={recruiterEmail}
-              onChange={(e) => setRecruiterEmail(e.target.value)}
-              placeholder="Or recruiter email (hiring@company.com)"
-              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-            />
+        <section className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-amber-200">
+                Manual Application &amp; Channel Handoff
+              </h2>
+              <p className="text-xs text-slate-300">
+                Apply externally with your tailored PDF, or supply an ATS URL / recruiter email for
+                automated execution.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <a
+                href={job.canonical_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-slate-800"
+              >
+                Open Career Page &nearr;
+              </a>
+              {pdf_page_count !== null && (
+                <a
+                  href={`${getLeadPdfUrl(jobId)}?download=1`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-600/30"
+                >
+                  Download Tailored PDF
+                </a>
+              )}
+            </div>
           </div>
-          <button
-            type="button"
-            disabled={submitting || (!atsUrl.trim() && !recruiterEmail.trim())}
-            onClick={() =>
-              void runAction(
-                () =>
-                  supplyLeadChannel(jobId, {
-                    ats_url: atsUrl.trim() || null,
-                    recruiter_email: recruiterEmail.trim() || null,
-                  }).then(() => undefined),
-                "Channel supplied and moved to AWAITING_APPROVAL",
-              )
-            }
-            className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
-          >
-            Save Channel &amp; Move to AWAITING_APPROVAL
-          </button>
+
+          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+              Manual Apply Reconciliation
+            </h3>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <input
+                type="text"
+                value={confirmationId}
+                onChange={(e) => setConfirmationId(e.target.value)}
+                placeholder="Confirmation ID (optional)"
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+              <input
+                type="text"
+                value={reconcileNotes}
+                onChange={(e) => setReconcileNotes(e.target.value)}
+                placeholder="Notes (optional)"
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+            </div>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() =>
+                void runAction(
+                  () =>
+                    reconcileLead(jobId, {
+                      target_state: "SUBMITTED",
+                      confirmation_id: confirmationId.trim() || null,
+                      notes: reconcileNotes.trim() || null,
+                    }).then(() => undefined),
+                  "Manual application recorded as SUBMITTED",
+                )
+              }
+              className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
+            >
+              I Applied Manually
+            </button>
+          </div>
+
+          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+              Supply Execution Channel
+            </h3>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <input
+                type="url"
+                value={atsUrl}
+                onChange={(e) => setAtsUrl(e.target.value)}
+                placeholder="ATS URL (https://boards.greenhouse.io/...)"
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+              <input
+                type="email"
+                value={recruiterEmail}
+                onChange={(e) => setRecruiterEmail(e.target.value)}
+                placeholder="Or recruiter email (hiring@company.com)"
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+            </div>
+            <button
+              type="button"
+              disabled={submitting || (!atsUrl.trim() && !recruiterEmail.trim())}
+              onClick={() =>
+                void runAction(
+                  () =>
+                    supplyLeadChannel(jobId, {
+                      ats_url: atsUrl.trim() || null,
+                      recruiter_email: recruiterEmail.trim() || null,
+                    }).then(() => undefined),
+                  "Channel supplied and moved to AWAITING_APPROVAL",
+                )
+              }
+              className="rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-4 py-2 text-sm font-medium text-emerald-200 hover:bg-emerald-600/30 disabled:opacity-40"
+            >
+              Save Channel &amp; Move to AWAITING_APPROVAL
+            </button>
+          </div>
         </section>
       )}
 

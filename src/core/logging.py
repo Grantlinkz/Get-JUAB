@@ -45,6 +45,7 @@ _QUERY_SECRET_RE = re.compile(
     r"([?&](?:api_key|token|password|secret|authorization|auth|email|phone)=)([^&\s]+)",
     re.IGNORECASE,
 )
+_TELEGRAM_BOT_TOKEN_RE = re.compile(r"(?:\bbot)?\d{6,}:[A-Za-z0-9_-]{20,}\b")
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -65,6 +66,7 @@ def redact_value(value: Any) -> Any:
         sanitized = _EMAIL_RE.sub(REDACTED, sanitized)
         sanitized = _PHONE_RE.sub(REDACTED, sanitized)
         sanitized = _QUERY_SECRET_RE.sub(r"\1" + REDACTED, sanitized)
+        sanitized = _TELEGRAM_BOT_TOKEN_RE.sub(REDACTED, sanitized)
         return sanitized
     if isinstance(value, dict):
         return {

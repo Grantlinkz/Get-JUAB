@@ -3,7 +3,20 @@
 from __future__ import annotations
 
 import re
+from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+AtsPlatform = Literal[
+    "greenhouse",
+    "lever",
+    "ashby",
+    "wellfound",
+    "indeed",
+    "trulyremotework",
+    "trulyremote",
+    "myjobmag",
+    "jobberman",
+]
 
 _ATS_SLUG_HOSTS: dict[str, int] = {
     "boards.greenhouse.io": 0,
@@ -21,6 +34,9 @@ _AGGREGATOR_HOSTS: frozenset[str] = frozenset(
         "trulyremote.co",
         "myjobmag.com",
         "jobberman.com",
+        "t.me",
+        "telegram.me",
+        "telegram.dog",
     }
 )
 
@@ -114,3 +130,27 @@ def extract_employer_entity(company_name: str, canonical_url: str) -> str:
 
     fallback = _normalize_company_name(company_name)
     return fallback or "unknown"
+
+
+def infer_ats_platform(canonical_url: str) -> AtsPlatform | None:
+    """Infer Playwright ATS playbook platform from a canonical job URL."""
+    host = urlparse(canonical_url.strip()).netloc.lower().split(":")[0]
+    if host == "greenhouse.io" or host.endswith(".greenhouse.io"):
+        return "greenhouse"
+    if host == "lever.co" or host.endswith(".lever.co"):
+        return "lever"
+    if host == "ashbyhq.com" or host.endswith(".ashbyhq.com"):
+        return "ashby"
+    if host == "wellfound.com" or host.endswith(".wellfound.com"):
+        return "wellfound"
+    if host == "indeed.com" or host.endswith(".indeed.com"):
+        return "indeed"
+    if host == "trulyremotework.com" or host.endswith(".trulyremotework.com"):
+        return "trulyremotework"
+    if host == "trulyremote.co" or host.endswith(".trulyremote.co"):
+        return "trulyremote"
+    if host == "myjobmag.com" or host.endswith(".myjobmag.com"):
+        return "myjobmag"
+    if host == "jobberman.com" or host.endswith(".jobberman.com"):
+        return "jobberman"
+    return None

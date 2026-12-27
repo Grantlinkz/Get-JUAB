@@ -11,7 +11,6 @@ from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
 from uuid import uuid4
 
 from pydantic import Field
@@ -25,10 +24,14 @@ from src.core.llm_router import LiteLLMRouter, is_local_transport_error
 from src.core.logging import configure_logging, get_logger
 from src.core.schemas.domain import JobSpec, JobState, StrictModel
 from src.core.schemas.fixtures import CandidateFacts, MasterResume
-from src.execution.ats_rpc_client import AtsPlatform, AtsPlatformCircuitBreaker, AtsRpcClient
+from src.execution.ats_rpc_client import AtsPlatformCircuitBreaker, AtsRpcClient
 from src.ingestion.ats_feeds import AtsFeedPoller
 from src.ingestion.freshness import check_url_freshness
 from src.ingestion.polite_crawlers import PlaywrightRenderClient, PoliteBoardCrawler
+from src.ingestion.telegram_ingestion import (
+    TelegramBotIngestor,
+    is_synthetic_telegram_permalink,
+)
 from src.ingestion.tier_b_search import TierBSearchClient
 from src.intelligence.dedup import DedupCandidate, ThreeLayerDeduplicator, compute_content_hash
 from src.intelligence.embedding_backfill import active_embedding_attr, backfill_active_embeddings
@@ -43,7 +46,12 @@ from src.intelligence.prefilter import (
 from src.intelligence.sanitizer import sanitize_text
 from src.intelligence.tailor import ResumeTailor
 from src.interfaces.telegram_bot import TelegramLeadSummary, TelegramSummaryBot
-from src.queue.employer import canonicalize_url, extract_employer_entity, normalize_role_title
+from src.queue.employer import (
+    canonicalize_url,
+    extract_employer_entity,
+    infer_ats_platform,
+    normalize_role_title,
+)
 from src.queue.reaper import reap_expired_leases
 from src.queue.state_machine import retry_or_fail_job, transition_job_state
 from src.queue.worker import LeaseWorker, notify_job_event
@@ -162,30 +170,6 @@ def build_screening_answers(
     return answers, approved_sensitive
 
 
-def infer_ats_platform(canonical_url: str) -> AtsPlatform | None:
-    """Infer Playwright ATS playbook platform from a canonical job URL."""
-    host = urlparse(canonical_url.strip()).netloc.lower().split(":")[0]
-    if host == "greenhouse.io" or host.endswith(".greenhouse.io"):
-        return "greenhouse"
-    if host == "lever.co" or host.endswith(".lever.co"):
-        return "lever"
-    if host == "ashbyhq.com" or host.endswith(".ashbyhq.com"):
-        return "ashby"
-    if host == "wellfound.com" or host.endswith(".wellfound.com"):
-        return "wellfound"
-    if host == "indeed.com" or host.endswith(".indeed.com"):
-        return "indeed"
-    if host == "trulyremotework.com" or host.endswith(".trulyremotework.com"):
-        return "trulyremotework"
-    if host == "trulyremote.co" or host.endswith(".trulyremote.co"):
-        return "trulyremote"
-    if host == "myjobmag.com" or host.endswith(".myjobmag.com"):
-        return "myjobmag"
-    if host == "jobberman.com" or host.endswith(".jobberman.com"):
-        return "jobberman"
-    return None
-
-
 def infer_submission_channel(
     canonical_url: str,
     recipient_email: str | None = None,
@@ -225,6 +209,8 @@ async def ingest_job_specs(
 
         canonical = canonicalize_url(str(spec.canonical_url))
         employer = extract_employer_entity(spec.company_name, canonical)
+        if is_synthetic_telegram_permalink(canonical) and employer == "unknown":
+            employer = spec.employer_entity
         norm_role = normalize_role_title(spec.role_title)
         content_hash = compute_content_hash(clean_desc)
         job_id = spec.job_id or uuid4()
@@ -254,7 +240,7 @@ async def ingest_job_specs(
         if dedup_res.outcome != "unique":
             continue
 
-        if check_freshness:
+        if check_freshness and not is_synthetic_telegram_permalink(canonical):
             freshness = await check_url_freshness(canonical, render_client=render_client)
             if freshness.status != "LIVE_VERIFIED":
                 logger.info(
@@ -379,6 +365,12 @@ async def run_discovery_once(
             for dork in feeds.tier_b.serper_dorks:
                 dork_specs = await tier_b.search_dork(session, dork, trace_id=trace_id)
                 specs.extend(dork_specs)
+
+    if cfg.TELEGRAM_INGEST_ENABLED:
+        tg_ingestor = TelegramBotIngestor(settings=cfg)
+        async with session_factory() as session, session.begin():
+            tg_specs = await tg_ingestor.fetch_updates(session, trace_id=trace_id)
+            specs.extend(tg_specs)
 
     dedup = ThreeLayerDeduplicator(settings=cfg)
     use_litellm_embedder = cfg.LLM_ROUTE_MODE == "local" or bool(cfg.OPENAI_API_KEY.strip())
@@ -652,9 +644,14 @@ class PipelineRunner:
                             active_resume = MasterResume.model_validate(profile_row.resume_json)
                     row.matched_profile_snapshot = active_resume.model_dump(mode="json")
 
+                    source_tier_val: Literal["tier_a", "tier_b", "tier_c"] = (
+                        "tier_b"
+                        if row.source_tier == "tier_b"
+                        else ("tier_c" if row.source_tier == "tier_c" else "tier_a")
+                    )
                     spec = JobSpec(
                         job_id=row.job_id,
-                        source_tier="tier_b" if row.source_tier == "tier_b" else "tier_a",
+                        source_tier=source_tier_val,
                         connector=row.connector,
                         canonical_url=row.canonical_url,  # type: ignore[arg-type]
                         ats_req_id=row.ats_req_id,
@@ -662,6 +659,7 @@ class PipelineRunner:
                         employer_entity=row.employer_entity,
                         role_title=row.role_title,
                         raw_description_sanitized=row.raw_description_sanitized,
+                        recipient_email=row.recipient_email,
                         matched_profile_id=row.matched_profile_id,
                         matched_keywords=list(row.matched_keywords or []),
                         state=state,
@@ -723,7 +721,7 @@ class PipelineRunner:
                     else:
                         row.lease_expires_at = None
                         row.lease_owner = None
-                    if next_hitl == JobState.AWAITING_APPROVAL:
+                    if next_hitl in (JobState.AWAITING_APPROVAL, JobState.NO_CHANNEL):
                         await self._notify_hitl_digest(session, row, next_hitl)
         except Exception as exc:
             logger.error(

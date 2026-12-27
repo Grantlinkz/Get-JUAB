@@ -107,6 +107,12 @@ class Settings(BaseSettings):
     TELEGRAM_CHAT_ID: str = ""
     JUAB_WEB_BASE_URL: str = "http://100.64.0.20:3000"
 
+    # --- Telegram Group Job Ingestion (tier_c / Safe Bot) ---
+    TELEGRAM_INGEST_ENABLED: bool = False
+    TELEGRAM_INGEST_BOT_TOKEN: str = ""
+    TELEGRAM_INGEST_CHAT_IDS: str = ""
+    TELEGRAM_ALLOWED_SENDER_IDS: str = ""
+
     @classmethod
     def settings_customise_sources(
         cls,

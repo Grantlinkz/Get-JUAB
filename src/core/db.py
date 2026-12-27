@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Date,
@@ -115,11 +116,13 @@ class JobRow(Base):
     )
 
     __table_args__ = (
-        CheckConstraint("source_tier IN ('tier_a', 'tier_b')", name="ck_jobs_source_tier"),
+        CheckConstraint(
+            "source_tier IN ('tier_a', 'tier_b', 'tier_c')", name="ck_jobs_source_tier"
+        ),
         CheckConstraint("dedup_flag IN ('none', 'borderline_match')", name="ck_jobs_dedup_flag"),
         CheckConstraint(f"state IN ({_ALL_JOB_STATES_SQL})", name="ck_jobs_state"),
         CheckConstraint(
-            "channel IS NULL OR channel IN ('playwright_ats', 'resend_email')",
+            "channel IS NULL OR channel IN ('playwright_ats', 'resend_email', 'manual_external')",
             name="ck_jobs_channel",
         ),
         Index("ix_jobs_queue_claim", "state", "lease_expires_at", "next_retry_at"),
@@ -224,7 +227,8 @@ class AppliedLedgerRow(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "channel IN ('playwright_ats', 'resend_email')", name="ck_applied_ledger_channel"
+            "channel IN ('playwright_ats', 'resend_email', 'manual_external')",
+            name="ck_applied_ledger_channel",
         ),
         Index("ix_applied_ledger_job_id", "job_id"),
         Index("ix_applied_ledger_ats_req_id", "ats_req_id"),
@@ -300,6 +304,22 @@ class BounceSuppressionRow(Base):
     )
     suppressed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+
+
+class TelegramIngestCursorRow(Base):
+    """Crash-safe per-chat cursor & update offset for Telegram group ingestion."""
+
+    __tablename__ = "telegram_ingest_cursors"
+
+    chat_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    last_message_id: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    update_offset: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
     )
 
 

@@ -371,7 +371,7 @@ async def get_lead_diff(request: Request, job_id: UUID) -> LeadDiffResponse:
 
 
 @router.get("/{job_id}/pdf")
-async def get_lead_pdf(request: Request, job_id: UUID) -> FileResponse:
+async def get_lead_pdf(request: Request, job_id: UUID, download: bool = False) -> FileResponse:
     """Serve the rendered tailored PDF artifact for a lead safely."""
     sf = _get_session_factory(request)
     async with sf() as session:
@@ -399,11 +399,12 @@ async def get_lead_pdf(request: Request, job_id: UUID) -> FileResponse:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Tailored PDF file missing on disk",
             )
+        disposition = "attachment" if download else "inline"
         return FileResponse(
             path=candidate,
             media_type="application/pdf",
             headers={
-                "Content-Disposition": 'inline; filename="resume.pdf"',
+                "Content-Disposition": f'{disposition}; filename="resume.pdf"',
                 "X-Content-Type-Options": "nosniff",
             },
         )
@@ -673,7 +674,7 @@ async def supply_screening_answer(
 
 @router.post("/{job_id}/reconcile", response_model=JobSpec)
 async def reconcile_lead(request: Request, job_id: UUID, body: ReconcileLeadRequest) -> JobSpec:
-    """Reconcile `SUBMIT_UNKNOWN` or `CAPTCHA_PAUSED` lead to `SUBMITTED`, `CONFIRMED`, or `FAILED`."""
+    """Reconcile `SUBMIT_UNKNOWN`, `CAPTCHA_PAUSED`, or `NO_CHANNEL` lead to `SUBMITTED`, `CONFIRMED`, or `FAILED`."""
     sf = _get_session_factory(request)
     async with sf() as session, session.begin():
         job = (
@@ -700,11 +701,25 @@ async def reconcile_lead(request: Request, job_id: UUID, body: ReconcileLeadRequ
                 stage="hitl_reconcile_restore_recovery",
                 clear_lease=True,
             )
-        elif job.state not in {JobState.SUBMIT_UNKNOWN.value, JobState.CAPTCHA_PAUSED.value}:
+        elif job.state not in {
+            JobState.SUBMIT_UNKNOWN.value,
+            JobState.CAPTCHA_PAUSED.value,
+            JobState.NO_CHANNEL.value,
+        }:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"Lead must be in SUBMIT_UNKNOWN or CAPTCHA_PAUSED state, found {job.state}",
+                detail=(
+                    "Lead must be in SUBMIT_UNKNOWN, CAPTCHA_PAUSED, or NO_CHANNEL state, "
+                    f"found {job.state}"
+                ),
             )
+
+        if (
+            job.state == JobState.NO_CHANNEL.value
+            and job.channel is None
+            and body.target_state in {"SUBMITTED", "CONFIRMED"}
+        ):
+            job.channel = "manual_external"
 
         if body.confirmation_id is not None:
             job.confirmation_id = body.confirmation_id

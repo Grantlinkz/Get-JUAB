@@ -114,6 +114,8 @@ VALID_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
     JobState.NO_CHANNEL: frozenset(
         {
             JobState.AWAITING_APPROVAL,
+            JobState.SUBMITTED,
+            JobState.CONFIRMED,
             JobState.EXPIRED,
             JobState.RETRY,
             JobState.FAILED,
