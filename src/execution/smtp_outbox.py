@@ -38,6 +38,10 @@ def _build_email_message(
     return msg
 
 
+class _UncertainSmtpDeliveryError(Exception):
+    """Raised when an error occurs during `DATA`/send and delivery outcome is unknown."""
+
+
 def _send_smtp_sync(
     *,
     host: str,
@@ -48,23 +52,60 @@ def _send_smtp_sync(
     timeout_seconds: float,
 ) -> None:
     tls_context = ssl.create_default_context()
-    if port == 465:
-        with smtplib.SMTP_SSL(
-            host=host,
-            port=port,
-            timeout=timeout_seconds,
-            context=tls_context,
-        ) as server:
-            server.login(username, password)
-            server.send_message(message)
-        return
+    sent = False
+    try:
+        if port == 465:
+            with smtplib.SMTP_SSL(
+                host=host,
+                port=port,
+                timeout=timeout_seconds,
+                context=tls_context,
+            ) as server:
+                server.login(username, password)
+                try:
+                    server.send_message(message)
+                    sent = True
+                except (
+                    smtplib.SMTPRecipientsRefused,
+                    smtplib.SMTPSenderRefused,
+                ):
+                    raise
+                except smtplib.SMTPResponseException as exc:
+                    if exc.smtp_code >= 500 or exc.smtp_code < 400:
+                        raise
+                    raise _UncertainSmtpDeliveryError(type(exc).__name__) from exc
+                except (smtplib.SMTPException, OSError, TimeoutError) as exc:
+                    raise _UncertainSmtpDeliveryError(type(exc).__name__) from exc
+            return
 
-    with smtplib.SMTP(host=host, port=port, timeout=timeout_seconds) as server:
-        server.ehlo()
-        server.starttls(context=tls_context)
-        server.ehlo()
-        server.login(username, password)
-        server.send_message(message)
+        with smtplib.SMTP(host=host, port=port, timeout=timeout_seconds) as server:
+            server.ehlo()
+            server.starttls(context=tls_context)
+            server.ehlo()
+            server.login(username, password)
+            try:
+                server.send_message(message)
+                sent = True
+            except (
+                smtplib.SMTPRecipientsRefused,
+                smtplib.SMTPSenderRefused,
+            ):
+                raise
+            except smtplib.SMTPResponseException as exc:
+                if exc.smtp_code >= 500 or exc.smtp_code < 400:
+                    raise
+                raise _UncertainSmtpDeliveryError(type(exc).__name__) from exc
+            except (smtplib.SMTPException, OSError, TimeoutError) as exc:
+                raise _UncertainSmtpDeliveryError(type(exc).__name__) from exc
+    except (smtplib.SMTPException, OSError, TimeoutError) as exc:
+        if sent:
+            logger.warning(
+                "gmail_smtp_cleanup_error_after_send",
+                stage="gmail_smtp_send",
+                error_type=type(exc).__name__,
+            )
+            return
+        raise
 
 
 class GmailSmtpOutbox(ResendOutbox):
@@ -136,11 +177,43 @@ class GmailSmtpOutbox(ResendOutbox):
                 message=message,
                 timeout_seconds=self._timeout_seconds,
             )
-        except (smtplib.SMTPAuthenticationError, smtplib.SMTPRecipientsRefused) as exc:
+        except _UncertainSmtpDeliveryError as exc:
+            logger.warning(
+                "gmail_smtp_uncertain_delivery",
+                stage="gmail_smtp_send",
+                error_type=str(exc),
+            )
+            # Return 200 without provider id so ResendOutbox routes to SUBMIT_UNKNOWN.
+            return httpx.Response(200, json={})
+        except smtplib.SMTPAuthenticationError as exc:
+            if 400 <= exc.smtp_code < 500:
+                logger.warning(
+                    "gmail_smtp_transient_auth_error",
+                    stage="gmail_smtp_send",
+                    smtp_code=exc.smtp_code,
+                )
+                raise httpx.ConnectError(f"smtp_{exc.smtp_code}") from exc
             logger.warning(
                 "gmail_smtp_permanent_error",
                 stage="gmail_smtp_send",
                 error_type=type(exc).__name__,
+                smtp_code=exc.smtp_code,
+            )
+            return httpx.Response(422, json={"error": type(exc).__name__})
+        except smtplib.SMTPRecipientsRefused as exc:
+            codes = [int(code) for code, _msg in exc.recipients.values() if isinstance(code, int)]
+            if codes and all(400 <= c < 500 for c in codes):
+                logger.warning(
+                    "gmail_smtp_transient_recipient_error",
+                    stage="gmail_smtp_send",
+                    smtp_codes=codes,
+                )
+                raise httpx.ConnectError(f"smtp_{codes[0]}") from exc
+            logger.warning(
+                "gmail_smtp_permanent_error",
+                stage="gmail_smtp_send",
+                error_type=type(exc).__name__,
+                smtp_codes=codes,
             )
             return httpx.Response(422, json={"error": type(exc).__name__})
         except smtplib.SMTPResponseException as exc:

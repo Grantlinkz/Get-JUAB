@@ -50,67 +50,82 @@ async def backfill_active_embeddings(
     ledger_col = getattr(AppliedLedgerRow, attr)
 
     job_cutoff = reference - timedelta(days=_JOB_BACKFILL_DAYS)
-    missing_jobs = list(
-        (
-            await session.execute(
-                select(JobRow)
-                .where(JobRow.discovered_at >= job_cutoff, job_col.is_(None))
-                .order_by(JobRow.discovered_at.desc())
-                .limit(batch_size)
-            )
-        )
-        .scalars()
-        .all()
-    )
-
     jobs_backfilled = 0
-    if missing_jobs:
+    while True:
+        missing_jobs = list(
+            (
+                await session.execute(
+                    select(JobRow)
+                    .where(JobRow.discovered_at >= job_cutoff, job_col.is_(None))
+                    .order_by(JobRow.discovered_at.desc())
+                    .limit(batch_size)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not missing_jobs:
+            break
         texts = [_format_job_text(r.role_title, r.raw_description_sanitized) for r in missing_jobs]
         vectors = await embedder.embed(texts, session=session, trace_id="backfill-jobs")
+        batch_count = 0
         for row, vec in zip(missing_jobs, vectors, strict=True):
-            setattr(row, attr, vec)
-            jobs_backfilled += 1
+            if vec is not None:
+                setattr(row, attr, vec)
+                jobs_backfilled += 1
+                batch_count += 1
+        if batch_count == 0 or len(missing_jobs) < batch_size:
+            break
 
     ledger_cutoff = reference - timedelta(days=_LEDGER_BACKFILL_DAYS)
-    missing_ledger_pairs = list(
-        (
-            await session.execute(
-                select(AppliedLedgerRow, JobRow)
-                .join(JobRow, AppliedLedgerRow.job_id == JobRow.job_id)
-                .where(
-                    ledger_col.is_(None),
-                    AppliedLedgerRow.applied_at >= ledger_cutoff,
-                    or_(
-                        AppliedLedgerRow.expires_at.is_(None),
-                        AppliedLedgerRow.expires_at > reference,
-                    ),
-                )
-                .order_by(AppliedLedgerRow.applied_at.desc())
-                .limit(batch_size)
-            )
-        ).all()
-    )
-
     ledger_backfilled = 0
-    to_embed_ledger: list[tuple[AppliedLedgerRow, JobRow]] = []
-    for ledger_row, job_row in missing_ledger_pairs:
-        existing_vec = getattr(job_row, attr)
-        if existing_vec is not None:
-            setattr(ledger_row, attr, list(existing_vec))
-            ledger_backfilled += 1
-        else:
-            to_embed_ledger.append((ledger_row, job_row))
+    while True:
+        missing_ledger_pairs = list(
+            (
+                await session.execute(
+                    select(AppliedLedgerRow, JobRow)
+                    .join(JobRow, AppliedLedgerRow.job_id == JobRow.job_id)
+                    .where(
+                        ledger_col.is_(None),
+                        AppliedLedgerRow.applied_at >= ledger_cutoff,
+                        or_(
+                            AppliedLedgerRow.expires_at.is_(None),
+                            AppliedLedgerRow.expires_at > reference,
+                        ),
+                    )
+                    .order_by(AppliedLedgerRow.applied_at.desc())
+                    .limit(batch_size)
+                )
+            ).all()
+        )
+        if not missing_ledger_pairs:
+            break
 
-    if to_embed_ledger:
-        texts = [
-            _format_job_text(job_row.role_title, job_row.raw_description_sanitized)
-            for _, job_row in to_embed_ledger
-        ]
-        vectors = await embedder.embed(texts, session=session, trace_id="backfill-ledger")
-        for (ledger_row, job_row), vec in zip(to_embed_ledger, vectors, strict=True):
-            setattr(ledger_row, attr, vec)
-            setattr(job_row, attr, vec)
-            ledger_backfilled += 1
+        batch_count = 0
+        to_embed_ledger: list[tuple[AppliedLedgerRow, JobRow]] = []
+        for ledger_row, job_row in missing_ledger_pairs:
+            existing_vec = getattr(job_row, attr)
+            if existing_vec is not None:
+                setattr(ledger_row, attr, list(existing_vec))
+                ledger_backfilled += 1
+                batch_count += 1
+            else:
+                to_embed_ledger.append((ledger_row, job_row))
+
+        if to_embed_ledger:
+            texts = [
+                _format_job_text(job_row.role_title, job_row.raw_description_sanitized)
+                for _, job_row in to_embed_ledger
+            ]
+            vectors = await embedder.embed(texts, session=session, trace_id="backfill-ledger")
+            for (ledger_row, job_row), vec in zip(to_embed_ledger, vectors, strict=True):
+                if vec is not None:
+                    setattr(ledger_row, attr, vec)
+                    setattr(job_row, attr, vec)
+                    ledger_backfilled += 1
+                    batch_count += 1
+        if batch_count == 0 or len(missing_ledger_pairs) < batch_size:
+            break
 
     if jobs_backfilled or ledger_backfilled:
         logger.info(

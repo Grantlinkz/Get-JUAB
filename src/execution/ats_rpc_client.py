@@ -33,14 +33,26 @@ _BREAKER_TRIGGER_STATUSES: frozenset[str] = frozenset({"CAPTCHA_PAUSED", "BOT_BL
 class AtsPlatformCircuitBreaker:
     """Per-platform circuit breaker pausing execution after consecutive blocks/expiries."""
 
-    def __init__(self, *, threshold: int = 3) -> None:
+    def __init__(self, *, threshold: int = 3, cooldown_seconds: float = 300.0) -> None:
         self._threshold = max(1, threshold)
+        self._cooldown_seconds = max(0.0, cooldown_seconds)
         self._consecutive_blocks: dict[str, int] = {}
-        self._tripped: set[str] = set()
+        self._tripped_at: dict[str, float] = {}
 
     def is_tripped(self, platform: AtsPlatform) -> bool:
         """Return True if execution for `platform` is currently paused."""
-        return platform in self._tripped
+        tripped_ts = self._tripped_at.get(platform)
+        if tripped_ts is None:
+            return False
+        if (
+            self._cooldown_seconds > 0.0
+            and (time.monotonic() - tripped_ts) >= self._cooldown_seconds
+        ):
+            # Allow a single controlled recovery probe after cooldown expires.
+            self._tripped_at.pop(platform, None)
+            self._consecutive_blocks[platform] = max(0, self._threshold - 1)
+            return False
+        return True
 
     def consecutive_blocks(self, platform: AtsPlatform) -> int:
         """Return current consecutive block count for `platform`."""
@@ -49,15 +61,15 @@ class AtsPlatformCircuitBreaker:
     def reset(self, platform: AtsPlatform) -> None:
         """Manually reset the circuit breaker for `platform` after session refresh."""
         self._consecutive_blocks.pop(platform, None)
-        self._tripped.discard(platform)
+        self._tripped_at.pop(platform, None)
 
     def record_outcome(self, platform: AtsPlatform, rpc_status: str) -> bool:
         """Record an RPC outcome; return True if this outcome newly tripped the breaker."""
         if rpc_status in _BREAKER_TRIGGER_STATUSES:
             count = self._consecutive_blocks.get(platform, 0) + 1
             self._consecutive_blocks[platform] = count
-            if count >= self._threshold and platform not in self._tripped:
-                self._tripped.add(platform)
+            if count >= self._threshold and platform not in self._tripped_at:
+                self._tripped_at[platform] = time.monotonic()
                 logger.warning(
                     "ats_circuit_breaker_tripped",
                     ats_platform=platform,
@@ -69,6 +81,7 @@ class AtsPlatformCircuitBreaker:
             return False
         if rpc_status in {"SUBMITTED", "READY_TO_SUBMIT", "PAUSED_QUESTION"}:
             self._consecutive_blocks[platform] = 0
+            self._tripped_at.pop(platform, None)
         return False
 
 
@@ -269,17 +282,35 @@ class AtsRpcClient:
                 ats_platform=ats_platform,
                 stage="ats_circuit_breaker",
             )
+            defer_until = datetime.now(UTC) + timedelta(minutes=5)
             async with session_factory() as session, session.begin():
-                updated = await retry_or_fail_job(
-                    session,
-                    job_id,
-                    stage="ats_circuit_breaker_paused",
-                    max_retries=max_retries,
-                )
+                job = (
+                    await session.execute(
+                        select(JobRow).where(JobRow.job_id == job_id).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if job is None:
+                    raise ValueError(f"Job {job_id} not found")
+                if job.state == JobState.RETRY.value:
+                    job.next_retry_at = defer_until
+                    job.lease_owner = None
+                    job.lease_expires_at = None
+                    job.updated_at = datetime.now(UTC)
+                    final_state = JobState.RETRY
+                else:
+                    updated = await transition_job_state(
+                        session,
+                        job_id,
+                        JobState.RETRY,
+                        stage="ats_circuit_breaker_paused",
+                        next_retry_at=defer_until,
+                        clear_lease=True,
+                    )
+                    final_state = JobState(updated.state)
                 return AtsSubmissionOutcome(
                     job_id=job_id,
                     rpc_status="BOT_BLOCKED",
-                    job_state=JobState(updated.state),
+                    job_state=final_state,
                 )
 
         # 1. Commit SUBMITTING + lease BEFORE external RPC dispatch (crash-recoverability invariant).

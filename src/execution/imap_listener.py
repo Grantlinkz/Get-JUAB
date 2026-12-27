@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from datetime import UTC, datetime
 from email.parser import BytesHeaderParser
 
@@ -48,12 +49,23 @@ class AsyncImapListener:
     @staticmethod
     def _close_client_transport(client: aioimaplib.IMAP4 | aioimaplib.IMAP4_SSL) -> None:
         client_task = getattr(client, "_client_task", None)
-        if client_task is not None and not client_task.done():
-            client_task.cancel()
+        if client_task is not None:
+            done_fn = getattr(client_task, "done", None)
+            is_done = done_fn() if callable(done_fn) else True
+            if inspect.iscoroutine(is_done):
+                is_done.close()
+            elif not is_done:
+                cancel_res = client_task.cancel()
+                if inspect.iscoroutine(cancel_res):
+                    cancel_res.close()
         protocol = getattr(client, "protocol", None)
         transport = getattr(protocol, "transport", None)
         if transport is not None:
-            transport.close()
+            close_fn = getattr(transport, "close", None)
+            if callable(close_fn):
+                close_res = close_fn()
+                if inspect.iscoroutine(close_res):
+                    close_res.close()
 
     async def _connect(self) -> aioimaplib.IMAP4 | aioimaplib.IMAP4_SSL:
         client: aioimaplib.IMAP4 | aioimaplib.IMAP4_SSL

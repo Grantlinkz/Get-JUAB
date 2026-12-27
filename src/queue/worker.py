@@ -168,9 +168,14 @@ class LeaseWorker:
                                 .with_for_update()
                             )
                         ).scalar_one_or_none()
-                        if row is not None and row.state not in (
-                            JobState.SUBMITTING.value,
-                            JobState.SENDING.value,
+                        if (
+                            row is not None
+                            and row.lease_owner == self._worker_id
+                            and row.state
+                            not in (
+                                JobState.SUBMITTING.value,
+                                JobState.SENDING.value,
+                            )
                         ):
                             row.lease_owner = None
                             row.lease_expires_at = None

@@ -183,7 +183,15 @@ async def _rerender_pdf_for_job(
         for a in audits
     ]
     artifacts_dir: Path = getattr(request.app.state, "artifacts_dir", _DEFAULT_ARTIFACTS_DIR)
-    base_dir = Path(job.pdf_path).parent if job.pdf_path else artifacts_dir
+    if job.pdf_path:
+        existing_pdf = Path(job.pdf_path)
+        base_dir = (
+            existing_pdf.parent
+            if existing_pdf.is_absolute()
+            else (artifacts_dir / existing_pdf).parent
+        )
+    else:
+        base_dir = artifacts_dir
     output_path = base_dir / f"{job.job_id}-{uuid4().hex[:8]}.pdf"
     tmp_output_path = output_path.with_name(f".{output_path.name}.tmp")
 

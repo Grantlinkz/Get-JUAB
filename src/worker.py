@@ -295,11 +295,21 @@ async def run_discovery_once(
 
     dedup = ThreeLayerDeduplicator(settings=cfg)
     render_client = AtsRpcClient(settings=cfg) if cfg.PLAYWRIGHT_RPC_URL.strip() else None
+    use_litellm_embedder = cfg.LLM_ROUTE_MODE == "local" or bool(cfg.OPENAI_API_KEY.strip())
+    discovery_embedder: Embedder | None = (
+        LiteLLMEmbedder(
+            llm_router=LiteLLMRouter(settings=cfg, budget_governor=BudgetGovernor(cfg)),
+            settings=cfg,
+        )
+        if use_litellm_embedder
+        else None
+    )
     async with session_factory() as session, session.begin():
         inserted = await ingest_job_specs(
             session,
             specs,
             deduplicator=dedup,
+            embedder=discovery_embedder,
             check_freshness=True,
             render_client=render_client,
             max_insert=feeds.max_jobs_per_run,
@@ -368,7 +378,7 @@ class PipelineRunner:
         """Advance a single claimed `JobRow` through the pipeline until a HITL/terminal state."""
         job_id = job.job_id
         if (
-            job.state == JobState.VERIFIED.value
+            job.state in (JobState.VERIFIED.value, JobState.RETRY.value)
             and job.approved_at is not None
             and job.channel == "playwright_ats"
             and job.pdf_path
@@ -397,10 +407,28 @@ class PipelineRunner:
                 state = JobState(row.state)
                 if state == JobState.RETRY:
                     if row.geo_evaluation is not None:
+                        await transition_job_state(
+                            session,
+                            row.job_id,
+                            JobState.GEO_APPROVED,
+                            stage="retry_resume_geo_approved",
+                        )
                         state = JobState.GEO_APPROVED
                     elif row.archetype is not None:
+                        await transition_job_state(
+                            session,
+                            row.job_id,
+                            JobState.LIVE_VERIFIED,
+                            stage="retry_resume_live_verified",
+                        )
                         state = JobState.LIVE_VERIFIED
                     else:
+                        await transition_job_state(
+                            session,
+                            row.job_id,
+                            JobState.DISCOVERED,
+                            stage="retry_resume_discovered",
+                        )
                         state = JobState.DISCOVERED
 
                 if state == JobState.DISCOVERED:
@@ -435,7 +463,13 @@ class PipelineRunner:
                         raise
                     row.archetype = pre.matched_archetype
                     emb_attr = active_embedding_attr(self._settings)
-                    if pre.job_embedding and getattr(row, emb_attr) is None:
+                    expected_dim = 768 if emb_attr == "description_embedding_768" else 1536
+                    if (
+                        pre.job_embedding
+                        and getattr(row, emb_attr) is None
+                        and not isinstance(self._embedder, DeterministicHashEmbedder)
+                        and len(pre.job_embedding) == expected_dim
+                    ):
                         setattr(row, emb_attr, list(pre.job_embedding))
                     if not pre.passed_floor:
                         await transition_job_state(
@@ -523,7 +557,10 @@ class PipelineRunner:
                         output_path=out_pdf,
                         job_id=row.job_id,
                     )
-                    row.pdf_path = str(out_pdf)
+                    try:
+                        row.pdf_path = out_pdf.relative_to(self._artifacts_dir).as_posix()
+                    except ValueError:
+                        row.pdf_path = str(out_pdf)
                     row.pdf_page_count = synth.page_count
 
                     if tailor_res.final_state == JobState.TAILORED:
