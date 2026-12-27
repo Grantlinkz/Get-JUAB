@@ -63,11 +63,11 @@ alembic upgrade head
 uvicorn src.main:app --host 127.0.0.1 --port 8000
 ```
 
-### 4. Temporary Gmail SMTP Email Option (Optional)
-If you do not have a verified Resend custom domain yet, you can temporarily send `resend_email` jobs via Gmail SMTP (`GmailSmtpOutbox` in [`src/execution/smtp_outbox.py`](src/execution/smtp_outbox.py)):
-1. Set `EMAIL_TRANSPORT=gmail_smtp` in `.env`.
+### 4. Temporary Gmail SMTP Email Adapter (Requires Worker Integration)
+`GmailSmtpOutbox` and `create_email_outbox` in [`src/execution/smtp_outbox.py`](src/execution/smtp_outbox.py) provide an adapter for Gmail SMTP (`EMAIL_TRANSPORT=gmail_smtp`) that shares `ResendOutbox` state & IMAP reconciliation contracts. Note that the worker `SENDING` execution loop and IMAP reconciliation wiring must be connected to `create_email_outbox` before this toggle dispatches email in production; until then, `GmailSmtpOutbox` is callable programmatically via `create_email_outbox(...)`:
+1. Set `EMAIL_TRANSPORT=gmail_smtp` in `.env` when integrating `create_email_outbox`.
 2. Configure `IMAP_HOST=imap.gmail.com`, `IMAP_PORT=993`, `IMAP_USER=<you>@gmail.com`, and `IMAP_PASSWORD=<16-char Google App Password>` (or set `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM_EMAIL` separately).
-3. To disable and switch back to Resend at any time, set `EMAIL_TRANSPORT=resend`.
+3. To select Resend instead, set `EMAIL_TRANSPORT=resend`.
 
 ---
 
