@@ -44,9 +44,11 @@ Styled with Tailwind CSS v4 (`@import "tailwindcss";`) using `slate` neutrals an
 
 ## Layout Patterns
 
-- **Top Navigation (`web/src/app/layout.tsx`)**: Full-width header with `border-b border-slate-800 bg-slate-900/80 backdrop-blur`, `max-w-7xl` container, `Get JUAB v1.1` brand link, `Lead Queue` (`/`) and `Observability` (`/observability`) nav links, and a `Tailscale HITL · UTC+1` pill.
-- **Lead Queue (`/`, `web/src/app/page.tsx`)**: Header with attention count + `Refresh` action, 3-column filter bar (`State`, `Channel`, `Archetype`), and a paginated (`25/page`) lead table with semantic state badges.
+- **Top Navigation (`web/src/app/layout.tsx`)**: Full-width header with `border-b border-slate-800 bg-slate-900/80 backdrop-blur`, `max-w-7xl` container, `Get JUAB v1.1` brand link, `Lead Queue` (`/`), `Resumes` (`/resumes`), and `Observability` (`/observability`) nav links, and a `Tailscale HITL · UTC+1` pill.
+- **Lead Queue (`/`, `web/src/app/page.tsx`)**: Header with attention count + `Refresh` action, unconfirmed-profile warning banner, 3-column filter bar (`State`, `Channel`, `Archetype`), and a paginated (`25/page`) lead table with semantic state badges.
 - **Lead Diff & HITL Triage (`/leads/[job_id]`, `web/src/app/leads/[job_id]/page.tsx`)**: Live dwell-time counter (flagging `< 10s` rubber-stamping), `GeoEvaluation` & PDF metadata summary, side-by-side/per-bullet `master_resume.json` vs. tailored diff cards with NLI verdict badges, and state-gated HITL action forms (`approve`, `reject`, `geo-review`, `channel`, `screening-answer`, `reconcile`).
+- **Playwright Handoff & Session Recovery (`/leads/[job_id]/handoff`, `web/src/app/leads/[job_id]/handoff/page.tsx`)**: Tailscale-only handoff instructions for refreshing authenticated `storage_state` (`auth_refresh`) and completing or reconciling paused applications.
+- **Resume Profiles (`/resumes`, `web/src/app/resumes/page.tsx`)**: Multi-resume profile manager (max 5 active slots) supporting `.pdf`/`.docx`/`.txt`/`.json` upload and in-place replacement, entailed keyword management/regeneration, per-bullet ground-truth editing, confirmation toggling, and archive/delete.
 - **Observability (`/observability`, `web/src/app/observability/page.tsx`)**: 4-column KPI grid (Monthly Spend vs. `<= $50/mo` Budget Governor bar, Daily Variable Spend + Tier B throttle status, NLI False Rejection / Fallback-to-Master rates, Median Dwell Time) plus funnel counts and connector health tables.
 
 ## Icons
