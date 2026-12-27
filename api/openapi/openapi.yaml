@@ -191,6 +191,12 @@ paths:
       operationId: getLeadPdf
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
+        - name: download
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: Rendered PDF binary stream
@@ -404,7 +410,7 @@ paths:
 
   /v1/leads/{job_id}/reconcile:
     post:
-      summary: Reconcile SUBMIT_UNKNOWN, CAPTCHA_PAUSED, or restore-recovered SUBMITTING lead
+      summary: Reconcile SUBMIT_UNKNOWN, CAPTCHA_PAUSED, NO_CHANNEL, or restore-recovered SUBMITTING lead
       operationId: reconcileLead
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
@@ -433,6 +439,45 @@ paths:
                 $ref: "#/components/schemas/JobSpec"
         "404":
           $ref: "#/components/responses/NotFoundError"
+
+  /v1/ingest/telegram:
+    post:
+      summary: Ingest a Telegram Bot API Update payload into tier_c discovery
+      operationId: ingestTelegramUpdate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+              properties:
+                update_id:
+                  type: ["integer", "null"]
+                message:
+                  type: ["object", "null"]
+                channel_post:
+                  type: ["object", "null"]
+      responses:
+        "200":
+          description: Telegram update processed
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [parsed, accepted]
+                properties:
+                  parsed:
+                    type: integer
+                  accepted:
+                    type: integer
+        "403":
+          description: Telegram ingestion is disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /v1/webhooks/resend:
     post:
@@ -733,7 +778,7 @@ components:
           format: uuid
         source_tier:
           type: string
-          enum: [tier_a, tier_b]
+          enum: [tier_a, tier_b, tier_c]
         connector:
           type: string
           minLength: 1
@@ -1065,7 +1110,7 @@ components:
           type: ["string", "null"]
         channel:
           type: string
-          enum: [playwright_ats, resend_email]
+          enum: [playwright_ats, resend_email, manual_external]
         applied_at:
           type: string
           format: date-time
