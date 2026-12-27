@@ -27,7 +27,7 @@ async function proxyRequest(
   }
 
   const hasBody = request.method !== "GET" && request.method !== "HEAD";
-  const body = hasBody ? await request.text() : undefined;
+  const body = hasBody ? await request.arrayBuffer() : undefined;
 
   try {
     const upstream = await fetch(upstreamUrl, {
@@ -37,13 +37,15 @@ async function proxyRequest(
       cache: "no-store",
     });
 
-    const text = await upstream.text();
+    const payload = await upstream.arrayBuffer();
     const resHeaders = new Headers();
-    const upstreamType = upstream.headers.get("content-type");
-    if (upstreamType) {
-      resHeaders.set("content-type", upstreamType);
+    for (const key of ["content-type", "content-disposition", "x-content-type-options"]) {
+      const val = upstream.headers.get(key);
+      if (val) {
+        resHeaders.set(key, val);
+      }
     }
-    return new NextResponse(text, {
+    return new NextResponse(payload, {
       status: upstream.status,
       headers: resHeaders,
     });
@@ -70,6 +72,13 @@ export async function POST(
 }
 
 export async function PUT(
+  request: NextRequest,
+  context: { params: Promise<{ path: string[] }> },
+): Promise<NextResponse> {
+  return proxyRequest(request, context);
+}
+
+export async function PATCH(
   request: NextRequest,
   context: { params: Promise<{ path: string[] }> },
 ): Promise<NextResponse> {

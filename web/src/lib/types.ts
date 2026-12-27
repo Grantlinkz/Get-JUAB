@@ -43,6 +43,9 @@ export interface JobSpec {
   employer_entity: string;
   role_title: string;
   raw_description_sanitized: string;
+  recipient_email?: string | null;
+  matched_profile_id?: string | null;
+  matched_keywords?: string[];
   state: JobState;
   missing_question?: string | null;
   discovered_at: string;
@@ -86,6 +89,106 @@ export interface LeadDiffResponse {
   audits: EntailmentAudit[];
   pdf_page_count: number | null;
   ats_parse_accuracy: number | null;
+  matched_profile_name?: string | null;
+  matched_keywords?: string[];
+  matched_profile_snapshot?: MasterResume | null;
+}
+
+export interface BulletMetric {
+  raw: string;
+  value: number;
+  unit: string;
+}
+
+export interface MasterBullet {
+  bullet_id: string;
+  text: string;
+  metrics: BulletMetric[];
+  skills: string[];
+}
+
+export interface MasterRole {
+  role_id: string;
+  company: string;
+  title: string;
+  location: string;
+  start_date: string;
+  end_date: string | null;
+  is_recent: boolean;
+  bullets: MasterBullet[];
+}
+
+export interface CandidateProfile {
+  full_name: string;
+  headline: string;
+  location: string;
+  timezone: string;
+  utc_offset_hours: number;
+  email: string;
+  phone: string;
+  github_url: string;
+  linkedin_url: string;
+  summary: string;
+}
+
+export interface EducationEntry {
+  institution: string;
+  degree: string;
+  graduation_year: number;
+  location: string;
+}
+
+export interface MasterResume {
+  schema_version: string;
+  profile: CandidateProfile;
+  roles: MasterRole[];
+  skills: string[];
+  education: EducationEntry[];
+}
+
+export interface ResumeProfileSpec {
+  profile_id: string;
+  name: string;
+  version: number;
+  keywords: string[];
+  resume_json: MasterResume;
+  is_active: boolean;
+  is_confirmed: boolean;
+  archived_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ResumeProfileSummary {
+  profile_id: string;
+  name: string;
+  version: number;
+  keywords: string[];
+  is_active: boolean;
+  is_confirmed: boolean;
+  bullet_count: number;
+  role_count: number;
+  has_embedding_1536: boolean;
+  has_embedding_768: boolean;
+  warnings: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ResumesListResponse {
+  items: ResumeProfileSummary[];
+  total: number;
+  max_profiles: number;
+}
+
+export interface ResumeProfileDetail {
+  profile: ResumeProfileSpec;
+  warnings: string[];
+}
+
+export interface DeleteResumeResponse {
+  profile_id: string;
+  action: "archived" | "deleted";
 }
 
 export interface ObservabilitySummary {

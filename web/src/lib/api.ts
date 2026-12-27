@@ -1,8 +1,13 @@
 import type {
+  DeleteResumeResponse,
   JobSpec,
   LeadDiffResponse,
   LeadsListResponse,
+  MasterResume,
   ObservabilitySummary,
+  ResumeProfileDetail,
+  ResumeProfileSummary,
+  ResumesListResponse,
 } from "./types";
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -116,4 +121,82 @@ export async function reconcileLead(
 
 export async function fetchObservabilitySummary(): Promise<ObservabilitySummary> {
   return requestJson<ObservabilitySummary>("/v1/observability/summary");
+}
+
+export function getLeadPdfUrl(jobId: string): string {
+  return `/api/v1/leads/${jobId}/pdf`;
+}
+
+export async function fetchResumes(): Promise<ResumesListResponse> {
+  return requestJson<ResumesListResponse>("/v1/resumes");
+}
+
+export async function fetchResumeDetail(profileId: string): Promise<ResumeProfileDetail> {
+  return requestJson<ResumeProfileDetail>(`/v1/resumes/${profileId}`);
+}
+
+async function requestMultipart<T>(
+  path: string,
+  method: "POST" | "PUT",
+  formData: FormData,
+): Promise<T> {
+  const res = await fetch(`/api${path}`, {
+    method,
+    body: formData,
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    let message = `Request failed (${res.status})`;
+    try {
+      const errBody = (await res.json()) as { message?: string; detail?: string };
+      message = errBody.message ?? errBody.detail ?? message;
+    } catch {
+      // ignore non-JSON error body
+    }
+    throw new Error(message);
+  }
+  return (await res.json()) as T;
+}
+
+export async function uploadResume(formData: FormData): Promise<ResumeProfileDetail> {
+  return requestMultipart<ResumeProfileDetail>("/v1/resumes", "POST", formData);
+}
+
+export async function replaceResume(
+  profileId: string,
+  formData: FormData,
+): Promise<ResumeProfileDetail> {
+  return requestMultipart<ResumeProfileDetail>(`/v1/resumes/${profileId}`, "PUT", formData);
+}
+
+export async function regenerateResumeKeywords(
+  profileId: string,
+  payload: { keywords?: string[] | null; auto_generate?: boolean },
+): Promise<ResumeProfileSummary> {
+  return requestJson<ResumeProfileSummary>(`/v1/resumes/${profileId}/keywords`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateResume(
+  profileId: string,
+  payload: {
+    name?: string | null;
+    keywords?: string[] | null;
+    is_active?: boolean | null;
+    is_confirmed?: boolean | null;
+    resume_json?: MasterResume | null;
+  },
+): Promise<ResumeProfileDetail> {
+  return requestJson<ResumeProfileDetail>(`/v1/resumes/${profileId}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteResume(profileId: string): Promise<DeleteResumeResponse> {
+  return requestJson<DeleteResumeResponse>(`/v1/resumes/${profileId}`, {
+    method: "DELETE",
+  });
 }

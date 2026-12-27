@@ -172,6 +172,39 @@ paths:
                     type: ["integer", "null"]
                   ats_parse_accuracy:
                     type: ["number", "null"]
+                  matched_profile_name:
+                    type: ["string", "null"]
+                  matched_keywords:
+                    type: array
+                    items:
+                      type: string
+                  matched_profile_snapshot:
+                    oneOf:
+                      - $ref: "#/components/schemas/MasterResume"
+                      - type: "null"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /v1/leads/{job_id}/pdf:
+    get:
+      summary: Stream rendered tailored PDF artifact
+      operationId: getLeadPdf
+      parameters:
+        - $ref: "#/components/parameters/JobIdParam"
+      responses:
+        "200":
+          description: Rendered PDF binary stream
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+        "403":
+          description: Invalid PDF artifact path
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "404":
           $ref: "#/components/responses/NotFoundError"
 
@@ -437,6 +470,179 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /v1/resumes:
+    get:
+      summary: List non-archived resume profiles
+      operationId: listResumes
+      responses:
+        "200":
+          description: List of active/unarchived resume profiles (max 5)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResumesListResponse"
+    post:
+      summary: Upload and parse a new resume profile
+      operationId: createResume
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, name]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 120
+                keywords:
+                  type: string
+                auto_generate_keywords:
+                  type: boolean
+                  default: true
+      responses:
+        "201":
+          description: Created resume profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResumeProfileDetail"
+        "422":
+          description: Validation error or max-5 profile cap exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Daily resume parse/keyword limit reached
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/resumes/{profile_id}:
+    get:
+      summary: Get resume profile details
+      operationId: getResumeDetail
+      parameters:
+        - $ref: "#/components/parameters/ProfileIdParam"
+      responses:
+        "200":
+          description: Resume profile details and warnings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResumeProfileDetail"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+    put:
+      summary: Replace resume profile file in-place
+      operationId: replaceResume
+      parameters:
+        - $ref: "#/components/parameters/ProfileIdParam"
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                name:
+                  type: string
+                keywords:
+                  type: string
+                auto_generate_keywords:
+                  type: boolean
+                  default: true
+      responses:
+        "200":
+          description: Replaced resume profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResumeProfileDetail"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "422":
+          description: Upload validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      summary: Update resume profile metadata, keywords, confirmation, or bullets
+      operationId: updateResume
+      parameters:
+        - $ref: "#/components/parameters/ProfileIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResumeProfileUpdate"
+      responses:
+        "200":
+          description: Updated resume profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResumeProfileDetail"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+    delete:
+      summary: Archive or delete a resume profile
+      operationId: deleteResume
+      parameters:
+        - $ref: "#/components/parameters/ProfileIdParam"
+      responses:
+        "200":
+          description: Profile archived (if referenced) or deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteResumeResponse"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /v1/resumes/{profile_id}/keywords:
+    post:
+      summary: Regenerate or update entailed keywords for a resume profile
+      operationId: regenerateResumeKeywords
+      parameters:
+        - $ref: "#/components/parameters/ProfileIdParam"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                keywords:
+                  type: ["array", "null"]
+                  items:
+                    type: string
+                auto_generate:
+                  type: boolean
+                  default: true
+      responses:
+        "200":
+          description: Updated profile summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResumeProfileSummary"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
   /v1/observability/summary:
     get:
       summary: Pipeline funnel, unit economics, NLI/geo quality, and connector health
@@ -453,6 +659,13 @@ components:
   parameters:
     JobIdParam:
       name: job_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ProfileIdParam:
+      name: profile_id
       in: path
       required: true
       schema:
@@ -542,6 +755,15 @@ components:
         raw_description_sanitized:
           type: string
           minLength: 1
+        recipient_email:
+          type: ["string", "null"]
+        matched_profile_id:
+          type: ["string", "null"]
+          format: uuid
+        matched_keywords:
+          type: array
+          items:
+            type: string
         state:
           $ref: "#/components/schemas/JobState"
         missing_question:
@@ -552,6 +774,178 @@ components:
         trace_id:
           type: string
           minLength: 1
+
+    MasterResume:
+      type: object
+      additionalProperties: false
+      required: [schema_version, profile, roles, skills, education]
+      properties:
+        schema_version:
+          type: string
+        profile:
+          type: object
+        roles:
+          type: array
+          items:
+            type: object
+        skills:
+          type: array
+          items:
+            type: string
+        education:
+          type: array
+          items:
+            type: object
+
+    ResumeProfileSpec:
+      type: object
+      additionalProperties: false
+      required:
+        - profile_id
+        - name
+        - version
+        - keywords
+        - resume_json
+        - is_active
+        - is_confirmed
+        - created_at
+        - updated_at
+      properties:
+        profile_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        version:
+          type: integer
+          minimum: 1
+        keywords:
+          type: array
+          items:
+            type: string
+        resume_json:
+          $ref: "#/components/schemas/MasterResume"
+        is_active:
+          type: boolean
+        is_confirmed:
+          type: boolean
+        archived_at:
+          type: ["string", "null"]
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    ResumeProfileSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - profile_id
+        - name
+        - version
+        - keywords
+        - is_active
+        - is_confirmed
+        - bullet_count
+        - role_count
+        - created_at
+        - updated_at
+      properties:
+        profile_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        version:
+          type: integer
+        keywords:
+          type: array
+          items:
+            type: string
+        is_active:
+          type: boolean
+        is_confirmed:
+          type: boolean
+        bullet_count:
+          type: integer
+        role_count:
+          type: integer
+        has_embedding_1536:
+          type: boolean
+        has_embedding_768:
+          type: boolean
+        warnings:
+          type: array
+          items:
+            type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    ResumeProfileUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: ["string", "null"]
+        keywords:
+          type: ["array", "null"]
+          items:
+            type: string
+        is_active:
+          type: ["boolean", "null"]
+        is_confirmed:
+          type: ["boolean", "null"]
+        resume_json:
+          oneOf:
+            - $ref: "#/components/schemas/MasterResume"
+            - type: "null"
+
+    ResumesListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, max_profiles]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ResumeProfileSummary"
+        total:
+          type: integer
+        max_profiles:
+          type: integer
+
+    ResumeProfileDetail:
+      type: object
+      additionalProperties: false
+      required: [profile, warnings]
+      properties:
+        profile:
+          $ref: "#/components/schemas/ResumeProfileSpec"
+        warnings:
+          type: array
+          items:
+            type: string
+
+    DeleteResumeResponse:
+      type: object
+      additionalProperties: false
+      required: [profile_id, action]
+      properties:
+        profile_id:
+          type: string
+          format: uuid
+        action:
+          type: string
+          enum: [archived, deleted]
 
     GeoEvaluation:
       type: object

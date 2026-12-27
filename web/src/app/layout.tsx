@@ -26,6 +26,12 @@ export default function RootLayout({
                   Lead Queue
                 </Link>
                 <Link
+                  href="/resumes"
+                  className="rounded px-2 py-1 hover:bg-slate-800 hover:text-white"
+                >
+                  Resumes
+                </Link>
+                <Link
                   href="/observability"
                   className="rounded px-2 py-1 hover:bg-slate-800 hover:text-white"
                 >

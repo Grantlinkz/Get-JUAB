@@ -22,7 +22,15 @@ This document is the authoritative specification for all FastAPI operational/adm
 | `GET` | `/openapi.yaml` | Raw OpenAPI 3.1 YAML specification | Internal / Tailscale |
 | `GET` | `/docs` | Swagger UI / ReDoc interface | Internal / Tailscale |
 | `GET` | `/v1/leads` | Paginated list of leads filterable by `state`, `channel`, and `archetype` | Tailscale Admin |
-| `GET` | `/v1/leads/{job_id}/diff` | Per-bullet diff (`master_resume.json` vs. tailored bullets), `GeoEvaluation`, `EntailmentAudit`, and PDF preview metadata | Tailscale Admin |
+| `GET` | `/v1/leads/{job_id}/diff` | Per-bullet diff (`master_resume.json` or `matched_profile_snapshot` vs. tailored bullets), `GeoEvaluation`, `EntailmentAudit`, matched profile metadata, and PDF preview metadata | Tailscale Admin |
+| `GET` | `/v1/leads/{job_id}/pdf` | Stream the rendered tailored PDF artifact (`application/pdf`, `inline`) with path-traversal protection | Tailscale Admin |
+| `GET` | `/v1/resumes` | List all non-archived resume profiles (max 5 active slots), keywords, confirmation status, and bullet counts | Tailscale Admin |
+| `GET` | `/v1/resumes/{profile_id}` | Return full parsed `MasterResume` JSON and validation warnings for a resume profile | Tailscale Admin |
+| `POST` | `/v1/resumes` | Upload a resume profile (`.pdf`/`.docx`/`.txt`/`.json`, `<= 5 MB`) with `pg_advisory_xact_lock` max-5 cap enforcement and entailed keyword generation | Tailscale Admin |
+| `PUT` | `/v1/resumes/{profile_id}` | In-place multipart file replacement (`.pdf`/`.docx`/`.txt`/`.json`, `<= 5 MB`), incrementing `version` and re-computing active embedding | Tailscale Admin |
+| `POST` | `/v1/resumes/{profile_id}/keywords` | Regenerate or update entailed keywords and re-compute active profile embedding | Tailscale Admin |
+| `PATCH` | `/v1/resumes/{profile_id}` | Update profile `name`, `keywords`, `is_active`, `is_confirmed`, or edited `resume_json` bullets; increments `version` and re-computes embedding | Tailscale Admin |
+| `DELETE` | `/v1/resumes/{profile_id}` | Soft-delete (`archived_at = now()`) if referenced by `jobs`/`applied_ledger` (freeing its 5-profile slot); hard-delete if unreferenced | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/approve` | Human approval (with optional per-bullet edits & sensitive-field approval) setting `jobs.approved_at` and transitioning `AWAITING_APPROVAL` $\rightarrow$ `VERIFIED` (for `playwright_ats` durable handoff) or `SENDING` | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/reject` | Human rejection transitioning lead to `GEO_REJECTED` (if geo-stage) or `EXPIRED` / human-rejected terminal metadata (never `FAILED`, preserving technical failure telemetry) | Tailscale Admin |
 | `POST` | `/v1/leads/{job_id}/geo-review` | Adjudicate `GEO_REVIEW` lead (`GEO_APPROVED` or `GEO_REJECTED`) | Tailscale Admin |
@@ -39,7 +47,8 @@ This document is the authoritative specification for all FastAPI operational/adm
 All schema models enforce `ConfigDict(extra="forbid")` and are mirrored in `api/openapi/openapi.yaml`.
 
 ### Core Domain Schemas
-- **`JobSpec`**: `job_id` (UUID), `source_tier` (`"tier_a" | "tier_b"`), `connector` (`str`), `canonical_url` (`AnyHttpUrl`), `ats_req_id` (`str | None`), `company_name` (`str`), `employer_entity` (`str`), `role_title` (`str`), `raw_description_sanitized` (`str`), `state` (one of the 21 explicit states), `missing_question` (`str | None`), `discovered_at` (`datetime`), `trace_id` (`str`).
+- **`JobSpec`**: `job_id` (UUID), `source_tier` (`"tier_a" | "tier_b"`), `connector` (`str`), `canonical_url` (`AnyHttpUrl`), `ats_req_id` (`str | None`), `company_name` (`str`), `employer_entity` (`str`), `role_title` (`str`), `raw_description_sanitized` (`str`), `recipient_email` (`str | None`), `matched_profile_id` (`UUID | None`), `matched_keywords` (`list[str]`), `state` (one of the 21 explicit states), `missing_question` (`str | None`), `discovered_at` (`datetime`), `trace_id` (`str`).
+- **`ResumeProfileSpec` / `ResumeProfileSummary` / `ResumeProfileCreate` / `ResumeProfileUpdate`**: Multi-resume profile contracts (`profile_id`, `name`, `version`, `keywords`, `resume_json: MasterResume`, `is_active`, `is_confirmed`, `archived_at`, `created_at`, `updated_at`), backed by PostgreSQL `resume_profiles` (`embedding_1536` `Vector(1536)` + `embedding_768` `Vector(768)` with HNSW cosine indexes via `0009_resume_profiles.py`, plus `jobs.matched_profile_id`, `jobs.matched_keywords`, and `jobs.matched_profile_snapshot`).
 - **`GeoEvaluation`**: `eligible` (`bool`), `authorization_verdict` (`Literal["ELIGIBLE", "INELIGIBLE", "AMBIGUOUS"]`), `timezone_overlap_hours` (`float`), `evidence_span` (`str`), `confidence_method` (`str`), `calibrated_score` (`float`, `0.0..1.0`). Routing invariant: `calibrated_score < 0.85` or `timezone_overlap_hours < 3.0` $\rightarrow$ `GEO_REVIEW`.
 - **`EntailmentAudit`**: `verdict` (`Literal["ENTAILED", "EXAGGERATED", "UNSUPPORTED"]`), `claim_text` (`str`), `source_bullet_id` (`str`), `numeric_check_passed` (`bool`), `retry_count` (`int`, `0..2`).
 - **`TailoredBulletDiff`**: `bullet_id` (`str`), `original_text` (`str`), `tailored_text` (`str`), `entailment_verdict` (`Literal["ENTAILED", "EXAGGERATED", "UNSUPPORTED"]`), `relevance_score` (`float`).

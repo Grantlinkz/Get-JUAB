@@ -7,6 +7,7 @@ import {
   adjudicateGeoReview,
   approveLead,
   fetchLeadDiff,
+  getLeadPdfUrl,
   reconcileLead,
   rejectLead,
   supplyLeadChannel,
@@ -39,6 +40,7 @@ export default function LeadDetailPage() {
 
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [activeTab, setActiveTab] = useState<"diff" | "base" | "pdf">("diff");
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [dwellSeconds, setDwellSeconds] = useState(0);
@@ -90,7 +92,17 @@ export default function LeadDetailPage() {
     );
   }
 
-  const { job, geo_evaluation, diffs, audits, pdf_page_count, ats_parse_accuracy } = data;
+  const {
+    job,
+    geo_evaluation,
+    diffs,
+    audits,
+    pdf_page_count,
+    ats_parse_accuracy,
+    matched_profile_name,
+    matched_keywords,
+    matched_profile_snapshot,
+  } = data;
   const auditMap = new Map(audits.map((a) => [a.source_bullet_id, a]));
 
   const runAction = async (fn: () => Promise<void>, successText: string) => {
@@ -126,6 +138,11 @@ export default function LeadDetailPage() {
         </div>
 
         <div className="flex flex-wrap gap-3 text-xs text-slate-300">
+          {matched_profile_name && (
+            <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-emerald-200">
+              Profile: <span className="font-semibold">{matched_profile_name}</span>
+            </div>
+          )}
           <div className="rounded-lg border border-slate-800 bg-slate-900 px-3 py-2">
             PDF Pages: <span className="font-semibold text-white">{pdf_page_count ?? "N/A"}</span>
           </div>
@@ -145,6 +162,20 @@ export default function LeadDetailPage() {
           </a>
         </div>
       </div>
+
+      {matched_keywords && matched_keywords.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-slate-400">Matched keywords:</span>
+          {matched_keywords.map((kw) => (
+            <span
+              key={kw}
+              className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-200"
+            >
+              {kw}
+            </span>
+          ))}
+        </div>
+      )}
 
       {error && (
         <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-300">
@@ -374,8 +405,114 @@ export default function LeadDetailPage() {
       )}
 
       <section className="space-y-4">
-        <h2 className="text-lg font-semibold text-white">Per-Bullet Tailoring Diff ({diffs.length})</h2>
-        {diffs.length === 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab("diff")}
+              className={`rounded-lg px-3 py-1.5 text-sm font-medium ${
+                activeTab === "diff"
+                  ? "bg-emerald-600 text-white"
+                  : "border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              Per-Bullet Tailored Diff ({diffs.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("base")}
+              className={`rounded-lg px-3 py-1.5 text-sm font-medium ${
+                activeTab === "base"
+                  ? "bg-emerald-600 text-white"
+                  : "border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              Base Resume Used
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("pdf")}
+              className={`rounded-lg px-3 py-1.5 text-sm font-medium ${
+                activeTab === "pdf"
+                  ? "bg-emerald-600 text-white"
+                  : "border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              Rendered Tailored PDF
+            </button>
+          </div>
+          {pdf_page_count !== null && (
+            <a
+              href={getLeadPdfUrl(jobId)}
+              target="_blank"
+              rel="noreferrer"
+              className="text-xs text-emerald-300 hover:underline"
+            >
+              Open PDF in New Tab &nearr;
+            </a>
+          )}
+        </div>
+
+        {activeTab === "base" && (
+          <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-4 space-y-4">
+            {!matched_profile_snapshot ? (
+              <p className="text-sm text-slate-400">
+                No frozen profile snapshot recorded yet (using{" "}
+                <code className="font-mono">seed/master_resume.json</code>).
+              </p>
+            ) : (
+              <>
+                <div>
+                  <h3 className="text-base font-semibold text-white">
+                    {matched_profile_snapshot.profile.full_name} —{" "}
+                    {matched_profile_snapshot.profile.headline}
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Skills: {matched_profile_snapshot.skills.join(", ")}
+                  </p>
+                </div>
+                <div className="space-y-3">
+                  {matched_profile_snapshot.roles.map((role) => (
+                    <div
+                      key={role.role_id}
+                      className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-1.5"
+                    >
+                      <div className="text-sm font-semibold text-slate-200">
+                        {role.title} @ {role.company}
+                      </div>
+                      <ul className="list-disc pl-5 text-xs text-slate-300 space-y-1">
+                        {role.bullets.map((b) => (
+                          <li key={b.bullet_id}>
+                            <span className="font-mono text-slate-500 mr-1.5">[{b.bullet_id}]</span>
+                            {b.text}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {activeTab === "pdf" && (
+          <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
+            {pdf_page_count === null ? (
+              <p className="text-sm text-slate-400">No rendered PDF available for this lead yet.</p>
+            ) : (
+              <iframe
+                title="Tailored Resume PDF Preview"
+                src={getLeadPdfUrl(jobId)}
+                className="h-[720px] w-full rounded-lg border border-slate-800 bg-slate-950"
+              />
+            )}
+          </div>
+        )}
+
+        {activeTab === "diff" && (
+          <>
+            {diffs.length === 0 ? (
           <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-6 text-sm text-slate-400">
             No tailored bullet diffs recorded for this lead yet.
           </div>
@@ -469,6 +606,8 @@ export default function LeadDetailPage() {
               </div>
             );
           })
+        )}
+          </>
         )}
       </section>
 

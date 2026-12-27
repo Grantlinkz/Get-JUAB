@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
-import { fetchLeads } from "@/lib/api";
+import { fetchLeads, fetchResumes } from "@/lib/api";
 import {
   ALL_JOB_STATES,
   HITL_ATTENTION_STATES,
@@ -34,20 +34,27 @@ export default function LeadQueuePage() {
   const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [unconfirmedProfiles, setUnconfirmedProfiles] = useState(0);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const data = await fetchLeads({
-        state: stateFilter || undefined,
-        channel: channelFilter || undefined,
-        archetype: archetypeFilter || undefined,
-        limit: PAGE_SIZE,
-        offset,
-      });
+      const [data, resumes] = await Promise.all([
+        fetchLeads({
+          state: stateFilter || undefined,
+          channel: channelFilter || undefined,
+          archetype: archetypeFilter || undefined,
+          limit: PAGE_SIZE,
+          offset,
+        }),
+        fetchResumes().catch(() => null),
+      ]);
       setItems(data.items);
       setTotal(data.total);
+      if (resumes) {
+        setUnconfirmedProfiles(resumes.items.filter((p) => !p.is_confirmed).length);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load leads");
     } finally {
@@ -78,6 +85,18 @@ export default function LeadQueuePage() {
           Refresh
         </button>
       </div>
+
+      {unconfirmedProfiles > 0 && (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+          {unconfirmedProfiles} resume profile(s) awaiting confirmation.{" "}
+          <code className="font-mono">seed/master_resume.json</code> fallback remains active for
+          unconfirmed profiles —{" "}
+          <Link href="/resumes" className="font-semibold underline hover:text-white">
+            Review in /resumes
+          </Link>
+          .
+        </div>
+      )}
 
       <div className="grid gap-3 rounded-xl border border-slate-800 bg-slate-900/60 p-4 sm:grid-cols-3">
         <div>
