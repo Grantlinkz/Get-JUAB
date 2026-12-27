@@ -4,8 +4,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import urlparse
 
-AtsPlatform = Literal["greenhouse", "lever", "ashby", "wellfound", "indeed"]
+AtsPlatform = Literal[
+    "greenhouse",
+    "lever",
+    "ashby",
+    "wellfound",
+    "indeed",
+    "trulyremotework",
+    "trulyremote",
+    "myjobmag",
+    "jobberman",
+]
 
 PlaybookStatus = Literal[
     "SUBMITTED",
@@ -14,6 +25,7 @@ PlaybookStatus = Literal[
     "PAUSED_QUESTION",
     "CAPTCHA_PAUSED",
     "BOT_BLOCKED",
+    "NO_CHANNEL",
     "FAILED",
 ]
 
@@ -69,6 +81,7 @@ class PlaybookResult:
     missing_question: str | None = None
     confirmation_id: str | None = None
     confirmation_screenshot_path: str | None = None
+    redirect_url: str | None = None
 
 
 def _escape_css_attr(value: str) -> str:
@@ -96,6 +109,34 @@ def detect_login_wall(url: str, html_text: str) -> bool:
         return True
     lowered_html = html_text.lower()
     return any(marker in lowered_html for marker in _LOGIN_WALL_HTML_MARKERS)
+
+
+def is_offsite_host(url: str, *, allowed_domains: tuple[str, ...]) -> bool:
+    """Return True if `url` points to a non-empty host outside `allowed_domains` and test mocks."""
+    host = urlparse(url).netloc.lower().split(":")[0]
+    if not host or host == "mock-ats.example.com":
+        return False
+    return not any(host == dom or host.endswith(f".{dom}") for dom in allowed_domains)
+
+
+async def detect_external_apply_href(
+    page: Any,
+    *,
+    external_link_selector: str,
+    allowed_domains: tuple[str, ...],
+) -> str | None:
+    """Return an off-site apply URL or `mailto:` target if present on the page."""
+    el = await page.query_selector(external_link_selector)
+    if el is None:
+        return None
+    href = str(await el.get_attribute("href") or "").strip()
+    if not href:
+        return None
+    if href.lower().startswith("mailto:"):
+        return href
+    if is_offsite_host(href, allowed_domains=allowed_domains):
+        return href
+    return None
 
 
 async def fill_custom_screening_answers(

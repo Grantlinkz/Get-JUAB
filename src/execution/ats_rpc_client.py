@@ -26,7 +26,17 @@ from src.queue.state_machine import retry_or_fail_job, transition_job_state
 
 logger = get_logger(__name__)
 
-AtsPlatform = Literal["greenhouse", "lever", "ashby", "wellfound", "indeed"]
+AtsPlatform = Literal[
+    "greenhouse",
+    "lever",
+    "ashby",
+    "wellfound",
+    "indeed",
+    "trulyremotework",
+    "trulyremote",
+    "myjobmag",
+    "jobberman",
+]
 _BREAKER_TRIGGER_STATUSES: frozenset[str] = frozenset({"CAPTCHA_PAUSED", "BOT_BLOCKED"})
 
 
@@ -108,12 +118,14 @@ class PlaywrightSubmitRpcResponse(StrictModel):
         "PAUSED_QUESTION",
         "CAPTCHA_PAUSED",
         "BOT_BLOCKED",
+        "NO_CHANNEL",
         "FAILED",
     ]
     missing_question: str | None = None
     handoff_url: str | None = None
     confirmation_screenshot_path: str | None = None
     confirmation_id: str | None = None
+    redirect_url: str | None = None
 
 
 class AtsSubmissionOutcome(StrictModel):
@@ -126,6 +138,7 @@ class AtsSubmissionOutcome(StrictModel):
     missing_question: str | None = None
     confirmation_id: str | None = None
     confirmation_screenshot_path: str | None = None
+    redirect_url: str | None = None
     ledger_written: bool = False
 
 
@@ -510,6 +523,24 @@ class AtsRpcClient:
                     max_retries=max_retries,
                 )
                 final_state = JobState(updated.state)
+            elif rpc_result.status == "NO_CHANNEL":
+                next_channel: Literal["playwright_ats", "resend_email"] | None = None
+                if rpc_result.redirect_url and rpc_result.redirect_url.lower().startswith(
+                    "mailto:"
+                ):
+                    mailto_addr = rpc_result.redirect_url[7:].split("?", 1)[0].strip()
+                    if mailto_addr:
+                        job.recipient_email = mailto_addr
+                        next_channel = "resend_email"
+                await transition_job_state(
+                    session,
+                    job_id,
+                    JobState.NO_CHANNEL,
+                    stage="ats_rpc_offsite_redirect",
+                    clear_lease=True,
+                    channel=next_channel,
+                )
+                final_state = JobState.NO_CHANNEL
             else:
                 await transition_job_state(
                     session,
@@ -541,5 +572,6 @@ class AtsRpcClient:
             missing_question=rpc_result.missing_question,
             confirmation_id=rpc_result.confirmation_id,
             confirmation_screenshot_path=rpc_result.confirmation_screenshot_path,
+            redirect_url=rpc_result.redirect_url,
             ledger_written=ledger_written,
         )

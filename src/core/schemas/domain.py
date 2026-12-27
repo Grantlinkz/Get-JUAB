@@ -52,6 +52,7 @@ class JobSpec(StrictModel):
     employer_entity: str = Field(min_length=1)
     role_title: str = Field(min_length=1)
     raw_description_sanitized: str = Field(min_length=1)
+    recipient_email: str | None = None
     state: JobState = JobState.DISCOVERED
     missing_question: str | None = None
     discovered_at: AwareDatetime

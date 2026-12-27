@@ -13,7 +13,16 @@ _ATS_SLUG_HOSTS: dict[str, int] = {
     "apply.workable.com": 0,
 }
 
-_AGGREGATOR_HOSTS: frozenset[str] = frozenset({"wellfound.com", "indeed.com"})
+_AGGREGATOR_HOSTS: frozenset[str] = frozenset(
+    {
+        "wellfound.com",
+        "indeed.com",
+        "trulyremotework.com",
+        "trulyremote.co",
+        "myjobmag.com",
+        "jobberman.com",
+    }
+)
 
 _CAREERS_SUBDOMAINS: tuple[str, ...] = (
     "www.",

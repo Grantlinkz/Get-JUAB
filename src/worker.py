@@ -24,11 +24,11 @@ from src.core.db import JobRow, create_db_engine, create_session_factory
 from src.core.llm_router import LiteLLMRouter, is_local_transport_error
 from src.core.logging import configure_logging, get_logger
 from src.core.schemas.domain import JobSpec, JobState, StrictModel
-from src.core.schemas.fixtures import MasterResume
+from src.core.schemas.fixtures import CandidateFacts, MasterResume
 from src.execution.ats_rpc_client import AtsPlatform, AtsPlatformCircuitBreaker, AtsRpcClient
 from src.ingestion.ats_feeds import AtsFeedPoller
 from src.ingestion.freshness import check_url_freshness
-from src.ingestion.polite_crawlers import PlaywrightRenderClient
+from src.ingestion.polite_crawlers import PlaywrightRenderClient, PoliteBoardCrawler
 from src.ingestion.tier_b_search import TierBSearchClient
 from src.intelligence.dedup import DedupCandidate, ThreeLayerDeduplicator, compute_content_hash
 from src.intelligence.embedding_backfill import active_embedding_attr, backfill_active_embeddings
@@ -52,6 +52,7 @@ logger = get_logger(__name__)
 
 _DEFAULT_FEEDS_PATH = Path("seed/feeds.json")
 _DEFAULT_MASTER_RESUME_PATH = Path("seed/master_resume.json")
+_DEFAULT_CANDIDATE_FACTS_PATH = Path("seed/candidate_facts.json")
 _DEFAULT_ARTIFACTS_DIR = Path("artifacts")
 
 
@@ -68,6 +69,7 @@ class TierAFeedsConfig(StrictModel):
     greenhouse: list[AtsBoardTarget] = Field(default_factory=list)
     lever: list[AtsBoardTarget] = Field(default_factory=list)
     ashby: list[AtsBoardTarget] = Field(default_factory=list)
+    boards: list[str] = Field(default_factory=list)
 
 
 class TierBFeedsConfig(StrictModel):
@@ -100,6 +102,65 @@ def load_master_resume(path: Path | None = None) -> MasterResume:
     return MasterResume.model_validate(raw)
 
 
+def load_candidate_facts(path: Path | None = None) -> CandidateFacts | None:
+    """Load and validate `seed/candidate_facts.json` if present."""
+    target = path or _DEFAULT_CANDIDATE_FACTS_PATH
+    if not target.is_file():
+        return None
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    return CandidateFacts.model_validate(raw)
+
+
+def build_screening_answers(
+    facts: CandidateFacts | None,
+    *,
+    email: str | None = None,
+    phone: str | None = None,
+    include_sensitive: bool = False,
+) -> tuple[dict[str, str], list[str]]:
+    """Build deterministic Playwright screening answers and approved sensitive field names."""
+    answers: dict[str, str] = {}
+    approved_sensitive: list[str] = []
+    if email and email.strip():
+        answers["email"] = email.strip()
+    if phone and phone.strip():
+        answers["phone"] = phone.strip()
+    if facts is None:
+        return answers, approved_sensitive
+
+    low = facts.low_stakes_autofill
+    answers["full_name"] = low.full_name
+    parts = low.full_name.strip().split(None, 1)
+    if parts:
+        answers["first_name"] = parts[0]
+        if len(parts) > 1:
+            answers["last_name"] = parts[1]
+    answers["location"] = low.location
+    answers["timezone"] = low.timezone
+    answers["github"] = low.github_url
+    answers["github_url"] = low.github_url
+    answers["linkedin"] = low.linkedin_url
+    answers["linkedin_url"] = low.linkedin_url
+    for k, v in facts.custom_screening_answers.items():
+        answers[str(k)] = str(v)
+
+    if include_sensitive:
+        sens = facts.human_gated_sensitive_fields
+        answers["desired_salary"] = str(sens.desired_salary_range.usd_annual_min)
+        answers["visa_sponsorship_required"] = "yes" if sens.visa_sponsorship_required else "no"
+        answers["notice_period_days"] = str(sens.notice_period.days)
+        answers["willingness_to_relocate"] = (
+            "yes" if sens.willingness_to_relocate.open_to_relocation_with_sponsorship else "no"
+        )
+        approved_sensitive = [
+            "desired_salary",
+            "visa_sponsorship_required",
+            "notice_period_days",
+            "willingness_to_relocate",
+        ]
+    return answers, approved_sensitive
+
+
 def infer_ats_platform(canonical_url: str) -> AtsPlatform | None:
     """Infer Playwright ATS playbook platform from a canonical job URL."""
     host = urlparse(canonical_url.strip()).netloc.lower().split(":")[0]
@@ -113,6 +174,14 @@ def infer_ats_platform(canonical_url: str) -> AtsPlatform | None:
         return "wellfound"
     if host == "indeed.com" or host.endswith(".indeed.com"):
         return "indeed"
+    if host == "trulyremotework.com" or host.endswith(".trulyremotework.com"):
+        return "trulyremotework"
+    if host == "trulyremote.co" or host.endswith(".trulyremote.co"):
+        return "trulyremote"
+    if host == "myjobmag.com" or host.endswith(".myjobmag.com"):
+        return "myjobmag"
+    if host == "jobberman.com" or host.endswith(".jobberman.com"):
+        return "jobberman"
     return None
 
 
@@ -178,7 +247,7 @@ async def ingest_job_specs(
                 employer_entity=employer,
                 normalized_role_title=norm_role,
                 description_embedding=desc_vec,
-                recipient_email=None,
+                recipient_email=spec.recipient_email,
             ),
         )
         if dedup_res.outcome != "unique":
@@ -209,14 +278,14 @@ async def ingest_job_specs(
                         employer_entity=employer,
                         normalized_role_title=norm_role,
                         description_embedding=desc_vec,
-                        recipient_email=None,
+                        recipient_email=spec.recipient_email,
                     ),
                 )
                 if redirect_dedup.outcome != "unique":
                     continue
                 dedup_res = redirect_dedup
 
-        channel = infer_submission_channel(canonical, None)
+        channel = infer_submission_channel(canonical, spec.recipient_email)
         row = JobRow(
             job_id=job_id,
             source_tier=spec.source_tier,
@@ -232,7 +301,7 @@ async def ingest_job_specs(
             dedup_flag=dedup_res.dedup_flag,
             state=JobState.DISCOVERED.value,
             channel=channel,
-            recipient_email=None,
+            recipient_email=spec.recipient_email,
             trace_id=spec.trace_id or f"ingest-{uuid4().hex[:12]}",
             discovered_at=spec.discovered_at,
         )
@@ -286,6 +355,23 @@ async def run_discovery_once(
         )
         specs.extend(fetched)
 
+    render_client = AtsRpcClient(settings=cfg) if cfg.PLAYWRIGHT_RPC_URL.strip() else None
+    if feeds.tier_a.boards:
+        board_crawler = PoliteBoardCrawler(render_client=render_client)
+        for board_name in feeds.tier_a.boards:
+            if len(specs) >= feeds.max_jobs_per_run * 3:
+                break
+            if board_name not in board_crawler.BOARD_URLS:
+                logger.warning(
+                    "unknown_tier_a_board_skipped",
+                    board=board_name,
+                    trace_id=trace_id,
+                    stage="ingestion_discovery",
+                )
+                continue
+            fetched = await board_crawler.crawl_board(board_name, trace_id=trace_id)
+            specs.extend(fetched)
+
     if cfg.SERPER_API_KEY.strip() and feeds.tier_b.serper_dorks:
         tier_b = TierBSearchClient(settings=cfg)
         async with session_factory() as session, session.begin():
@@ -294,7 +380,6 @@ async def run_discovery_once(
                 specs.extend(dork_specs)
 
     dedup = ThreeLayerDeduplicator(settings=cfg)
-    render_client = AtsRpcClient(settings=cfg) if cfg.PLAYWRIGHT_RPC_URL.strip() else None
     use_litellm_embedder = cfg.LLM_ROUTE_MODE == "local" or bool(cfg.OPENAI_API_KEY.strip())
     discovery_embedder: Embedder | None = (
         LiteLLMEmbedder(
@@ -334,6 +419,7 @@ class PipelineRunner:
         session_factory: async_sessionmaker[AsyncSession],
         settings: Settings | None = None,
         master_resume: MasterResume | None = None,
+        candidate_facts: CandidateFacts | None = None,
         artifacts_dir: Path | None = None,
         prefilter: MultiArchetypePrefilter | None = None,
         geo_gate: GeoGate | None = None,
@@ -345,6 +431,9 @@ class PipelineRunner:
         self._sf = session_factory
         self._settings = settings or get_settings()
         self._master_resume = master_resume or load_master_resume()
+        self._candidate_facts = (
+            candidate_facts if candidate_facts is not None else load_candidate_facts()
+        )
         self._artifacts_dir = artifacts_dir or _DEFAULT_ARTIFACTS_DIR
         self._budget = BudgetGovernor(self._settings)
         self._router = LiteLLMRouter(settings=self._settings, budget_governor=self._budget)
@@ -385,14 +474,21 @@ class PipelineRunner:
         ):
             ats_platform = infer_ats_platform(job.canonical_url)
             if ats_platform is not None:
+                screening_answers, approved_sensitive = build_screening_answers(
+                    self._candidate_facts,
+                    email=self._master_resume.profile.email,
+                    phone=self._master_resume.profile.phone,
+                    include_sensitive=bool(getattr(job, "approve_sensitive_fields", False)),
+                )
                 await self._ats_client.submit_application(
                     self._sf,
                     job_id=job_id,
                     ats_platform=ats_platform,
                     target_url=job.canonical_url,
                     pdf_path=job.pdf_path,
-                    screening_answers={},
+                    screening_answers=screening_answers,
                     auto_submit=self._settings.AUTO_SUBMIT,
+                    approved_sensitive_fields=approved_sensitive,
                 )
             return
 

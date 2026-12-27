@@ -27,7 +27,11 @@ from playwright_runner.playbooks import (
     run_ashby_playbook,
     run_greenhouse_playbook,
     run_indeed_playbook,
+    run_jobberman_playbook,
     run_lever_playbook,
+    run_myjobmag_playbook,
+    run_trulyremote_playbook,
+    run_trulyremotework_playbook,
     run_wellfound_playbook,
 )
 from playwright_runner.playbooks.base import detect_bot_block, detect_login_wall
@@ -208,12 +212,14 @@ class SubmitResponse(StrictRpcModel):
         "PAUSED_QUESTION",
         "CAPTCHA_PAUSED",
         "BOT_BLOCKED",
+        "NO_CHANNEL",
         "FAILED",
     ]
     missing_question: str | None = None
     handoff_url: str | None = None
     confirmation_screenshot_path: str | None = None
     confirmation_id: str | None = None
+    redirect_url: str | None = None
 
 
 class _ScriptStyleStripParser(HTMLParser):
@@ -332,7 +338,7 @@ async def _close_browser_resources(
                 )
 
 
-_AUTH_PLATFORMS: frozenset[str] = frozenset({"wellfound", "indeed"})
+_AUTH_PLATFORMS: frozenset[str] = frozenset({"wellfound", "indeed", "myjobmag", "jobberman"})
 
 
 def resolve_session_state_path(
@@ -707,6 +713,10 @@ def create_playwright_app(
                     "ashby": run_ashby_playbook,
                     "wellfound": run_wellfound_playbook,
                     "indeed": run_indeed_playbook,
+                    "trulyremotework": run_trulyremotework_playbook,
+                    "trulyremote": run_trulyremote_playbook,
+                    "myjobmag": run_myjobmag_playbook,
+                    "jobberman": run_jobberman_playbook,
                 }
                 runner = runners[payload.ats_platform]
                 result: PlaybookResult = await runner(
@@ -737,6 +747,7 @@ def create_playwright_app(
                     handoff_url=handoff_url,
                     confirmation_screenshot_path=result.confirmation_screenshot_path,
                     confirmation_id=result.confirmation_id,
+                    redirect_url=result.redirect_url,
                 )
             except Exception as exc:
                 _log_event(

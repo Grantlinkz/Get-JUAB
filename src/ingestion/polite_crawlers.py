@@ -6,7 +6,7 @@ import asyncio
 import time
 from datetime import UTC, datetime
 from html.parser import HTMLParser
-from typing import ClassVar, Literal, Protocol
+from typing import Any, ClassVar, Literal, Protocol
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 from uuid import uuid4
@@ -32,6 +32,29 @@ _JS_SHELL_MARKERS: tuple[str, ...] = (
 )
 
 
+_EXTERNAL_ATS_HOSTS: frozenset[str] = frozenset(
+    {
+        "boards.greenhouse.io",
+        "job-boards.greenhouse.io",
+        "jobs.lever.co",
+        "jobs.ashbyhq.com",
+    }
+)
+_RENDER_ATS_PLATFORMS: frozenset[str] = frozenset(
+    {
+        "greenhouse",
+        "lever",
+        "ashby",
+        "wellfound",
+        "indeed",
+        "trulyremotework",
+        "trulyremote",
+        "myjobmag",
+        "jobberman",
+    }
+)
+
+
 class RenderResponseLike(Protocol):
     """Minimal protocol for `juab-playwright` `/rpc/render` response."""
 
@@ -51,7 +74,18 @@ class PlaywrightRenderClient(Protocol):
         *,
         timeout_ms: int = 15000,
         wait_until: str = "networkidle",
-        ats_platform: Literal["greenhouse", "lever", "ashby", "wellfound", "indeed"] | None = None,
+        ats_platform: Literal[
+            "greenhouse",
+            "lever",
+            "ashby",
+            "wellfound",
+            "indeed",
+            "trulyremotework",
+            "trulyremote",
+            "myjobmag",
+            "jobberman",
+        ]
+        | None = None,
     ) -> RenderResponseLike: ...
 
 
@@ -176,6 +210,83 @@ def parse_board_html(
     return jobs
 
 
+class _DetailPageHTMLParser(HTMLParser):
+    """Extract full job description text and off-site apply targets from a detail page."""
+
+    def __init__(self, base_url: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self._base_url = base_url
+        self._skip_depth = 0
+        self._desc_depth = 0
+        self._desc_parts: list[str] = []
+        self._body_parts: list[str] = []
+        self.external_ats_url: str | None = None
+        self.mailto_email: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        if tag_l in {"script", "style", "noscript", "nav", "header", "footer"}:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            self._skip_depth += 1
+            return
+
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        classes = attr_map.get("class", "").lower()
+        elem_id = attr_map.get("id", "").lower()
+
+        if self._desc_depth > 0:
+            self._desc_depth += 1
+        elif tag_l in {"main", "article"} or any(
+            tok in classes or tok in elem_id
+            for tok in ("job-description", "job_description", "description", "job-details")
+        ):
+            self._desc_depth = 1
+
+        if tag_l == "a" and attr_map.get("href"):
+            href = attr_map["href"].strip()
+            if href.lower().startswith("mailto:") and self.mailto_email is None:
+                addr = href[7:].split("?", 1)[0].strip()
+                if addr and "@" in addr:
+                    self.mailto_email = addr
+            elif self.external_ats_url is None:
+                abs_url = urljoin(self._base_url, href)
+                host = urlparse(abs_url).netloc.lower().split(":")[0]
+                if host in _EXTERNAL_ATS_HOSTS:
+                    self.external_ats_url = canonicalize_url(abs_url)
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        text = data.strip()
+        if not text:
+            return
+        if self._desc_depth > 0:
+            self._desc_parts.append(text)
+        else:
+            self._body_parts.append(text)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if self._desc_depth > 0:
+            self._desc_depth -= 1
+
+    def get_description(self) -> str:
+        parts = self._desc_parts if self._desc_parts else self._body_parts
+        return " ".join(parts).strip()
+
+
+def parse_detail_page(html_text: str, *, base_url: str) -> tuple[str, str | None, str | None]:
+    """Return `(sanitized_description, external_ats_url, mailto_email)` from detail HTML."""
+    parser = _DetailPageHTMLParser(base_url)
+    parser.feed(html_text)
+    parser.close()
+    return sanitize_text(parser.get_description()), parser.external_ats_url, parser.mailto_email
+
+
 def _looks_js_heavy(html_text: str) -> bool:
     lowered = html_text.lower()
     return any(marker in lowered for marker in _JS_SHELL_MARKERS)
@@ -188,6 +299,7 @@ class PoliteBoardCrawler:
         "myjobmag": "https://www.myjobmag.com/jobs",
         "jobberman": "https://www.jobberman.com/jobs",
         "trulyremote": "https://trulyremote.co/",
+        "trulyremotework": "https://trulyremotework.com/",
     }
 
     def __init__(
@@ -269,12 +381,62 @@ class PoliteBoardCrawler:
                     await asyncio.sleep(delay - elapsed)
             self._last_host_fetch[host] = time.monotonic()
 
+    async def _fetch_page_respecting_robots(
+        self,
+        target_url: str,
+        *,
+        connector: str,
+    ) -> tuple[int, str, str] | None:
+        current_url = target_url
+        for _ in range(10):
+            rp = await self._get_robot_parser(current_url)
+            if not rp.can_fetch(self._user_agent, current_url):
+                return None
+            host = urlparse(current_url).netloc.lower()
+            await self._respect_rate_limit(host, rp)
+            status_code, html_text, next_location = await self._fetch_once(current_url)
+            if next_location:
+                current_url = urljoin(current_url, next_location)
+                continue
+            return status_code, html_text, current_url
+        return None
+
+    async def _resolve_job_detail(
+        self,
+        spec: JobSpec,
+        *,
+        connector: str,
+    ) -> JobSpec:
+        detail_url = str(spec.canonical_url)
+        try:
+            fetched = await self._fetch_page_respecting_robots(detail_url, connector=connector)
+        except httpx.HTTPError:
+            return spec
+        if fetched is None:
+            return spec
+        status_code, html_text, final_url = fetched
+        if status_code >= 400:
+            return spec
+
+        detail_desc, ext_ats_url, mailto_email = parse_detail_page(html_text, base_url=final_url)
+        updates: dict[str, Any] = {}
+        if detail_desc and len(detail_desc) > len(spec.raw_description_sanitized):
+            updates["raw_description_sanitized"] = detail_desc
+        if ext_ats_url:
+            updates["canonical_url"] = _ANY_URL_ADAPTER.validate_python(ext_ats_url)
+            updates["employer_entity"] = extract_employer_entity(spec.company_name, ext_ats_url)
+        elif mailto_email:
+            updates["recipient_email"] = mailto_email
+        return spec.model_copy(update=updates) if updates else spec
+
     async def crawl_board(
         self,
         connector: str,
         *,
         url: str | None = None,
         trace_id: str | None = None,
+        resolve_details: bool = True,
+        max_detail_fetches: int = 10,
     ) -> list[JobSpec]:
         """Crawl a board URL while honoring `robots.txt` and per-host `Crawl-delay`."""
         target_url = url or self.BOARD_URLS.get(connector)
@@ -335,7 +497,10 @@ class PoliteBoardCrawler:
         )
 
         if not jobs and _looks_js_heavy(html_text) and self._render_client is not None:
-            rendered = await self._render_client.render_page(current_url)
+            render_platform: Any = connector if connector in _RENDER_ATS_PLATFORMS else None
+            rendered = await self._render_client.render_page(
+                current_url, ats_platform=render_platform
+            )
             if rendered.status != "OK":
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
                 self._health.record_fetch(connector, status="http_error", latency_ms=elapsed_ms)
@@ -348,6 +513,22 @@ class PoliteBoardCrawler:
                     connector=connector,
                     trace_id=trace_id,
                 )
+
+        if resolve_details and jobs and max_detail_fetches > 0:
+            resolved_jobs: list[JobSpec] = []
+            fetches = 0
+            for spec in jobs:
+                needs_detail = fetches < max_detail_fetches and (
+                    len(spec.raw_description_sanitized) < 200
+                    or spec.raw_description_sanitized == spec.role_title
+                    or connector in {"trulyremote", "trulyremotework"}
+                )
+                if needs_detail:
+                    fetches += 1
+                    resolved_jobs.append(await self._resolve_job_detail(spec, connector=connector))
+                else:
+                    resolved_jobs.append(spec)
+            jobs = resolved_jobs
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         self._health.record_fetch(

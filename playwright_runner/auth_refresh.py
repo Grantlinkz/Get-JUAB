@@ -13,11 +13,13 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal
 
-AuthPlatform = Literal["wellfound", "indeed"]
+AuthPlatform = Literal["wellfound", "indeed", "myjobmag", "jobberman"]
 
 _LOGIN_URLS: dict[AuthPlatform, str] = {
     "wellfound": "https://wellfound.com/login",
     "indeed": "https://secure.indeed.com/auth",
+    "myjobmag": "https://www.myjobmag.com/login",
+    "jobberman": "https://www.jobberman.com/login",
 }
 
 logger = logging.getLogger("juab_playwright.auth_refresh")
@@ -116,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--platform",
         required=True,
-        choices=["wellfound", "indeed"],
+        choices=["wellfound", "indeed", "myjobmag", "jobberman"],
         help="Target platform to authenticate.",
     )
     parser.add_argument(

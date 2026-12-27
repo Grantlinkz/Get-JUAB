@@ -56,12 +56,24 @@ def _contains_any(text: str, markers: tuple[str, ...]) -> bool:
     return any(marker in lowered for marker in markers)
 
 
-def _infer_render_platform(url: str) -> Literal["wellfound", "indeed"] | None:
+def _infer_render_platform(
+    url: str,
+) -> (
+    Literal["wellfound", "indeed", "trulyremotework", "trulyremote", "myjobmag", "jobberman"] | None
+):
     host = urlparse(url).netloc.lower().split(":")[0]
     if host == "wellfound.com" or host.endswith(".wellfound.com"):
         return "wellfound"
     if host == "indeed.com" or host.endswith(".indeed.com"):
         return "indeed"
+    if host == "trulyremotework.com" or host.endswith(".trulyremotework.com"):
+        return "trulyremotework"
+    if host == "trulyremote.co" or host.endswith(".trulyremote.co"):
+        return "trulyremote"
+    if host == "myjobmag.com" or host.endswith(".myjobmag.com"):
+        return "myjobmag"
+    if host == "jobberman.com" or host.endswith(".jobberman.com"):
+        return "jobberman"
     return None
 
 
@@ -69,7 +81,18 @@ async def _verify_via_render_client(
     target_url: str,
     *,
     render_client: PlaywrightRenderClient,
-    ats_platform: Literal["greenhouse", "lever", "ashby", "wellfound", "indeed"] | None = None,
+    ats_platform: Literal[
+        "greenhouse",
+        "lever",
+        "ashby",
+        "wellfound",
+        "indeed",
+        "trulyremotework",
+        "trulyremote",
+        "myjobmag",
+        "jobberman",
+    ]
+    | None = None,
 ) -> FreshnessResult:
     rendered = await render_client.render_page(target_url, ats_platform=ats_platform)
     rendered_final = canonicalize_url(str(getattr(rendered, "final_url", None) or target_url))
