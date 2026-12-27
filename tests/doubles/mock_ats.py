@@ -99,6 +99,86 @@ def _render_ats_html(platform: str, query: dict[str, list[str]]) -> tuple[int, s
             '<div data-indeed-confirmation="true" data-confirmation-id="INDEED-CONF-005">Confirmed</div>'
             "</body></html>"
         )
+    if platform == "trulyremotework":
+        if query.get("external") == ["1"]:
+            return 200, (
+                '<html><body><a data-trulyremotework-external-apply="true" '
+                'href="https://boards.greenhouse.io/acme/jobs/42">Apply Externally</a></body></html>'
+            )
+        if query.get("mailto") == ["1"]:
+            return 200, (
+                '<html><body><a href="mailto:hiring@acme.example.com">Email Resume</a></body></html>'
+            )
+        return 200, (
+            f"<html><body>{captcha_snippet}{ssrf_snippet}"
+            '<form data-trulyremotework-form="true">'
+            '<input name="full_name" required />'
+            '<input name="email" type="email" required />'
+            '<input type="file" name="resume" />'
+            f"{extra_req}"
+            '<button type="submit" data-trulyremotework-submit="true">Submit</button>'
+            "</form>"
+            '<div data-trulyremotework-confirmation="true" data-confirmation-id="TRW-CONF-006">Confirmed</div>'
+            "</body></html>"
+        )
+    if platform == "trulyremote":
+        if query.get("external") == ["1"]:
+            return 200, (
+                '<html><body><a data-trulyremote-external-apply="true" '
+                'href="https://jobs.lever.co/acme/99">Apply Externally</a></body></html>'
+            )
+        if query.get("mailto") == ["1"]:
+            return 200, (
+                '<html><body><a href="mailto:jobs@beta.example.com">Email Resume</a></body></html>'
+            )
+        return 200, (
+            f"<html><body>{captcha_snippet}{ssrf_snippet}"
+            '<form data-trulyremote-form="true">'
+            '<input name="full_name" required />'
+            '<input name="email" type="email" required />'
+            '<input type="file" name="resume" />'
+            f"{extra_req}"
+            '<button type="submit" data-trulyremote-submit="true">Submit</button>'
+            "</form>"
+            '<div data-trulyremote-confirmation="true" data-confirmation-id="TR-CONF-007">Confirmed</div>'
+            "</body></html>"
+        )
+    if platform == "myjobmag":
+        return 200, (
+            f"<html><body>{captcha_snippet}{ssrf_snippet}"
+            '<form data-myjobmag-form="true">'
+            '<input name="full_name" required />'
+            '<input name="email" type="email" required />'
+            '<input type="file" name="cv" />'
+            f"{extra_req}"
+            '<button type="submit" data-myjobmag-submit="true">Submit</button>'
+            "</form>"
+            '<div data-myjobmag-confirmation="true" data-confirmation-id="MJM-CONF-008">Confirmed</div>'
+            "</body></html>"
+        )
+    if platform == "jobberman":
+        step = query.get("step", ["1"])[0]
+        if step == "1":
+            return 200, (
+                f"<html><body>{captcha_snippet}{ssrf_snippet}"
+                '<form data-jobberman-form="true">'
+                '<input name="full_name" required />'
+                '<input name="email" type="email" required />'
+                '<input type="file" name="cv" />'
+                '<button type="button" data-jobberman-next="true" '
+                'data-next-url="https://mock-ats.example.com/jobberman/apply?step=2">Continue</button>'
+                "</form>"
+                "</body></html>"
+            )
+        return 200, (
+            f"<html><body>{captcha_snippet}{ssrf_snippet}"
+            '<form data-jobberman-form="true">'
+            f"{extra_req}"
+            '<button type="submit" data-jobberman-submit="true">Submit</button>'
+            "</form>"
+            '<div data-jobberman-confirmation="true" data-confirmation-id="JB-CONF-009">Confirmed</div>'
+            "</body></html>"
+        )
     if platform == "greenhouse":
         return 200, (
             f"<html><body>{captcha_snippet}{ssrf_snippet}"
@@ -165,6 +245,10 @@ class MockAtsServer:
                     "/ashby/apply",
                     "/wellfound/apply",
                     "/indeed/apply",
+                    "/trulyremotework/apply",
+                    "/trulyremote/apply",
+                    "/myjobmag/apply",
+                    "/jobberman/apply",
                 }:
                     platform = parsed.path.split("/")[1]
                     code, html = _render_ats_html(platform, query)
