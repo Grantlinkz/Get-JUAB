@@ -77,6 +77,7 @@ web/yarn-debug.log*
 web/yarn-error.log*
 web/.pnpm-debug.log*
 web/next-env.d.ts
+*.tsbuildinfo
 
 # Logs & Runtime Outputs
 logs/
