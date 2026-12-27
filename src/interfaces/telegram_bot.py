@@ -48,6 +48,8 @@ class TelegramLeadSummary:
     role_title: str
     company_name: str
     state: JobState
+    matched_profile_name: str | None = None
+    matched_keywords: tuple[str, ...] = ()
 
 
 def current_lagos_date(now: datetime | None = None) -> date:
@@ -65,11 +67,21 @@ def format_high_priority_alert(lead: TelegramLeadSummary, web_base_url: str) -> 
     base = web_base_url.rstrip("/")
     role = _sanitize_label(lead.role_title)
     company = _sanitize_label(lead.company_name)
+    profile_line = (
+        f"\nProfile: {_sanitize_label(lead.matched_profile_name)}"
+        if lead.matched_profile_name
+        else ""
+    )
+    kw_line = (
+        f"\nKeywords: {', '.join(_sanitize_label(k) for k in lead.matched_keywords[:5])}"
+        if lead.matched_keywords
+        else ""
+    )
     return (
         f"[ACTION REQUIRED: {lead.state.value}]\n"
         f"Job ID: {lead.job_id}\n"
         f"Role: {role}\n"
-        f"Company: {company}\n"
+        f"Company: {company}{profile_line}{kw_line}\n"
         f"Review: {base}/leads/{lead.job_id}"
     )
 
@@ -81,8 +93,14 @@ def format_digest_summary(leads: Sequence[TelegramLeadSummary], web_base_url: st
     for lead in leads:
         role = _sanitize_label(lead.role_title)
         company = _sanitize_label(lead.company_name)
+        suffix = ""
+        if lead.matched_profile_name:
+            suffix += f" [Profile: {_sanitize_label(lead.matched_profile_name)}]"
+        if lead.matched_keywords:
+            kws = ", ".join(_sanitize_label(k) for k in lead.matched_keywords[:4])
+            suffix += f" [KW: {kws}]"
         lines.append(
-            f"- [{lead.state.value}] {role} @ {company} ({lead.job_id}) -> {base}/leads/{lead.job_id}"
+            f"- [{lead.state.value}] {role} @ {company}{suffix} ({lead.job_id}) -> {base}/leads/{lead.job_id}"
         )
     return "\n".join(lines)
 

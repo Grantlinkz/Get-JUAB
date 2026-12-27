@@ -82,6 +82,15 @@ class JobRow(Base):
     channel: Mapped[str | None] = mapped_column(String(32), nullable=True)
     recipient_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
     archetype: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    matched_profile_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("resume_profiles.profile_id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    matched_keywords: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    matched_profile_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     geo_evaluation: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     pdf_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     pdf_page_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -118,6 +127,7 @@ class JobRow(Base):
         Index("ix_jobs_ats_req_id", "ats_req_id"),
         Index("ix_jobs_content_hash", "content_hash"),
         Index("ix_jobs_archetype", "archetype"),
+        Index("ix_jobs_matched_profile_id", "matched_profile_id"),
         Index(
             "ix_jobs_dedup_composite",
             "employer_entity",
@@ -135,6 +145,55 @@ class JobRow(Base):
             "description_embedding_768",
             postgresql_using="hnsw",
             postgresql_ops={"description_embedding_768": "vector_cosine_ops"},
+        ),
+    )
+
+
+class ResumeProfileRow(Base):
+    """Multi-resume profile with keywords, validated MasterResume JSON, and dual embeddings."""
+
+    __tablename__ = "resume_profiles"
+
+    profile_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    keywords: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    resume_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    is_confirmed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    embedding_1536: Mapped[list[float] | None] = mapped_column(Vector(1536), nullable=True)
+    embedding_768: Mapped[list[float] | None] = mapped_column(Vector(768), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+    __table_args__ = (
+        Index(
+            "ix_resume_profiles_active_confirmed",
+            "is_active",
+            "is_confirmed",
+            "archived_at",
+        ),
+        Index(
+            "ix_resume_profiles_embedding_1536_hnsw",
+            "embedding_1536",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding_1536": "vector_cosine_ops"},
+        ),
+        Index(
+            "ix_resume_profiles_embedding_768_hnsw",
+            "embedding_768",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding_768": "vector_cosine_ops"},
         ),
     )
 

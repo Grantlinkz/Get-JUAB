@@ -33,6 +33,7 @@ from src.core.schemas.operational import ErrorResponse, HealthResponse, ReadyRes
 from src.interfaces.leads import router as leads_router
 from src.interfaces.observability import compute_funnel_counts
 from src.interfaces.observability import router as observability_router
+from src.interfaces.resumes import router as resumes_router
 from src.interfaces.webhooks import router as webhooks_router
 from src.queue.worker import DrainCoordinator, LeaseWorker
 
@@ -248,6 +249,7 @@ def create_app(
         )
 
     app.include_router(leads_router)
+    app.include_router(resumes_router)
     app.include_router(observability_router)
     app.include_router(webhooks_router)
     return app

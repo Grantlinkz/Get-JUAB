@@ -53,6 +53,8 @@ class JobSpec(StrictModel):
     role_title: str = Field(min_length=1)
     raw_description_sanitized: str = Field(min_length=1)
     recipient_email: str | None = None
+    matched_profile_id: UUID | None = None
+    matched_keywords: list[str] = Field(default_factory=list)
     state: JobState = JobState.DISCOVERED
     missing_question: str | None = None
     discovered_at: AwareDatetime

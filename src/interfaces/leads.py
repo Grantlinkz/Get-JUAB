@@ -10,11 +10,12 @@ from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi.responses import FileResponse
 from pydantic import AnyHttpUrl, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from src.core.db import JobRow, TailoringAuditRow
+from src.core.db import JobRow, ResumeProfileRow, TailoringAuditRow
 from src.core.logging import get_logger
 from src.core.metrics import HUMAN_REVIEW_DWELL_SECONDS
 from src.core.schemas.domain import (
@@ -56,6 +57,9 @@ class LeadDiffResponse(StrictModel):
     audits: list[EntailmentAudit]
     pdf_page_count: int | None = None
     ats_parse_accuracy: float | None = None
+    matched_profile_name: str | None = None
+    matched_keywords: list[str] = Field(default_factory=list)
+    matched_profile_snapshot: MasterResume | None = None
 
 
 class ApproveLeadRequest(StrictModel):
@@ -127,6 +131,8 @@ def _job_row_to_spec(row: JobRow) -> JobSpec:
             "employer_entity": row.employer_entity,
             "role_title": row.role_title,
             "raw_description_sanitized": row.raw_description_sanitized,
+            "matched_profile_id": row.matched_profile_id,
+            "matched_keywords": list(row.matched_keywords or []),
             "state": row.state,
             "missing_question": row.missing_question,
             "discovered_at": row.discovered_at,
@@ -153,11 +159,23 @@ def _persist_custom_screening_answer(facts_path: Path, question_key: str, answer
     os.replace(tmp_path, facts_path)
 
 
-async def _rerender_pdf_for_job(
+async def _resolve_resume_for_job(
+    session: AsyncSession,
     request: Request,
     job: JobRow,
-    audits: list[TailoringAuditRow],
-) -> None:
+) -> MasterResume:
+    if job.matched_profile_snapshot is not None:
+        return MasterResume.model_validate(job.matched_profile_snapshot)
+    if job.matched_profile_id is not None:
+        profile = (
+            await session.execute(
+                select(ResumeProfileRow).where(
+                    ResumeProfileRow.profile_id == job.matched_profile_id
+                )
+            )
+        ).scalar_one_or_none()
+        if profile is not None:
+            return MasterResume.model_validate(profile.resume_json)
     resume_path: Path = getattr(
         request.app.state, "master_resume_path", _DEFAULT_MASTER_RESUME_PATH
     )
@@ -166,12 +184,20 @@ async def _rerender_pdf_for_job(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Master resume fixture not found; cannot regenerate revised PDF",
         )
+    return MasterResume.model_validate_json(resume_path.read_text(encoding="utf-8"))
 
+
+async def _rerender_pdf_for_job(
+    session: AsyncSession,
+    request: Request,
+    job: JobRow,
+    audits: list[TailoringAuditRow],
+) -> None:
     synthesizer: ResumeSynthesizer | None = getattr(request.app.state, "resume_synthesizer", None)
     if synthesizer is None:
         synthesizer = ResumeSynthesizer()
 
-    resume = MasterResume.model_validate_json(resume_path.read_text(encoding="utf-8"))
+    resume = await _resolve_resume_for_job(session, request, job)
     diffs = [
         TailoredBulletDiff(
             bullet_id=a.bullet_id,
@@ -191,7 +217,7 @@ async def _rerender_pdf_for_job(
             else (artifacts_dir / existing_pdf).parent
         )
     else:
-        base_dir = artifacts_dir
+        base_dir = artifacts_dir / str(job.job_id)
     output_path = base_dir / f"{job.job_id}-{uuid4().hex[:8]}.pdf"
     tmp_output_path = output_path.with_name(f".{output_path.name}.tmp")
 
@@ -218,7 +244,15 @@ async def _rerender_pdf_for_job(
             detail=f"Failed to regenerate revised PDF: {type(exc).__name__}",
         ) from exc
 
-    job.pdf_path = str(output_path)
+    resolved_artifacts = artifacts_dir.resolve()
+    resolved_output = output_path.resolve()
+    should_store_relative = (
+        bool(job.pdf_path) and not Path(job.pdf_path).is_absolute()
+    ) or (not job.pdf_path and not artifacts_dir.is_absolute())
+    if should_store_relative and resolved_output.is_relative_to(resolved_artifacts):
+        job.pdf_path = resolved_output.relative_to(resolved_artifacts).as_posix()
+    else:
+        job.pdf_path = str(output_path)
     job.pdf_page_count = rendered.page_count
 
 
@@ -307,6 +341,22 @@ async def get_lead_diff(request: Request, job_id: UUID) -> LeadDiffResponse:
             )
             for a in audit_rows
         ]
+        matched_profile_name: str | None = None
+        if job.matched_profile_id is not None:
+            matched_profile_name = (
+                await session.execute(
+                    select(ResumeProfileRow.name).where(
+                        ResumeProfileRow.profile_id == job.matched_profile_id
+                    )
+                )
+            ).scalar_one_or_none()
+
+        matched_snapshot = (
+            MasterResume.model_validate(job.matched_profile_snapshot)
+            if job.matched_profile_snapshot is not None
+            else None
+        )
+
         return LeadDiffResponse(
             job=_job_row_to_spec(job),
             geo_evaluation=geo_eval,
@@ -314,6 +364,48 @@ async def get_lead_diff(request: Request, job_id: UUID) -> LeadDiffResponse:
             audits=audits,
             pdf_page_count=job.pdf_page_count,
             ats_parse_accuracy=job.ats_parse_accuracy,
+            matched_profile_name=matched_profile_name,
+            matched_keywords=list(job.matched_keywords or []),
+            matched_profile_snapshot=matched_snapshot,
+        )
+
+
+@router.get("/{job_id}/pdf")
+async def get_lead_pdf(request: Request, job_id: UUID) -> FileResponse:
+    """Serve the rendered tailored PDF artifact for a lead safely."""
+    sf = _get_session_factory(request)
+    async with sf() as session:
+        job = (
+            await session.execute(select(JobRow).where(JobRow.job_id == job_id))
+        ).scalar_one_or_none()
+        if job is None or not job.pdf_path:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Tailored PDF not found for lead",
+            )
+
+        artifacts_dir = getattr(
+            request.app.state, "artifacts_dir", _DEFAULT_ARTIFACTS_DIR
+        ).resolve()
+        raw_pdf = Path(job.pdf_path)
+        candidate = (raw_pdf if raw_pdf.is_absolute() else (artifacts_dir / raw_pdf)).resolve()
+        if not candidate.is_relative_to(artifacts_dir):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid PDF artifact path",
+            )
+        if not candidate.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Tailored PDF file missing on disk",
+            )
+        return FileResponse(
+            path=candidate,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": 'inline; filename="resume.pdf"',
+                "X-Content-Type-Options": "nosniff",
+            },
         )
 
 
@@ -372,7 +464,7 @@ async def approve_lead(request: Request, job_id: UUID, body: ApproveLeadRequest)
                 audit.fallback_to_master = False
                 audit.updated_at = now
 
-            await _rerender_pdf_for_job(request, job, audits)
+            await _rerender_pdf_for_job(session, request, job, audits)
         elif job.channel == "playwright_ats" and not (job.pdf_path and job.pdf_path.strip()):
             audits = list(
                 (
@@ -388,7 +480,7 @@ async def approve_lead(request: Request, job_id: UUID, body: ApproveLeadRequest)
                 .scalars()
                 .all()
             )
-            await _rerender_pdf_for_job(request, job, audits)
+            await _rerender_pdf_for_job(session, request, job, audits)
 
         job.approve_sensitive_fields = body.approve_sensitive_fields
         job.approved_at = datetime.now(UTC)

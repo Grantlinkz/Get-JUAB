@@ -3,8 +3,9 @@
 from datetime import date
 from enum import StrEnum
 from typing import Literal
+from uuid import UUID
 
-from pydantic import Field, model_validator
+from pydantic import AwareDatetime, Field, model_validator
 
 from src.core.schemas.domain import StrictModel
 
@@ -87,6 +88,57 @@ class MasterResume(StrictModel):
                     raise ValueError(f"Duplicate bullet_id detected: {bullet.bullet_id}")
                 seen.add(bullet.bullet_id)
         return self
+
+
+class ResumeProfileSpec(StrictModel):
+    """Full persisted multi-resume profile contract."""
+
+    profile_id: UUID
+    name: str = Field(min_length=1, max_length=120)
+    version: int = Field(ge=1)
+    keywords: list[str] = Field(default_factory=list)
+    resume_json: MasterResume
+    is_active: bool = True
+    is_confirmed: bool = False
+    archived_at: AwareDatetime | None = None
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+
+
+class ResumeProfileSummary(StrictModel):
+    """Summary view of a resume profile without full raw resume payload."""
+
+    profile_id: UUID
+    name: str = Field(min_length=1, max_length=120)
+    version: int = Field(ge=1)
+    keywords: list[str] = Field(default_factory=list)
+    is_active: bool
+    is_confirmed: bool
+    bullet_count: int = Field(ge=0)
+    role_count: int = Field(ge=0)
+    has_embedding_1536: bool = False
+    has_embedding_768: bool = False
+    warnings: list[str] = Field(default_factory=list)
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+
+
+class ResumeProfileCreate(StrictModel):
+    """Metadata schema for creating a new resume profile."""
+
+    name: str = Field(min_length=1, max_length=120)
+    keywords: list[str] = Field(default_factory=list)
+    auto_generate_keywords: bool = True
+
+
+class ResumeProfileUpdate(StrictModel):
+    """Partial update payload for `PATCH /v1/resumes/{profile_id}`."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    keywords: list[str] | None = None
+    is_active: bool | None = None
+    is_confirmed: bool | None = None
+    resume_json: MasterResume | None = None
 
 
 class DesiredSalaryRange(StrictModel):

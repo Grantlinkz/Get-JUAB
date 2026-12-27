@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.core.budget import BudgetExceededError, BudgetGovernor
 from src.core.config import Settings, get_settings
-from src.core.db import JobRow, create_db_engine, create_session_factory
+from src.core.db import JobRow, ResumeProfileRow, create_db_engine, create_session_factory
 from src.core.llm_router import LiteLLMRouter, is_local_transport_error
 from src.core.logging import configure_logging, get_logger
 from src.core.schemas.domain import JobSpec, JobState, StrictModel
@@ -38,6 +38,7 @@ from src.intelligence.prefilter import (
     Embedder,
     LiteLLMEmbedder,
     MultiArchetypePrefilter,
+    ResumeProfileRouter,
 )
 from src.intelligence.sanitizer import sanitize_text
 from src.intelligence.tailor import ResumeTailor
@@ -422,6 +423,7 @@ class PipelineRunner:
         candidate_facts: CandidateFacts | None = None,
         artifacts_dir: Path | None = None,
         prefilter: MultiArchetypePrefilter | None = None,
+        profile_router: ResumeProfileRouter | None = None,
         geo_gate: GeoGate | None = None,
         tailor: ResumeTailor | None = None,
         synthesizer: ResumeSynthesizer | None = None,
@@ -451,6 +453,7 @@ class PipelineRunner:
             )
             self._embedder = embedder
             self._prefilter = MultiArchetypePrefilter(embedder=embedder, settings=self._settings)
+        self._profile_router = profile_router or ResumeProfileRouter(settings=self._settings)
         self._geo_gate = geo_gate or GeoGate(llm_router=self._router, settings=self._settings)
         self._tailor = tailor or ResumeTailor(
             llm_router=self._router, budget_governor=self._budget, settings=self._settings
@@ -474,10 +477,19 @@ class PipelineRunner:
         ):
             ats_platform = infer_ats_platform(job.canonical_url)
             if ats_platform is not None:
+                contact_email = self._master_resume.profile.email
+                contact_phone = self._master_resume.profile.phone
+                if isinstance(getattr(job, "matched_profile_snapshot", None), dict):
+                    try:
+                        snap = MasterResume.model_validate(job.matched_profile_snapshot)
+                        contact_email = snap.profile.email
+                        contact_phone = snap.profile.phone
+                    except Exception:
+                        pass
                 screening_answers, approved_sensitive = build_screening_answers(
                     self._candidate_facts,
-                    email=self._master_resume.profile.email,
-                    phone=self._master_resume.profile.phone,
+                    email=contact_email,
+                    phone=contact_phone,
                     include_sensitive=bool(getattr(job, "approve_sensitive_fields", False)),
                 )
                 await self._ats_client.submit_application(
@@ -576,6 +588,17 @@ class PipelineRunner:
                             clear_lease=True,
                         )
                         return
+                    profile_match = await self._profile_router.select_best_profile(
+                        session,
+                        role_title=row.role_title,
+                        description=row.raw_description_sanitized,
+                        job_embedding=pre.job_embedding,
+                        job_id=row.job_id,
+                        trace_id=row.trace_id,
+                    )
+                    if profile_match is not None:
+                        row.matched_profile_id = profile_match.profile_id
+                        row.matched_keywords = list(profile_match.matched_keywords)
                     await transition_job_state(
                         session,
                         row.job_id,
@@ -616,6 +639,19 @@ class PipelineRunner:
                         return
 
                 if state == JobState.GEO_APPROVED:
+                    active_resume = self._master_resume
+                    if row.matched_profile_id is not None:
+                        profile_row = (
+                            await session.execute(
+                                select(ResumeProfileRow).where(
+                                    ResumeProfileRow.profile_id == row.matched_profile_id
+                                )
+                            )
+                        ).scalar_one_or_none()
+                        if profile_row is not None:
+                            active_resume = MasterResume.model_validate(profile_row.resume_json)
+                    row.matched_profile_snapshot = active_resume.model_dump(mode="json")
+
                     spec = JobSpec(
                         job_id=row.job_id,
                         source_tier="tier_b" if row.source_tier == "tier_b" else "tier_a",
@@ -626,6 +662,8 @@ class PipelineRunner:
                         employer_entity=row.employer_entity,
                         role_title=row.role_title,
                         raw_description_sanitized=row.raw_description_sanitized,
+                        matched_profile_id=row.matched_profile_id,
+                        matched_keywords=list(row.matched_keywords or []),
                         state=state,
                         discovered_at=row.discovered_at,
                         trace_id=row.trace_id,
@@ -634,7 +672,7 @@ class PipelineRunner:
                         session,
                         job_row=row,
                         job_spec=spec,
-                        master_resume=self._master_resume,
+                        master_resume=active_resume,
                     )
                     if tailor_res.final_state not in (
                         JobState.TAILORED,
@@ -648,7 +686,7 @@ class PipelineRunner:
 
                     out_pdf = self._artifacts_dir / str(row.job_id) / "resume.pdf"
                     synth = await self._synthesizer.synthesize(
-                        resume=self._master_resume,
+                        resume=active_resume,
                         diffs=tailor_res.diffs,
                         output_path=out_pdf,
                         job_id=row.job_id,
@@ -707,11 +745,22 @@ class PipelineRunner:
         row: JobRow,
         state: JobState,
     ) -> None:
+        matched_profile_name: str | None = None
+        if row.matched_profile_id is not None:
+            matched_profile_name = (
+                await session.execute(
+                    select(ResumeProfileRow.name).where(
+                        ResumeProfileRow.profile_id == row.matched_profile_id
+                    )
+                )
+            ).scalar_one_or_none()
         summary = TelegramLeadSummary(
             job_id=row.job_id,
             role_title=row.role_title,
             company_name=row.company_name,
             state=state,
+            matched_profile_name=matched_profile_name,
+            matched_keywords=tuple(row.matched_keywords or ()),
         )
         await self._telegram.send_digest(session, [summary])
 

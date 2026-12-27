@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
+from src.core.schemas.fixtures import BulletMetric
+
 Dimension = Literal["count", "percent", "duration_ms", "storage_bytes"]
 Polarity = Literal["higher_is_better", "lower_is_better"]
 BoundKind = Literal["baseline", "target", "point"]
@@ -206,6 +208,31 @@ def extract_numeric_claims(text: str) -> list[NumericClaim]:
             )
         )
     return claims
+
+
+def extract_bullet_metrics(text: str) -> list[BulletMetric]:
+    """Extract `BulletMetric` objects from `text`, normalizing unitless counts to `unit='count'`."""
+    metrics: list[BulletMetric] = []
+    for match in _NUMBER_UNIT_RE.finditer(text):
+        raw = match.group(0).strip()
+        if not raw:
+            continue
+        num_val = float(match.group("num").replace(",", ""))
+        unit_group = (match.group("unit") or "").strip().lower()
+        scale_group = (match.group("scale") or "").strip().lower()
+
+        if scale_group in _SCALE_MULTIPLIERS:
+            value = num_val * _SCALE_MULTIPLIERS[scale_group]
+            unit = "count"
+        elif unit_group:
+            value = num_val
+            unit = "%" if unit_group == "percent" else unit_group
+        else:
+            value = num_val
+            unit = "count"
+
+        metrics.append(BulletMetric(raw=raw, value=value, unit=unit))
+    return metrics
 
 
 def validate_numeric_consistency(source_text: str, tailored_text: str) -> NumericValidationResult:
