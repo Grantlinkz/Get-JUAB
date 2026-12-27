@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal
@@ -44,14 +45,25 @@ def get_session_state_path(platform: AuthPlatform, sessions_dir: Path) -> Path:
 def atomic_write_storage_state(state_data: dict[str, Any], target_path: Path) -> Path:
     """Atomically write Playwright `storage_state` JSON with `0600` permissions."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.with_suffix(".json.tmp")
     payload = json.dumps(state_data, indent=2, sort_keys=True)
-    tmp_path.write_text(payload, encoding="utf-8")
-    with suppress(OSError):
-        os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, target_path)
-    with suppress(OSError):
-        os.chmod(target_path, 0o600)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target_path.name}.",
+        suffix=".tmp",
+        dir=target_path.parent,
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with suppress(OSError):
+            os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_path, target_path)
+        with suppress(OSError):
+            os.chmod(target_path, 0o600)
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
     return target_path
 
 

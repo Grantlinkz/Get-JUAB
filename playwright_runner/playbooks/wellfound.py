@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlparse
 
 from playwright_runner.playbooks.base import (
     AtsPlaybookConfig,
@@ -48,6 +49,19 @@ _APPLY_TRIGGER_SELECTOR = (
 )
 
 
+def _is_unexpected_external_redirect(url: str) -> bool:
+    host = urlparse(url).netloc.lower().split(":")[0]
+    if not host:
+        return False
+    return not (
+        host == "wellfound.com"
+        or host.endswith(".wellfound.com")
+        or host == "angel.co"
+        or host.endswith(".angel.co")
+        or host == "mock-ats.example.com"
+    )
+
+
 async def run_wellfound_playbook(
     page: Any,
     *,
@@ -64,6 +78,8 @@ async def run_wellfound_playbook(
         return PlaybookResult(status="BOT_BLOCKED")
     if detect_captcha(html_text) or detect_login_wall(current_url, html_text):
         return PlaybookResult(status="CAPTCHA_PAUSED")
+    if _is_unexpected_external_redirect(current_url):
+        return PlaybookResult(status="FAILED")
 
     # Click Apply trigger if the modal/form is not yet rendered.
     form_el = await page.query_selector(WELLFOUND_CONFIG.form_selector)
@@ -77,6 +93,8 @@ async def run_wellfound_playbook(
                 return PlaybookResult(status="BOT_BLOCKED")
             if detect_captcha(html_after) or detect_login_wall(url_after, html_after):
                 return PlaybookResult(status="CAPTCHA_PAUSED")
+            if _is_unexpected_external_redirect(url_after):
+                return PlaybookResult(status="FAILED")
 
     return await execute_ats_playbook(
         page,

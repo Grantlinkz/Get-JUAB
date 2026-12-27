@@ -44,7 +44,8 @@ fi
 decrypt_file "${BACKUP_DIR}/base_backup.tar.${EXT}" "${STAGE_DIR}/base_backup.tar"
 decrypt_file "${BACKUP_DIR}/wal_archive.tar.gz.${EXT}" "${STAGE_DIR}/wal_archive.tar.gz"
 
-echo "[restore_pitr] Stopping juab-core and juab-db before volume restore..."
+echo "[restore_pitr] Stopping and draining juab-worker, juab-core, and juab-db before volume restore..."
+docker compose stop -t 30 juab-worker || true
 docker compose stop juab-core || true
 docker compose stop "${DB_CONTAINER}"
 
@@ -72,10 +73,10 @@ cat <<'EOF'
 ========================================================================
 RUNBOOK 3 — POST-RESTORE LEDGER RECONCILIATION CHECKLIST (MANDATORY)
 ========================================================================
-Do NOT start `juab-core` workers until you complete these steps:
+Do NOT start `juab-worker` or normal `juab-core` workers until you complete these steps:
 1. Verify PostgreSQL 16 finished WAL replay and exited recovery mode:
      docker exec juab-db psql -U juab -d juab -c "SELECT pg_is_in_recovery();"
-2. Start `juab-core` in API-only maintenance mode (execution workers disabled)
+2. Start `juab-core` in API-only maintenance mode (keep `juab-worker` stopped)
    so the reconciliation API is reachable:
      docker compose up -d --no-deps juab-core
 3. Reconcile `email_outbox` rows in `SENDING` against Resend sent logs
@@ -83,7 +84,7 @@ Do NOT start `juab-core` workers until you complete these steps:
 4. Reconcile all `SUBMIT_UNKNOWN` and restored in-flight `SUBMITTING` leads
    against ATS confirmation emails, Playwright screenshots, and ATS portals
    via `POST /v1/leads/{job_id}/reconcile`.
-5. Start `juab-web` and resume normal worker operation once reconciliation is complete:
-     docker compose up -d juab-core juab-web
+5. Start `juab-worker` and `juab-web` and resume normal operation once reconciliation is complete:
+     docker compose up -d juab-core juab-worker juab-web
 ========================================================================
 EOF

@@ -7,10 +7,11 @@ from urllib.parse import urlparse
 
 from playwright_runner.playbooks.base import (
     PlaybookResult,
-    _escape_css_attr,
     detect_bot_block,
     detect_captcha,
     detect_login_wall,
+    detect_missing_required_question,
+    fill_custom_screening_answers,
 )
 
 _INDEED_FORM_SELECTOR = (
@@ -18,11 +19,10 @@ _INDEED_FORM_SELECTOR = (
 )
 _INDEED_RESUME_SELECTOR = 'input[type="file"][name="resume"], input[type="file"]'
 _INDEED_NEXT_SELECTOR = 'button[data-indeed-next="true"], button[data-testid="continue-button"], button.ia-continueButton'
-_INDEED_SUBMIT_SELECTOR = (
-    'button[data-indeed-submit="true"], '
-    'button[type="submit"][data-action="submit"], '
-    'button[type="submit"]'
+_INDEED_FINAL_SUBMIT_SELECTOR = (
+    'button[data-indeed-submit="true"], button[type="submit"][data-action="submit"]'
 )
+_INDEED_SUBMIT_SELECTOR = f'{_INDEED_FINAL_SUBMIT_SELECTOR}, button[type="submit"]'
 _INDEED_CONFIRMATION_SELECTOR = (
     '[data-indeed-confirmation="true"], .ia-ConfirmationPage, #ia-confirmation'
 )
@@ -103,35 +103,14 @@ async def run_indeed_playbook(
             if el is not None:
                 await el.fill(str(answer))
 
-        for key, val in screening_answers.items():
-            if key.lower() in _INDEED_FIELD_SELECTORS:
-                continue
-            escaped_key = _escape_css_attr(key)
-            custom_sel = (
-                f'[name="{escaped_key}"], [id="{escaped_key}"], [data-question-key="{escaped_key}"]'
-            )
-            el = await page.query_selector(custom_sel)
-            if el is not None:
-                await el.fill(str(val))
-
-        missing_question: str | None = await page.evaluate(
-            """(formSel) => {
-                const form = document.querySelector(formSel);
-                if (!form) return null;
-                const fields = form.querySelectorAll('input, select, textarea');
-                for (let idx = 0; idx < fields.length; idx++) {
-                    const f = fields[idx];
-                    if (f.type === 'hidden' || f.type === 'file' || f.type === 'submit') continue;
-                    const req = f.required || f.getAttribute('aria-required') === 'true' || f.dataset.required === 'true';
-                    if (!req) continue;
-                    if (!String(f.value || '').trim()) {
-                        return f.getAttribute('data-question-key') || f.getAttribute('name') || f.id || `indeed_step_q_${idx}`;
-                    }
-                }
-                return null;
-            }""",
+        await fill_custom_screening_answers(
+            page,
             _INDEED_FORM_SELECTOR,
+            screening_answers,
+            skip_keys=frozenset(k.lower() for k in _INDEED_FIELD_SELECTORS),
         )
+
+        missing_question = await detect_missing_required_question(page, _INDEED_FORM_SELECTOR)
         if missing_question:
             return PlaybookResult(status="PAUSED_QUESTION", missing_question=str(missing_question))
 
@@ -145,37 +124,56 @@ async def run_indeed_playbook(
         if not js_valid:
             return PlaybookResult(status="FAILED")
 
-        submit_btn = await page.query_selector(_INDEED_SUBMIT_SELECTOR)
-        if submit_btn is not None:
-            if not auto_submit:
-                return PlaybookResult(status="READY_TO_SUBMIT")
+        submit_btn = await page.query_selector(_INDEED_FINAL_SUBMIT_SELECTOR)
+        if submit_btn is None:
+            next_btn = await page.query_selector(_INDEED_NEXT_SELECTOR)
+            if next_btn is not None:
+                await next_btn.click()
+                continue
+            generic_submit = await page.query_selector(
+                'button[type="submit"], input[type="submit"]'
+            )
+            if generic_submit is None:
+                return PlaybookResult(status="FAILED")
+            label_parts = [
+                str(await generic_submit.inner_text() or ""),
+                str(await generic_submit.get_attribute("aria-label") or ""),
+                str(await generic_submit.get_attribute("value") or ""),
+            ]
+            label_text = " ".join(label_parts).lower()
+            is_intermediate = (
+                any(tok in label_text for tok in ("continue", "next", "review"))
+                and "submit" not in label_text
+            )
+            if is_intermediate:
+                await generic_submit.click()
+                continue
+            submit_btn = generic_submit
 
-            await submit_btn.click()
-            post_html = await page.content()
-            post_url = str(getattr(page, "url", "") or "")
-            if detect_bot_block(post_html):
-                return PlaybookResult(status="BOT_BLOCKED")
-            if detect_captcha(post_html) or detect_login_wall(post_url, post_html):
-                return PlaybookResult(status="CAPTCHA_PAUSED")
+        if not auto_submit:
+            return PlaybookResult(status="READY_TO_SUBMIT")
 
-            if screenshot_path:
-                await page.screenshot(path=screenshot_path, full_page=True)
-            post_conf = await page.query_selector(_INDEED_CONFIRMATION_SELECTOR)
-            if post_conf is None:
-                return PlaybookResult(
-                    status="SUBMIT_UNKNOWN",
-                    confirmation_screenshot_path=screenshot_path,
-                )
-            conf_id = await post_conf.get_attribute("data-confirmation-id")
+        await submit_btn.click()
+        post_html = await page.content()
+        post_url = str(getattr(page, "url", "") or "")
+        if detect_bot_block(post_html):
+            return PlaybookResult(status="BOT_BLOCKED")
+        if detect_captcha(post_html) or detect_login_wall(post_url, post_html):
+            return PlaybookResult(status="CAPTCHA_PAUSED")
+
+        if screenshot_path:
+            await page.screenshot(path=screenshot_path, full_page=True)
+        post_conf = await page.query_selector(_INDEED_CONFIRMATION_SELECTOR)
+        if post_conf is None:
             return PlaybookResult(
-                status="SUBMITTED",
-                confirmation_id=conf_id or "CONFIRMED",
+                status="SUBMIT_UNKNOWN",
                 confirmation_screenshot_path=screenshot_path,
             )
-
-        next_btn = await page.query_selector(_INDEED_NEXT_SELECTOR)
-        if next_btn is None:
-            return PlaybookResult(status="FAILED")
-        await next_btn.click()
+        conf_id = await post_conf.get_attribute("data-confirmation-id")
+        return PlaybookResult(
+            status="SUBMITTED",
+            confirmation_id=conf_id or "CONFIRMED",
+            confirmation_screenshot_path=screenshot_path,
+        )
 
     return PlaybookResult(status="FAILED")

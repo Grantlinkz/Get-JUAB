@@ -27,11 +27,7 @@ COPY api ./api
 COPY prompts ./prompts
 COPY seed ./seed
 
-COPY .docker-wheels /tmp/wheels
-
-RUN pip install --no-cache-dir --no-index --find-links=/tmp/wheels hatchling \
-    && pip install --no-cache-dir --no-index --find-links=/tmp/wheels --no-build-isolation . \
-    && rm -rf /tmp/wheels \
+RUN pip install --no-cache-dir . \
     && mkdir -p /app/artifacts
 
 EXPOSE 8000
