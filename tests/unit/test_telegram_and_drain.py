@@ -18,6 +18,7 @@ from src.interfaces.telegram_bot import (
     TelegramLeadSummary,
     TelegramSummaryBot,
     current_lagos_date,
+    current_local_date,
     format_digest_summary,
     format_high_priority_alert,
 )
@@ -67,7 +68,7 @@ class _FakeSession:
         if "FROM telegram_interrupt_log" in sql_str:
             params = stmt.compile().params
             day: date = next(iter(params.values()))
-            count = sum(1 for r in self.store["interrupts"] if r.lagos_date == day)
+            count = sum(1 for r in self.store["interrupts"] if r.local_date == day)
             return _FakeResult(scalar=count)
 
         if "FROM jobs" in sql_str:
@@ -251,3 +252,11 @@ async def test_drain_coordinator_waits_and_marks_submitting_unknown() -> None:
     assert marked == 1
     assert submitting_job.state == JobState.SUBMIT_UNKNOWN.value
     assert sending_job.state == JobState.SENDING.value
+
+
+def test_current_local_date_across_timezones() -> None:
+    """Verify local calendar date rollovers for Africa/Lagos, America/New_York, and Asia/Tokyo."""
+    ref = datetime(2026, 12, 15, 23, 30, tzinfo=UTC)
+    assert current_local_date("Africa/Lagos", now=ref) == date(2026, 12, 16)  # UTC+1 -> 00:30
+    assert current_local_date("America/New_York", now=ref) == date(2026, 12, 15)  # UTC-5 -> 18:30
+    assert current_local_date("Asia/Tokyo", now=ref) == date(2026, 12, 16)  # UTC+9 -> 08:30

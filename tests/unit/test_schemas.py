@@ -1,6 +1,6 @@
 """Unit tests for Pydantic v2 domain and operational schemas."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -191,3 +191,26 @@ def test_aware_datetimes_applied_ledger_expiry_and_finite_numbers() -> None:
             ngn_annual_max=156750000,
             currency_preference="USD",
         )
+
+
+def test_desired_salary_range_supports_non_ngn_global_profiles() -> None:
+    """DesiredSalaryRange allows USD-only and generic local-currency bands without NGN fields."""
+    usd_only = DesiredSalaryRange(
+        as_of_date=date(2026, 12, 13),
+        usd_annual_min=120000,
+        usd_annual_max=150000,
+        currency_preference="USD",
+    )
+    assert usd_only.ngn_annual_min is None
+    assert usd_only.fx_rate_ngn_per_usd is None
+
+    eu_band = DesiredSalaryRange(
+        as_of_date=date(2026, 12, 13),
+        usd_annual_min=95000,
+        usd_annual_max=120000,
+        local_currency="EUR",
+        local_annual_min=85000,
+        local_annual_max=110000,
+        currency_preference="EUR",
+    )
+    assert eu_band.local_currency == "EUR"

@@ -1247,6 +1247,12 @@ components:
             type: object
             additionalProperties:
               type: number
+        candidate_country:
+          type: string
+          default: "NG"
+        candidate_timezone:
+          type: string
+          default: "Africa/Lagos"
 
     HealthResponse:
       type: object
@@ -1260,6 +1266,12 @@ components:
           type: string
         version:
           type: string
+        candidate_country:
+          type: string
+          default: "NG"
+        candidate_timezone:
+          type: string
+          default: "Africa/Lagos"
         timestamp:
           type: string
           format: date-time

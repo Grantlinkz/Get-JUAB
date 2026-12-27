@@ -115,3 +115,33 @@ def test_extract_model_family_and_local_cross_family_validation() -> None:
             OLLAMA_NLI_MODEL="",
             NLI_JUDGE_MODEL="ollama/qwen2.5:7b",
         )
+
+
+def test_settings_global_candidate_profile_and_aliases() -> None:
+    """Validate global candidate timezone, working hours, board toggles, and UTC+1 alias."""
+    cfg = Settings(
+        _env_file=None,
+        CANDIDATE_COUNTRY="de",
+        CANDIDATE_TIMEZONE="Europe/Berlin",
+        CANDIDATE_WORKING_HOURS="08:30-17:30",
+        GEO_MIN_TIMEZONE_OVERLAP_HOURS=4.5,
+        ENABLED_NICHE_BOARDS="trulyremotework, trulyremote",  # type: ignore[arg-type]
+    )
+    assert cfg.CANDIDATE_COUNTRY == "DE"
+    assert cfg.CANDIDATE_TIMEZONE == "Europe/Berlin"
+    assert cfg.CANDIDATE_WORKING_HOURS == "08:30-17:30"
+    assert cfg.GEO_MIN_TIMEZONE_OVERLAP_HOURS == 4.5
+    assert cfg.GEO_MIN_UTC1_OVERLAP_HOURS == 4.5
+    assert cfg.ENABLED_NICHE_BOARDS == ("trulyremotework", "trulyremote")
+
+    # Backward-compatible GEO_MIN_UTC1_OVERLAP_HOURS alias
+    legacy = Settings(_env_file=None, GEO_MIN_UTC1_OVERLAP_HOURS=5.0)
+    assert legacy.GEO_MIN_TIMEZONE_OVERLAP_HOURS == 5.0
+
+    # Invalid IANA timezone rejected
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, CANDIDATE_TIMEZONE="Mars/Olympus_Mons")
+
+    # Invalid working hours rejected
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, CANDIDATE_WORKING_HOURS="18:00-09:00")
