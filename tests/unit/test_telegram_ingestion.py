@@ -11,7 +11,13 @@ import httpx
 import pytest
 
 from src.core.config import Settings
-from src.core.db import AppliedLedgerRow, JobRow, TelegramIngestCursorRow
+from src.core.db import (
+    AppliedLedgerRow,
+    JobRow,
+    TelegramIngestCursorRow,
+    TelegramPendingLeadRow,
+    TelegramSeenMessageRow,
+)
 from src.core.logging import REDACTED, redact_sensitive_fields, redact_value
 from src.core.schemas.domain import JobState
 from src.ingestion.health import ConnectorHealthMonitor
@@ -47,6 +53,8 @@ class _FakeSession:
     def __init__(self) -> None:
         self.jobs: dict[Any, JobRow] = {}
         self.cursors: dict[str, TelegramIngestCursorRow] = {}
+        self.seen_messages: set[tuple[str, int]] = set()
+        self.pending_leads: dict[Any, TelegramPendingLeadRow] = {}
         self.ledger: list[AppliedLedgerRow] = []
 
     def add(self, obj: Any) -> None:
@@ -54,8 +62,16 @@ class _FakeSession:
             self.jobs[obj.job_id] = obj
         elif isinstance(obj, TelegramIngestCursorRow):
             self.cursors[obj.chat_id] = obj
+        elif isinstance(obj, TelegramSeenMessageRow):
+            self.seen_messages.add((obj.chat_id, obj.message_id))
+        elif isinstance(obj, TelegramPendingLeadRow):
+            self.pending_leads[obj.lead_id] = obj
         elif isinstance(obj, AppliedLedgerRow):
             self.ledger.append(obj)
+
+    async def delete(self, obj: Any) -> None:
+        if isinstance(obj, TelegramPendingLeadRow):
+            self.pending_leads.pop(obj.lead_id, None)
 
     async def flush(self) -> None:
         return None
@@ -71,6 +87,14 @@ class _FakeSession:
 
     async def execute(self, stmt: Any) -> _FakeResult:
         text_sql = str(stmt)
+        if "FROM telegram_seen_messages" in text_sql:
+            params = list(stmt.compile().params.values())
+            if len(params) >= 2 and (str(params[0]), int(params[1])) in self.seen_messages:
+                row = TelegramSeenMessageRow(chat_id=str(params[0]), message_id=int(params[1]))
+                return _FakeResult(rows=[row])
+            return _FakeResult()
+        if "FROM telegram_pending_leads" in text_sql:
+            return _FakeResult(rows=list(self.pending_leads.values()))
         if "FROM telegram_ingest_cursors" in text_sql:
             params = stmt.compile().params
             chat_id = next(iter(params.values()), None)
@@ -362,3 +386,106 @@ def test_telegram_ingest_bot_token_redacted_in_logs() -> None:
     assert redacted["telegram_ingest_bot_token"] == REDACTED
     assert token not in str(redacted["url"])
     assert REDACTED in str(redact_value(f"bot{token}"))
+
+
+def test_telegram_parser_article_and_malformed_url_handling() -> None:
+    parser = TelegramJobParser()
+    msg_an = {
+        "message_id": 1,
+        "chat": {"id": -1001, "type": "supergroup"},
+        "text": "Acme is looking for an Engineer! https://boards.greenhouse.io/acme/jobs/1",
+    }
+    msg_android = {
+        "message_id": 2,
+        "chat": {"id": -1001, "type": "supergroup"},
+        "text": (
+            "Acme is hiring Android Developer! "
+            "Bad: https://[invalid-ipv6 Valid: https://boards.greenhouse.io/acme/jobs/2"
+        ),
+    }
+    spec_an = parser.parse_message(msg_an)
+    spec_android = parser.parse_message(msg_android)
+    assert spec_an is not None
+    assert spec_an.role_title == "Engineer"
+    assert spec_android is not None
+    assert spec_android.role_title == "Android Developer"
+    assert str(spec_android.canonical_url) == "https://boards.greenhouse.io/acme/jobs/2"
+
+
+@pytest.mark.asyncio
+async def test_telegram_unseen_lower_message_id_not_dropped() -> None:
+    cfg = Settings(
+        ENVIRONMENT="test",
+        TELEGRAM_INGEST_ENABLED=True,
+        TELEGRAM_INGEST_CHAT_IDS="-100999",
+    )
+    session = _FakeSession()
+    ingestor = TelegramBotIngestor(settings=cfg)
+
+    batch1 = [
+        {
+            "update_id": 10,
+            "message": {
+                "message_id": 105,
+                "chat": {"id": -100999, "type": "supergroup"},
+                "text": "Role: Role 105\nhttps://jobs.lever.co/acme/105",
+            },
+        }
+    ]
+    specs1 = await ingestor.process_updates(session, batch1)  # type: ignore[arg-type]
+    assert len(specs1) == 1
+    assert session.cursors["-100999"].last_message_id == 105
+
+    # Unseen lower message_id=104 is accepted; replay of 105 is suppressed.
+    batch2 = [
+        {
+            "update_id": 11,
+            "message": {
+                "message_id": 104,
+                "chat": {"id": -100999, "type": "supergroup"},
+                "text": "Role: Role 104\nhttps://jobs.lever.co/acme/104",
+            },
+        },
+        batch1[0],
+    ]
+    specs2 = await ingestor.process_updates(session, batch2)  # type: ignore[arg-type]
+    assert len(specs2) == 1
+    assert specs2[0].role_title == "Role 104"
+
+
+@pytest.mark.asyncio
+async def test_ingest_telegram_webhook_persists_transient_failure() -> None:
+    cfg = Settings(
+        ENVIRONMENT="test",
+        TELEGRAM_INGEST_ENABLED=True,
+        TELEGRAM_ALLOWED_SENDER_IDS="42",
+    )
+    session = _FakeSession()
+    app = create_app(settings=cfg, session_factory=_FakeSessionFactory(session))  # type: ignore[arg-type]
+
+    with patch("src.worker.check_url_freshness", new_callable=AsyncMock) as mock_fresh:
+        mock_fresh.return_value = MagicMock(
+            status="BOT_BLOCKED",
+            final_url="https://jobs.ashbyhq.com/acme/role-transient",
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            resp = await client.post(
+                "/v1/ingest/telegram",
+                json={
+                    "update_id": 901,
+                    "message": {
+                        "message_id": 56,
+                        "chat": {"id": 42, "type": "private"},
+                        "from": {"id": 42},
+                        "text": "Role: Platform Engineer\nCompany: Acme\nhttps://jobs.ashbyhq.com/acme/role-transient",
+                    },
+                },
+            )
+
+    assert resp.status_code == 200
+    assert resp.json() == {"parsed": 1, "accepted": 0}
+    assert len(session.pending_leads) == 1
+    assert session.cursors["__bot_updates__"].update_offset == 902

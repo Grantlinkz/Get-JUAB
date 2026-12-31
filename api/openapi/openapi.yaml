@@ -443,6 +443,9 @@ paths:
   /v1/ingest/telegram:
     post:
       summary: Ingest a Telegram Bot API Update payload into tier_c discovery
+      description: >-
+        Persists seen message identities and queues transiently failed freshness
+        checks in telegram_pending_leads before committing update cursors.
       operationId: ingestTelegramUpdate
       requestBody:
         required: true
