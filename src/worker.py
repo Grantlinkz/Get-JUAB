@@ -11,10 +11,10 @@ from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from pydantic import Field
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.core.budget import BudgetExceededError, BudgetGovernor
@@ -30,7 +30,8 @@ from src.core.llm_router import LiteLLMRouter, is_local_transport_error
 from src.core.logging import configure_logging, get_logger
 from src.core.schemas.domain import JobSpec, JobState, StrictModel
 from src.core.schemas.fixtures import CandidateFacts, MasterResume
-from src.execution.ats_rpc_client import AtsPlatformCircuitBreaker, AtsRpcClient
+from src.execution.ats_rpc_client import AtsPlatform, AtsPlatformCircuitBreaker, AtsRpcClient
+from src.execution.generic_form_mapper import GenericFormMapper
 from src.execution.screening_guard import format_desired_salary
 from src.ingestion.ats_feeds import AtsFeedPoller
 from src.ingestion.freshness import check_url_freshness
@@ -40,6 +41,7 @@ from src.ingestion.telegram_ingestion import (
     is_synthetic_telegram_permalink,
 )
 from src.ingestion.tier_b_search import TierBSearchClient
+from src.intelligence.channel_resolver import ChannelResolver
 from src.intelligence.dedup import DedupCandidate, ThreeLayerDeduplicator, compute_content_hash
 from src.intelligence.embedding_backfill import active_embedding_attr, backfill_active_embeddings
 from src.intelligence.geo_gate import GeoGate
@@ -108,7 +110,7 @@ def load_feeds_config(path: Path | None = None) -> FeedsConfig:
     """Load and validate `seed/feeds.json`."""
     target = path or _DEFAULT_FEEDS_PATH
     raw = json.loads(target.read_text(encoding="utf-8"))
-    return cast(FeedsConfig, FeedsConfig.model_validate(raw))
+    return FeedsConfig.model_validate(raw)
 
 
 def load_master_resume(path: Path | None = None) -> MasterResume:
@@ -563,6 +565,8 @@ class PipelineRunner:
         synthesizer: ResumeSynthesizer | None = None,
         telegram_bot: TelegramSummaryBot | None = None,
         ats_client: AtsRpcClient | None = None,
+        channel_resolver: ChannelResolver | None = None,
+        form_mapper: GenericFormMapper | None = None,
     ) -> None:
         self._sf = session_factory
         self._settings = settings or get_settings()
@@ -603,6 +607,18 @@ class PipelineRunner:
             settings=self._settings,
             circuit_breaker=self._circuit_breaker,
         )
+        self._channel_resolver = channel_resolver or ChannelResolver(
+            settings=self._settings,
+            render_client=self._ats_client,
+            search_client=TierBSearchClient(
+                settings=self._settings,
+                budget_governor=self._budget,
+            ),
+        )
+        self._form_mapper = form_mapper or GenericFormMapper(
+            settings=self._settings,
+            llm_router=self._router,
+        )
 
     async def process_job(self, job: JobRow) -> None:
         """Advance a single claimed `JobRow` through the pipeline until a HITL/terminal state."""
@@ -613,7 +629,103 @@ class PipelineRunner:
             and job.channel == "playwright_ats"
             and job.pdf_path
         ):
-            ats_platform = infer_ats_platform(job.canonical_url)
+            raw_platform = getattr(job, "ats_platform", None)
+            ats_platform: AtsPlatform | None = (
+                cast(AtsPlatform, raw_platform)
+                if raw_platform
+                else infer_ats_platform(job.canonical_url)
+            )
+            if ats_platform == "generic_form":
+                active_resume = self._master_resume
+                if isinstance(getattr(job, "matched_profile_snapshot", None), dict):
+                    with suppress(Exception):
+                        active_resume = MasterResume.model_validate(job.matched_profile_snapshot)
+                screening_answers, approved_sensitive = build_screening_answers(
+                    self._candidate_facts,
+                    email=active_resume.profile.email,
+                    phone=active_resume.profile.phone,
+                    include_sensitive=bool(getattr(job, "approve_sensitive_fields", False)),
+                )
+                override_answers = getattr(job, "screening_answers_override", None)
+                if isinstance(override_answers, dict):
+                    for k, v in override_answers.items():
+                        screening_answers[str(k)] = str(v)
+
+                extract_res = await self._ats_client.extract_form(job.canonical_url)
+                if extract_res.status == "CAPTCHA_PAUSED":
+                    async with self._sf() as session, session.begin():
+                        db_job = (
+                            await session.execute(
+                                select(JobRow).where(JobRow.job_id == job_id).with_for_update()
+                            )
+                        ).scalar_one_or_none()
+                        if db_job is not None:
+                            base = self._settings.JUAB_WEB_BASE_URL.rstrip("/")
+                            db_job.handoff_url = f"{base}/leads/{job_id}/handoff"
+                            await transition_job_state(
+                                session,
+                                job_id,
+                                JobState.CAPTCHA_PAUSED,
+                                stage="generic_form_extract_captcha",
+                                clear_lease=True,
+                                channel="playwright_ats",
+                            )
+                    return
+                if extract_res.status in {"BOT_BLOCKED", "FAILED", "SSRF_BLOCKED"}:
+                    async with self._sf() as session, session.begin():
+                        await retry_or_fail_job(
+                            session,
+                            job_id,
+                            stage=f"generic_form_extract_{extract_res.status.lower()}",
+                        )
+                    return
+
+                target_url = str(extract_res.final_url or job.canonical_url)
+                async with self._sf() as session, session.begin():
+                    mapping = await self._form_mapper.map_fields(
+                        session,
+                        job_id=job_id,
+                        trace_id=job.trace_id,
+                        fields=extract_res.fields,
+                        facts=self._candidate_facts,
+                        resume=active_resume,
+                        existing_answers=screening_answers,
+                        include_sensitive=bool(getattr(job, "approve_sensitive_fields", False)),
+                    )
+                    db_job = (
+                        await session.execute(
+                            select(JobRow).where(JobRow.job_id == job_id).with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if db_job is None:
+                        return
+                    if mapping.missing_required_question is not None:
+                        db_job.missing_question = mapping.missing_required_question
+                        db_job.approved_at = None
+                        await transition_job_state(
+                            session,
+                            job_id,
+                            JobState.PAUSED_QUESTION,
+                            stage="generic_form_missing_question",
+                            clear_lease=True,
+                            channel="playwright_ats",
+                        )
+                        return
+                    if target_url != db_job.canonical_url:
+                        db_job.canonical_url = target_url
+
+                await self._ats_client.submit_application(
+                    self._sf,
+                    job_id=job_id,
+                    ats_platform="generic_form",
+                    target_url=target_url,
+                    pdf_path=job.pdf_path,
+                    screening_answers=mapping.answers,
+                    auto_submit=False,  # ADR-010: hard-enforced handoff-only
+                    approved_sensitive_fields=approved_sensitive,
+                )
+                return
+
             if ats_platform is not None:
                 contact_email = self._master_resume.profile.email
                 contact_phone = self._master_resume.profile.phone
@@ -852,6 +964,29 @@ class PipelineRunner:
                     channel = row.channel or infer_submission_channel(
                         row.canonical_url, row.recipient_email
                     )
+                    if channel is None:
+                        resolved = await self._channel_resolver.resolve(session, job=row)
+                        row.channel_checked_at = datetime.now(UTC)
+                        if resolved.outcome == "duplicate_applied":
+                            await transition_job_state(
+                                session,
+                                row.job_id,
+                                JobState.DUPLICATE_APPLIED,
+                                stage=resolved.stage,
+                                clear_lease=True,
+                            )
+                            return
+                        if resolved.channel == "playwright_ats":
+                            channel = "playwright_ats"
+                            row.ats_platform = resolved.ats_platform
+                            if resolved.resolved_url:
+                                row.canonical_url = resolved.resolved_url
+                        elif resolved.channel == "resend_email" and resolved.recipient_email:
+                            channel = "resend_email"
+                            row.recipient_email = resolved.recipient_email
+                    elif channel == "playwright_ats" and not row.ats_platform:
+                        row.ats_platform = infer_ats_platform(row.canonical_url)
+
                     row.channel = channel
                     next_hitl = (
                         JobState.AWAITING_APPROVAL if channel is not None else JobState.NO_CHANNEL
@@ -898,6 +1033,80 @@ class PipelineRunner:
             matched_keywords=tuple(row.matched_keywords or ()),
         )
         await self._telegram.send_digest(session, [summary])
+
+
+async def sweep_no_channel_backlog(
+    session: AsyncSession,
+    *,
+    channel_resolver: ChannelResolver,
+    batch_size: int = 10,
+    now: datetime | None = None,
+    job_id: UUID | None = None,
+) -> dict[str, int]:
+    """Re-check `NO_CHANNEL` leads with 24h backoff (or a single forced `job_id`)."""
+    reference = now or datetime.now(UTC)
+    backoff_cutoff = reference - timedelta(hours=24)
+
+    stmt = select(JobRow).where(JobRow.state == JobState.NO_CHANNEL.value)
+    if job_id is not None:
+        stmt = stmt.where(JobRow.job_id == job_id)
+    else:
+        stmt = (
+            stmt.where(
+                or_(
+                    JobRow.channel_checked_at.is_(None),
+                    JobRow.channel_checked_at <= backoff_cutoff,
+                )
+            )
+            .order_by(JobRow.discovered_at.asc())
+            .limit(max(1, batch_size))
+        )
+
+    rows = list((await session.execute(stmt.with_for_update(skip_locked=True))).scalars().all())
+    counts = {"checked": 0, "resolved_ats": 0, "resolved_email": 0, "still_no_channel": 0}
+
+    for row in rows:
+        counts["checked"] += 1
+        res = await channel_resolver.resolve(session, job=row)
+        row.channel_checked_at = reference
+        if res.outcome == "duplicate_applied":
+            await transition_job_state(
+                session,
+                row.job_id,
+                JobState.DUPLICATE_APPLIED,
+                stage=res.stage,
+                clear_lease=True,
+            )
+        elif res.channel == "playwright_ats":
+            row.ats_platform = res.ats_platform
+            if res.resolved_url:
+                row.canonical_url = res.resolved_url
+            row.approved_at = None
+            await transition_job_state(
+                session,
+                row.job_id,
+                JobState.AWAITING_APPROVAL,
+                stage=res.stage,
+                clear_lease=True,
+                channel="playwright_ats",
+            )
+            counts["resolved_ats"] += 1
+        elif res.channel == "resend_email" and res.recipient_email:
+            row.recipient_email = res.recipient_email
+            row.approved_at = None
+            await transition_job_state(
+                session,
+                row.job_id,
+                JobState.AWAITING_APPROVAL,
+                stage=res.stage,
+                clear_lease=True,
+                channel="resend_email",
+            )
+            counts["resolved_email"] += 1
+        else:
+            counts["still_no_channel"] += 1
+
+    return counts
 
 
 async def run_worker(
@@ -987,10 +1196,31 @@ async def run_worker(
 
         async def _periodic_loops() -> None:
             last_discovery = asyncio.get_running_loop().time()
+            last_no_channel_sweep = 0.0
             while not stop_event.is_set():
                 async with sf() as session, session.begin():
                     await reap_expired_leases(session)
+                    queued_submits = (
+                        await session.execute(
+                            select(func.count())
+                            .select_from(JobRow)
+                            .where(
+                                JobRow.state.in_(
+                                    [JobState.VERIFIED.value, JobState.SUBMITTING.value]
+                                ),
+                                JobRow.channel == "playwright_ats",
+                            )
+                        )
+                    ).scalar_one()
                 now_mono = asyncio.get_running_loop().time()
+                if queued_submits == 0 and (now_mono - last_no_channel_sweep) >= 300.0:
+                    async with sf() as sweep_session, sweep_session.begin():
+                        await sweep_no_channel_backlog(
+                            sweep_session,
+                            channel_resolver=runner._channel_resolver,
+                            batch_size=10,
+                        )
+                    last_no_channel_sweep = now_mono
                 if (
                     not skip_discovery
                     and (now_mono - last_discovery) >= feeds.discovery_interval_seconds

@@ -119,6 +119,22 @@ class ReconcileLeadRequest(StrictModel):
     notes: str | None = None
 
 
+class ResolveNoChannelRequest(StrictModel):
+    """Request body for `POST /v1/leads/resolve-no-channel`."""
+
+    job_id: UUID | None = None
+    batch_size: int = Field(default=10, ge=1, le=50)
+
+
+class ResolveNoChannelResponse(StrictModel):
+    """Response body for `POST /v1/leads/resolve-no-channel`."""
+
+    checked: int = Field(ge=0)
+    resolved_ats: int = Field(ge=0)
+    resolved_email: int = Field(ge=0)
+    still_no_channel: int = Field(ge=0)
+
+
 def _job_row_to_spec(row: JobRow) -> JobSpec:
     return JobSpec.model_validate(
         {
@@ -131,6 +147,9 @@ def _job_row_to_spec(row: JobRow) -> JobSpec:
             "employer_entity": row.employer_entity,
             "role_title": row.role_title,
             "raw_description_sanitized": row.raw_description_sanitized,
+            "recipient_email": row.recipient_email,
+            "ats_platform": row.ats_platform,
+            "channel_checked_at": row.channel_checked_at,
             "matched_profile_id": row.matched_profile_id,
             "matched_keywords": list(row.matched_keywords or []),
             "state": row.state,
@@ -738,3 +757,40 @@ async def reconcile_lead(request: Request, job_id: UUID, body: ReconcileLeadRequ
             clear_lease=True,
         )
         return _job_row_to_spec(updated)
+
+
+@router.post("/resolve-no-channel", response_model=ResolveNoChannelResponse)
+async def resolve_no_channel_leads(
+    request: Request,
+    body: ResolveNoChannelRequest | None = None,
+) -> ResolveNoChannelResponse:
+    """Trigger an on-demand `ChannelResolver` sweep over `NO_CHANNEL` leads."""
+    from src.core.budget import BudgetGovernor
+    from src.core.config import get_settings
+    from src.execution.ats_rpc_client import AtsRpcClient
+    from src.ingestion.tier_b_search import TierBSearchClient
+    from src.intelligence.channel_resolver import ChannelResolver
+    from src.worker import sweep_no_channel_backlog
+
+    req = body or ResolveNoChannelRequest()
+    sf = _get_session_factory(request)
+    resolver: ChannelResolver | None = getattr(request.app.state, "channel_resolver", None)
+    if resolver is None:
+        settings = getattr(request.app.state, "settings", None) or get_settings()
+        resolver = ChannelResolver(
+            settings=settings,
+            render_client=AtsRpcClient(settings=settings),
+            search_client=TierBSearchClient(
+                settings=settings,
+                budget_governor=BudgetGovernor(settings),
+            ),
+        )
+
+    async with sf() as session, session.begin():
+        counts = await sweep_no_channel_backlog(
+            session,
+            channel_resolver=resolver,
+            batch_size=req.batch_size,
+            job_id=req.job_id,
+        )
+    return ResolveNoChannelResponse(**counts)

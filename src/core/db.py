@@ -81,6 +81,10 @@ class JobRow(Base):
     )
     human_reject_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     channel: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    ats_platform: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    channel_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     recipient_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
     archetype: Mapped[str | None] = mapped_column(String(128), nullable=True)
     matched_profile_id: Mapped[UUID | None] = mapped_column(

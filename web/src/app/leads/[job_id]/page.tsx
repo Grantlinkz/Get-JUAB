@@ -10,6 +10,7 @@ import {
   getLeadPdfUrl,
   reconcileLead,
   rejectLead,
+  resolveNoChannelLeads,
   supplyLeadChannel,
   supplyScreeningAnswer,
 } from "@/lib/api";
@@ -315,24 +316,44 @@ export default function LeadDetailPage() {
                 className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
               />
             </div>
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={() =>
-                void runAction(
-                  () =>
-                    reconcileLead(jobId, {
-                      target_state: "SUBMITTED",
-                      confirmation_id: confirmationId.trim() || null,
-                      notes: reconcileNotes.trim() || null,
-                    }).then(() => undefined),
-                  "Manual application recorded as SUBMITTED",
-                )
-              }
-              className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
-            >
-              I Applied Manually
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() =>
+                  void runAction(
+                    () =>
+                      reconcileLead(jobId, {
+                        target_state: "SUBMITTED",
+                        confirmation_id: confirmationId.trim() || null,
+                        notes: reconcileNotes.trim() || null,
+                      }).then(() => undefined),
+                    "Manual application recorded as SUBMITTED",
+                  )
+                }
+                className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
+              >
+                I Applied Manually
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() =>
+                  void runAction(
+                    async () => {
+                      const res = await resolveNoChannelLeads({ job_id: jobId });
+                      if (res.resolved_ats === 0 && res.resolved_email === 0) {
+                        throw new Error("No channel found on re-check");
+                      }
+                    },
+                    "Channel resolved and moved to AWAITING_APPROVAL",
+                  )
+                }
+                className="rounded-lg border border-slate-600 bg-slate-800 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-40"
+              >
+                Re-check Channel
+              </button>
+            </div>
           </div>
 
           <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">

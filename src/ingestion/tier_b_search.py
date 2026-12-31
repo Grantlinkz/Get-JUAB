@@ -7,7 +7,7 @@ import json
 import re
 import time
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 import httpx
@@ -114,7 +114,7 @@ class TierBSearchClient:
         self._health = health_monitor or ConnectorHealthMonitor()
         self._cost_per_query_usd = max(0.0, cost_per_query_usd)
 
-    async def search_dork(
+    async def search_raw(
         self,
         session: AsyncSession,
         query: str,
@@ -122,14 +122,11 @@ class TierBSearchClient:
         locale: str = "en",
         page: int = 1,
         now: datetime | None = None,
-        trace_id: str | None = None,
-    ) -> list[JobSpec]:
-        """Execute a Tier B dork, serving 24h cache hits even when Tier B is throttled."""
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Execute a 24h-cached, BudgetGovernor-gated Serper query returning raw organic items."""
         reference = now or datetime.now(UTC)
         cache_key = compute_serper_cache_key(query, locale=locale, page=page)
-        started = time.perf_counter()
 
-        # 1. Check 24h cache BEFORE BudgetGovernor throttle check ($0.00 cache hits allowed).
         cached_row = (
             await session.execute(
                 select(SerperCacheRow).where(
@@ -140,18 +137,8 @@ class TierBSearchClient:
         ).scalar_one_or_none()
         if cached_row is not None:
             organic = json.loads(cached_row.results_json)
-            jobs = parse_serper_results(organic, trace_id=trace_id)
-            elapsed_ms = (time.perf_counter() - started) * 1000.0
-            self._health.record_fetch(
-                "serper_dork",
-                status="cache_hit",
-                yielded=len(jobs),
-                unique_yielded=len(jobs),
-                latency_ms=elapsed_ms,
-            )
-            return jobs
+            return ([item for item in organic if isinstance(item, dict)], True)
 
-        # 2. Atomically reserve query cost under the shared budget lock before POST.
         try:
             spend_id = await self._budget.reserve_cloud_call(
                 session,
@@ -164,8 +151,6 @@ class TierBSearchClient:
                 check_tier_b_throttle=True,
             )
         except BudgetExceededError as exc:
-            elapsed_ms = (time.perf_counter() - started) * 1000.0
-            self._health.record_fetch("serper_dork", status="throttled", latency_ms=elapsed_ms)
             logger.info(
                 "tier_b_search_throttled",
                 connector="serper_dork",
@@ -173,9 +158,8 @@ class TierBSearchClient:
                 spent_usd=round(exc.spent_usd, 4),
                 stage="tier_b_search",
             )
-            return []
+            return ([], False)
 
-        # 3. Call Serper API using configured SERPER_API_KEY (never logged).
         headers = {
             "X-API-KEY": self._settings.SERPER_API_KEY,
             "Content-Type": "application/json",
@@ -202,21 +186,19 @@ class TierBSearchClient:
                 route="serper",
                 service="serper",
             )
-            elapsed_ms = (time.perf_counter() - started) * 1000.0
-            self._health.record_fetch("serper_dork", status="http_error", latency_ms=elapsed_ms)
             logger.warning(
                 "serper_api_error",
                 connector="serper_dork",
                 error=type(exc).__name__,
                 stage="tier_b_search",
             )
-            return []
+            return ([], False)
 
         organic_results = body.get("organic", []) if isinstance(body, dict) else []
         if not isinstance(organic_results, list):
             organic_results = []
+        clean_results = [item for item in organic_results if isinstance(item, dict)]
 
-        # 4. Settle reservation and upsert 24h cache entry.
         await self._budget.settle_reservation(
             session,
             spend_id=spend_id,
@@ -236,26 +218,45 @@ class TierBSearchClient:
                 normalized_query=normalize_dork_query(query),
                 locale=locale.strip().lower(),
                 page=page,
-                results_json=json.dumps(organic_results),
+                results_json=json.dumps(clean_results),
                 created_at=reference,
                 expires_at=expires_at,
             )
             .on_conflict_do_update(
                 index_elements=["cache_key"],
                 set_={
-                    "results_json": json.dumps(organic_results),
+                    "results_json": json.dumps(clean_results),
                     "created_at": reference,
                     "expires_at": expires_at,
                 },
             )
         )
         await session.execute(stmt)
+        return (clean_results, False)
 
-        jobs = parse_serper_results(organic_results, trace_id=trace_id)
+    async def search_dork(
+        self,
+        session: AsyncSession,
+        query: str,
+        *,
+        locale: str = "en",
+        page: int = 1,
+        now: datetime | None = None,
+        trace_id: str | None = None,
+    ) -> list[JobSpec]:
+        """Execute a Tier B dork, serving 24h cache hits even when Tier B is throttled."""
+        started = time.perf_counter()
+        organic, cache_hit = await self.search_raw(
+            session, query, locale=locale, page=page, now=now
+        )
+        jobs = parse_serper_results(organic, trace_id=trace_id)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
+        status_label: Literal["ok", "empty", "cache_hit"] = (
+            "cache_hit" if cache_hit else ("ok" if jobs else "empty")
+        )
         self._health.record_fetch(
             "serper_dork",
-            status="ok" if jobs else "empty",
+            status=status_label,
             yielded=len(jobs),
             unique_yielded=len(jobs),
             latency_ms=elapsed_ms,

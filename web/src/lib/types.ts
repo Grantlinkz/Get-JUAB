@@ -44,6 +44,8 @@ export interface JobSpec {
   role_title: string;
   raw_description_sanitized: string;
   recipient_email?: string | null;
+  ats_platform?: string | null;
+  channel_checked_at?: string | null;
   matched_profile_id?: string | null;
   matched_keywords?: string[];
   state: JobState;

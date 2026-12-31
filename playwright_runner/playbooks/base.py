@@ -10,12 +10,14 @@ AtsPlatform = Literal[
     "greenhouse",
     "lever",
     "ashby",
+    "workable",
     "wellfound",
     "indeed",
     "trulyremotework",
     "trulyremote",
     "myjobmag",
     "jobberman",
+    "generic_form",
 ]
 
 PlaybookStatus = Literal[

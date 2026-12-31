@@ -11,12 +11,14 @@ AtsPlatform = Literal[
     "greenhouse",
     "lever",
     "ashby",
+    "workable",
     "wellfound",
     "indeed",
     "trulyremotework",
     "trulyremote",
     "myjobmag",
     "jobberman",
+    "generic_form",
 ]
 
 _ATS_SLUG_HOSTS: dict[str, int] = {
@@ -145,6 +147,8 @@ def infer_ats_platform(canonical_url: str) -> AtsPlatform | None:
         return "lever"
     if host == "ashbyhq.com" or host.endswith(".ashbyhq.com"):
         return "ashby"
+    if host == "workable.com" or host.endswith(".workable.com"):
+        return "workable"
     if host == "wellfound.com" or host.endswith(".wellfound.com"):
         return "wellfound"
     if host == "indeed.com" or host.endswith(".indeed.com"):

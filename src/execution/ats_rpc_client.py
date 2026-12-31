@@ -6,36 +6,48 @@ import asyncio
 import hashlib
 import hmac
 import json
+import re
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import httpx
-from pydantic import AnyHttpUrl, ConfigDict
-from sqlalchemy import select
+from pydantic import AnyHttpUrl, ConfigDict, Field
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.core.config import Settings, get_settings
-from src.core.db import JobRow
+from src.core.db import BounceSuppressionRow, JobRow
 from src.core.logging import get_logger
 from src.core.schemas.domain import JobState, StrictModel
 from src.execution.screening_guard import is_sensitive_field, is_sensitive_field_approved
+from src.ingestion.polite_crawlers import _validate_crawler_url
+from src.intelligence.dedup import DedupCandidate, ThreeLayerDeduplicator
+from src.queue.employer import (
+    canonicalize_url,
+    extract_employer_entity,
+    infer_ats_platform,
+)
 from src.queue.state_machine import retry_or_fail_job, transition_job_state
 
 logger = get_logger(__name__)
+
+_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 AtsPlatform = Literal[
     "greenhouse",
     "lever",
     "ashby",
+    "workable",
     "wellfound",
     "indeed",
     "trulyremotework",
     "trulyremote",
     "myjobmag",
     "jobberman",
+    "generic_form",
 ]
 _BREAKER_TRIGGER_STATUSES: frozenset[str] = frozenset({"CAPTCHA_PAUSED", "BOT_BLOCKED"})
 
@@ -120,6 +132,31 @@ class PlaywrightRenderRpcResponse(StrictModel):
     html_sanitized: str | None = None
 
 
+class ExtractedFormField(StrictModel):
+    """Single visible form field returned by `POST /rpc/extract-form`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    field_key: str
+    label: str = ""
+    name: str = ""
+    id: str = ""
+    type: str = "text"
+    required: bool = False
+    options: list[str] = Field(default_factory=list)
+    is_file_upload: bool = False
+
+
+class ExtractFormRpcResponse(StrictModel):
+    """Validated response from `juab-playwright` `POST /rpc/extract-form`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["OK", "CAPTCHA_PAUSED", "BOT_BLOCKED", "SSRF_BLOCKED", "FAILED"]
+    final_url: AnyHttpUrl | None = None
+    fields: list[ExtractedFormField] = Field(default_factory=list)
+
+
 class PlaywrightSubmitRpcResponse(StrictModel):
     """Validated response from `juab-playwright` `POST /rpc/submit`."""
 
@@ -168,6 +205,7 @@ class AtsRpcClient:
         timeout_seconds: float | None = None,
         rpc_secret: str | None = None,
         circuit_breaker: AtsPlatformCircuitBreaker | None = None,
+        url_validator: Callable[[str], bool] | None = None,
     ) -> None:
         self._settings = settings or get_settings()
         self._base_url = (base_url or self._settings.PLAYWRIGHT_RPC_URL).rstrip("/")
@@ -181,6 +219,7 @@ class AtsRpcClient:
             rpc_secret if rpc_secret is not None else self._settings.PLAYWRIGHT_RPC_SECRET
         )
         self._circuit_breaker = circuit_breaker
+        self._url_validator = url_validator or _validate_crawler_url
 
     async def _post_json(self, path: str, payload: dict[str, Any]) -> httpx.Response:
         url = f"{self._base_url}{path}"
@@ -230,6 +269,28 @@ class AtsRpcClient:
                 stage="playwright_render_rpc",
             )
             return PlaywrightRenderRpcResponse(status="FAILED")
+
+    async def extract_form(
+        self,
+        target_url: str,
+        *,
+        timeout_ms: int = 15000,
+    ) -> ExtractFormRpcResponse:
+        """Call `POST /rpc/extract-form` on `juab-playwright`."""
+        try:
+            resp = await self._post_json(
+                "/rpc/extract-form",
+                {"target_url": target_url, "timeout_ms": timeout_ms},
+            )
+            resp.raise_for_status()
+            return ExtractFormRpcResponse.model_validate(resp.json())
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning(
+                "playwright_extract_form_rpc_error",
+                error=type(exc).__name__,
+                stage="playwright_extract_form_rpc",
+            )
+            return ExtractFormRpcResponse(status="FAILED")
 
     async def _mark_submit_unknown(
         self,
@@ -512,6 +573,8 @@ class AtsRpcClient:
                     )
                     final_state = JobState.SUBMIT_UNKNOWN
                 elif rpc_result.status in {"READY_TO_SUBMIT", "CAPTCHA_PAUSED"}:
+                    if rpc_result.handoff_url:
+                        job.handoff_url = rpc_result.handoff_url
                     await transition_job_state(
                         session,
                         job_id,
@@ -542,23 +605,121 @@ class AtsRpcClient:
                     )
                     final_state = JobState(updated.state)
                 elif rpc_result.status == "NO_CHANNEL":
-                    next_channel: Literal["playwright_ats", "resend_email"] | None = None
-                    if rpc_result.redirect_url and rpc_result.redirect_url.lower().startswith(
-                        "mailto:"
-                    ):
-                        mailto_addr = rpc_result.redirect_url[7:].split("?", 1)[0].strip()
-                        if mailto_addr:
+                    raw_redirect = (rpc_result.redirect_url or "").strip()
+                    if raw_redirect.lower().startswith("mailto:"):
+                        mailto_addr = raw_redirect[7:].split("?", 1)[0].strip().lower()
+                        is_valid_email = bool(mailto_addr and _EMAIL_PATTERN.match(mailto_addr))
+                        is_suppressed = False
+                        if is_valid_email:
+                            suppressed_id = (
+                                await session.execute(
+                                    select(BounceSuppressionRow.suppression_id).where(
+                                        func.lower(BounceSuppressionRow.recipient_email)
+                                        == mailto_addr
+                                    )
+                                )
+                            ).scalar_one_or_none()
+                            is_suppressed = suppressed_id is not None
+                        if is_valid_email and not is_suppressed:
                             job.recipient_email = mailto_addr
-                            next_channel = "resend_email"
-                    await transition_job_state(
-                        session,
-                        job_id,
-                        JobState.NO_CHANNEL,
-                        stage="ats_rpc_offsite_redirect",
-                        clear_lease=True,
-                        channel=next_channel,
-                    )
-                    final_state = JobState.NO_CHANNEL
+                            job.approved_at = None
+                            await transition_job_state(
+                                session,
+                                job_id,
+                                JobState.AWAITING_APPROVAL,
+                                stage="ats_rpc_mailto_reroute",
+                                clear_lease=True,
+                                channel="resend_email",
+                            )
+                            final_state = JobState.AWAITING_APPROVAL
+                        else:
+                            job.channel = None
+                            await transition_job_state(
+                                session,
+                                job_id,
+                                JobState.NO_CHANNEL,
+                                stage="ats_rpc_mailto_suppressed",
+                                clear_lease=True,
+                                channel=None,
+                            )
+                            final_state = JobState.NO_CHANNEL
+                    elif raw_redirect.lower().startswith(("http://", "https://")):
+                        if not self._url_validator(raw_redirect):
+                            job.channel = None
+                            job.reconcile_notes = f"ssrf_blocked_redirect: {raw_redirect}"
+                            await transition_job_state(
+                                session,
+                                job_id,
+                                JobState.NO_CHANNEL,
+                                stage="ats_rpc_redirect_ssrf_blocked",
+                                clear_lease=True,
+                                channel=None,
+                            )
+                            final_state = JobState.NO_CHANNEL
+                        else:
+                            resolved_canonical = canonicalize_url(raw_redirect)
+                            dedup_res = await ThreeLayerDeduplicator(
+                                settings=self._settings
+                            ).evaluate(
+                                session,
+                                DedupCandidate(
+                                    job_id=job.job_id,
+                                    canonical_url=resolved_canonical,
+                                    ats_req_id=job.ats_req_id,
+                                    content_hash=job.content_hash,
+                                    employer_entity=extract_employer_entity(
+                                        job.company_name, resolved_canonical
+                                    ),
+                                    normalized_role_title=job.normalized_role_title,
+                                    recipient_email=job.recipient_email,
+                                ),
+                            )
+                            if dedup_res.outcome == "applied_duplicate":
+                                await transition_job_state(
+                                    session,
+                                    job_id,
+                                    JobState.DUPLICATE_APPLIED,
+                                    stage="ats_rpc_redirect_duplicate",
+                                    clear_lease=True,
+                                )
+                                final_state = JobState.DUPLICATE_APPLIED
+                            else:
+                                matched_platform = infer_ats_platform(resolved_canonical)
+                                if matched_platform is not None:
+                                    job.canonical_url = resolved_canonical
+                                    job.ats_platform = matched_platform
+                                    job.approved_at = None
+                                    await transition_job_state(
+                                        session,
+                                        job_id,
+                                        JobState.AWAITING_APPROVAL,
+                                        stage="ats_rpc_redirect_reroute",
+                                        clear_lease=True,
+                                        channel="playwright_ats",
+                                    )
+                                    final_state = JobState.AWAITING_APPROVAL
+                                else:
+                                    job.channel = None
+                                    job.reconcile_notes = f"offsite_redirect: {resolved_canonical}"
+                                    await transition_job_state(
+                                        session,
+                                        job_id,
+                                        JobState.NO_CHANNEL,
+                                        stage="ats_rpc_offsite_redirect",
+                                        clear_lease=True,
+                                        channel=None,
+                                    )
+                                    final_state = JobState.NO_CHANNEL
+                    else:
+                        await transition_job_state(
+                            session,
+                            job_id,
+                            JobState.NO_CHANNEL,
+                            stage="ats_rpc_offsite_redirect",
+                            clear_lease=True,
+                            channel=None,
+                        )
+                        final_state = JobState.NO_CHANNEL
                 else:
                     await transition_job_state(
                         session,

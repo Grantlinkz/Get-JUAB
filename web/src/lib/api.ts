@@ -120,6 +120,21 @@ export async function reconcileLead(
   });
 }
 
+export async function resolveNoChannelLeads(payload?: {
+  job_id?: string | null;
+  batch_size?: number;
+}): Promise<{
+  checked: number;
+  resolved_ats: number;
+  resolved_email: number;
+  still_no_channel: number;
+}> {
+  return requestJson("/v1/leads/resolve-no-channel", {
+    method: "POST",
+    body: JSON.stringify(payload ?? {}),
+  });
+}
+
 export async function fetchObservabilitySummary(): Promise<ObservabilitySummary> {
   return requestJson<ObservabilitySummary>("/v1/observability/summary");
 }

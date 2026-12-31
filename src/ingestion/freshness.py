@@ -85,12 +85,14 @@ async def _verify_via_render_client(
         "greenhouse",
         "lever",
         "ashby",
+        "workable",
         "wellfound",
         "indeed",
         "trulyremotework",
         "trulyremote",
         "myjobmag",
         "jobberman",
+        "generic_form",
     ]
     | None = None,
 ) -> FreshnessResult:

@@ -204,12 +204,14 @@ class PlaywrightRenderClient(Protocol):
             "greenhouse",
             "lever",
             "ashby",
+            "workable",
             "wellfound",
             "indeed",
             "trulyremotework",
             "trulyremote",
             "myjobmag",
             "jobberman",
+            "generic_form",
         ]
         | None = None,
     ) -> RenderResponseLike: ...

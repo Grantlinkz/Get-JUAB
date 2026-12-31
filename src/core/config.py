@@ -126,6 +126,11 @@ class Settings(BaseSettings):
     TELEGRAM_INGEST_CHAT_IDS: str = ""
     TELEGRAM_ALLOWED_SENDER_IDS: str = ""
 
+    # --- Channel Resolution & Universal Form-Fill (ADR-010) ---
+    CHANNEL_RESOLVER_ENABLE_SEARCH: bool = False
+    GENERIC_FORM_ENABLED: bool = False
+    GENERIC_FORM_LLM_MAPPING: bool = True
+
     @classmethod
     def settings_customise_sources(
         cls,

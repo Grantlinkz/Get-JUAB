@@ -142,6 +142,8 @@ VALID_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
     JobState.SUBMITTING: frozenset(
         {
             JobState.SUBMITTED,
+            JobState.AWAITING_APPROVAL,
+            JobState.DUPLICATE_APPLIED,
             JobState.PAUSED_QUESTION,
             JobState.CAPTCHA_PAUSED,
             JobState.NO_CHANNEL,

@@ -24,7 +24,9 @@ from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, TypeAdapter
 from playwright_runner.playbooks import (
     AtsPlatform,
     PlaybookResult,
+    extract_generic_form_schema,
     run_ashby_playbook,
+    run_generic_form_playbook,
     run_greenhouse_playbook,
     run_indeed_playbook,
     run_jobberman_playbook,
@@ -33,6 +35,7 @@ from playwright_runner.playbooks import (
     run_trulyremote_playbook,
     run_trulyremotework_playbook,
     run_wellfound_playbook,
+    run_workable_playbook,
 )
 from playwright_runner.playbooks.base import detect_bot_block, detect_login_wall
 from playwright_runner.ssrf import async_validate_target_url, attach_ssrf_route_interceptor
@@ -220,6 +223,34 @@ class SubmitResponse(StrictRpcModel):
     confirmation_screenshot_path: str | None = None
     confirmation_id: str | None = None
     redirect_url: str | None = None
+
+
+class ExtractFormRequest(StrictRpcModel):
+    """`POST /rpc/extract-form` request payload."""
+
+    target_url: AnyHttpUrl
+    timeout_ms: int = Field(default=15000, ge=1000, le=60000)
+
+
+class ExtractedFormField(StrictRpcModel):
+    """Single visible form field extracted by `juab-playwright`."""
+
+    field_key: str = Field(min_length=1)
+    label: str = ""
+    name: str = ""
+    id: str = ""
+    type: str = "text"
+    required: bool = False
+    options: list[str] = Field(default_factory=list)
+    is_file_upload: bool = False
+
+
+class ExtractFormResponse(StrictRpcModel):
+    """`POST /rpc/extract-form` response payload."""
+
+    status: Literal["OK", "CAPTCHA_PAUSED", "BOT_BLOCKED", "SSRF_BLOCKED", "FAILED"]
+    final_url: AnyHttpUrl | None = None
+    fields: list[ExtractedFormField] = Field(default_factory=list)
 
 
 class _ScriptStyleStripParser(HTMLParser):
@@ -610,6 +641,70 @@ def create_playwright_app(
             finally:
                 await _close_browser_resources(context, browser, pw, stage="rpc_render")
 
+    @app.post("/rpc/extract-form", response_model=ExtractFormResponse)
+    async def rpc_extract_form(
+        request: Request, payload: ExtractFormRequest
+    ) -> ExtractFormResponse:
+        _verify_rpc_auth(
+            request,
+            await request.body(),
+            expected_path="/rpc/extract-form",
+            secret=str(getattr(app.state, "rpc_secret", "") or ""),
+        )
+        target = str(payload.target_url)
+        allowed, reason = await async_validate_target_url(
+            target, dns_resolver=app.state.dns_resolver
+        )
+        if not allowed:
+            _log_event(logging.WARNING, "extract_form_ssrf_blocked", reason=reason)
+            return ExtractFormResponse(status="SSRF_BLOCKED")
+
+        sem: asyncio.Semaphore = app.state.browser_semaphore
+        async with sem:
+            pw = None
+            browser = None
+            context = None
+            try:
+                factory = app.state.browser_context_factory
+                if factory is not None:
+                    context = await factory()
+                else:
+                    pw, browser, context = await _default_browser_context(app)
+
+                await attach_ssrf_route_interceptor(context, dns_resolver=app.state.dns_resolver)
+                page = await context.new_page()
+                response = await page.goto(
+                    target, timeout=payload.timeout_ms, wait_until="domcontentloaded"
+                )
+                final_url = str(getattr(page, "url", target) or target)
+                final_allowed, _ = await async_validate_target_url(
+                    final_url, dns_resolver=app.state.dns_resolver
+                )
+                if not final_allowed:
+                    return ExtractFormResponse(status="SSRF_BLOCKED")
+
+                http_status = int(response.status) if response is not None else 200
+                extracted = await extract_generic_form_schema(page, http_status=http_status)
+                post_url = str(getattr(page, "url", final_url) or final_url)
+                post_allowed, _ = await async_validate_target_url(
+                    post_url, dns_resolver=app.state.dns_resolver
+                )
+                if not post_allowed:
+                    return ExtractFormResponse(status="SSRF_BLOCKED")
+
+                return ExtractFormResponse(
+                    status=extracted["status"],
+                    final_url=_URL_ADAPTER.validate_python(post_url),
+                    fields=[
+                        ExtractedFormField.model_validate(f) for f in extracted.get("fields", [])
+                    ],
+                )
+            except Exception as exc:
+                _log_event(logging.WARNING, "extract_form_failed", error=type(exc).__name__)
+                return ExtractFormResponse(status="FAILED")
+            finally:
+                await _close_browser_resources(context, browser, pw, stage="rpc_extract_form")
+
     @app.post("/rpc/submit", response_model=SubmitResponse)
     async def rpc_submit(request: Request, payload: SubmitRequest) -> SubmitResponse:
         _verify_rpc_auth(
@@ -618,6 +713,13 @@ def create_playwright_app(
             expected_path="/rpc/submit",
             secret=str(getattr(app.state, "rpc_secret", "") or ""),
         )
+        if payload.ats_platform == "generic_form" and payload.auto_submit:
+            _log_event(
+                logging.WARNING,
+                "generic_form_auto_submit_rejected",
+                job_id=str(payload.job_id),
+            )
+            return SubmitResponse(status="FAILED")
         if payload.auto_submit:
             unapproved = [
                 key
@@ -711,12 +813,14 @@ def create_playwright_app(
                     "greenhouse": run_greenhouse_playbook,
                     "lever": run_lever_playbook,
                     "ashby": run_ashby_playbook,
+                    "workable": run_workable_playbook,
                     "wellfound": run_wellfound_playbook,
                     "indeed": run_indeed_playbook,
                     "trulyremotework": run_trulyremotework_playbook,
                     "trulyremote": run_trulyremote_playbook,
                     "myjobmag": run_myjobmag_playbook,
                     "jobberman": run_jobberman_playbook,
+                    "generic_form": run_generic_form_playbook,
                 }
                 runner = runners[payload.ats_platform]
                 result: PlaybookResult = await runner(
