@@ -700,6 +700,7 @@ class AtsRpcClient:
                                     final_state = JobState.AWAITING_APPROVAL
                                 else:
                                     job.channel = None
+                                    job.canonical_url = resolved_canonical
                                     job.reconcile_notes = f"offsite_redirect: {resolved_canonical}"
                                     await transition_job_state(
                                         session,

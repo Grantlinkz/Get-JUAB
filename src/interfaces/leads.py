@@ -27,6 +27,7 @@ from src.core.schemas.domain import (
     TailoredBulletDiff,
 )
 from src.core.schemas.fixtures import CandidateFacts, MasterResume
+from src.execution.screening_guard import format_desired_salary
 from src.intelligence.numeric_validator import validate_numeric_consistency
 from src.queue.state_machine import is_valid_transition, transition_job_state
 from src.synthesis.renderer import ResumeSynthesizer
@@ -48,6 +49,16 @@ class LeadsListResponse(StrictModel):
     total: int = Field(ge=0)
 
 
+class ManualApplyKit(StrictModel):
+    """Personalized copy-paste application kit for `NO_CHANNEL` / manual handoff."""
+
+    apply_url: str
+    profile_fields: dict[str, str] = Field(default_factory=dict)
+    sensitive_fields: dict[str, str] = Field(default_factory=dict)
+    custom_answers: dict[str, str] = Field(default_factory=dict)
+    notes: str | None = None
+
+
 class LeadDiffResponse(StrictModel):
     """Response for `GET /v1/leads/{job_id}/diff`."""
 
@@ -60,6 +71,7 @@ class LeadDiffResponse(StrictModel):
     matched_profile_name: str | None = None
     matched_keywords: list[str] = Field(default_factory=list)
     matched_profile_snapshot: MasterResume | None = None
+    manual_apply_kit: ManualApplyKit | None = None
 
 
 class ApproveLeadRequest(StrictModel):
@@ -315,6 +327,85 @@ async def list_leads(
         )
 
 
+def _build_manual_apply_kit(
+    request: Request,
+    job: JobRow,
+    matched_snapshot: MasterResume | None,
+) -> ManualApplyKit | None:
+    """Build personalized copy-paste details for `NO_CHANNEL`, `CAPTCHA_PAUSED`, and `PAUSED_QUESTION`."""
+    if job.state not in {
+        JobState.NO_CHANNEL.value,
+        JobState.CAPTCHA_PAUSED.value,
+        JobState.PAUSED_QUESTION.value,
+    }:
+        return None
+
+    apply_url = job.handoff_url or job.canonical_url
+    if (
+        not job.handoff_url
+        and job.reconcile_notes
+        and job.reconcile_notes.startswith("offsite_redirect: ")
+    ):
+        apply_url = job.reconcile_notes.removeprefix("offsite_redirect: ").strip() or apply_url
+
+    profile_fields: dict[str, str] = {}
+    if matched_snapshot is not None:
+        prof = matched_snapshot.profile
+        profile_fields.update(
+            {
+                "full_name": prof.full_name,
+                "email": prof.email,
+                "phone": prof.phone,
+                "location": prof.location,
+                "timezone": prof.timezone,
+                "linkedin_url": prof.linkedin_url,
+                "github_url": prof.github_url,
+            }
+        )
+
+    sensitive_fields: dict[str, str] = {}
+    custom_answers: dict[str, str] = {}
+    facts_path: Path = getattr(
+        request.app.state, "candidate_facts_path", _DEFAULT_CANDIDATE_FACTS_PATH
+    )
+    if facts_path.is_file():
+        try:
+            facts = CandidateFacts.model_validate_json(facts_path.read_text(encoding="utf-8"))
+            low = facts.low_stakes_autofill
+            profile_fields.setdefault("full_name", low.full_name)
+            profile_fields.setdefault("location", low.location)
+            profile_fields.setdefault("timezone", low.timezone)
+            profile_fields.setdefault("linkedin_url", low.linkedin_url)
+            profile_fields.setdefault("github_url", low.github_url)
+            sens = facts.human_gated_sensitive_fields
+            sensitive_fields = {
+                "desired_salary": format_desired_salary(sens.desired_salary_range),
+                "visa_sponsorship_required": "yes" if sens.visa_sponsorship_required else "no",
+                "notice_period_days": str(sens.notice_period.days),
+                "willingness_to_relocate": (
+                    "yes"
+                    if sens.willingness_to_relocate.open_to_relocation_with_sponsorship
+                    else "no"
+                ),
+            }
+            for k, v in facts.custom_screening_answers.items():
+                custom_answers[str(k)] = str(v)
+        except Exception:
+            pass
+
+    if isinstance(job.screening_answers_override, dict):
+        for k, v in job.screening_answers_override.items():
+            custom_answers[str(k)] = str(v)
+
+    return ManualApplyKit(
+        apply_url=apply_url,
+        profile_fields=profile_fields,
+        sensitive_fields=sensitive_fields,
+        custom_answers=custom_answers,
+        notes=job.reconcile_notes,
+    )
+
+
 @router.get("/{job_id}/diff", response_model=LeadDiffResponse)
 async def get_lead_diff(request: Request, job_id: UUID) -> LeadDiffResponse:
     """Return per-bullet diffs, GeoEvaluation, EntailmentAudits, and PDF metadata."""
@@ -378,6 +469,7 @@ async def get_lead_diff(request: Request, job_id: UUID) -> LeadDiffResponse:
             if job.matched_profile_snapshot is not None
             else None
         )
+        manual_kit = _build_manual_apply_kit(request, job, matched_snapshot)
 
         return LeadDiffResponse(
             job=_job_row_to_spec(job),
@@ -389,6 +481,7 @@ async def get_lead_diff(request: Request, job_id: UUID) -> LeadDiffResponse:
             matched_profile_name=matched_profile_name,
             matched_keywords=list(job.matched_keywords or []),
             matched_profile_snapshot=matched_snapshot,
+            manual_apply_kit=manual_kit,
         )
 
 

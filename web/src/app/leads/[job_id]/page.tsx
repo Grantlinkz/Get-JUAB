@@ -44,6 +44,7 @@ export default function LeadDetailPage() {
   const [activeTab, setActiveTab] = useState<"diff" | "base" | "pdf">("diff");
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [dwellSeconds, setDwellSeconds] = useState(0);
   const openedAtRef = useRef<number>(Date.now());
 
@@ -103,7 +104,14 @@ export default function LeadDetailPage() {
     matched_profile_name,
     matched_keywords,
     matched_profile_snapshot,
+    manual_apply_kit,
   } = data;
+
+  const copyText = (key: string, value: string) => {
+    void navigator.clipboard.writeText(value);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
+  };
   const auditMap = new Map(audits.map((a) => [a.source_bullet_id, a]));
 
   const runAction = async (fn: () => Promise<void>, successText: string) => {
@@ -276,7 +284,7 @@ export default function LeadDetailPage() {
             </div>
             <div className="flex flex-wrap gap-2">
               <a
-                href={job.canonical_url}
+                href={manual_apply_kit?.apply_url ?? job.canonical_url}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-slate-800"
@@ -295,6 +303,43 @@ export default function LeadDetailPage() {
               )}
             </div>
           </div>
+
+          {manual_apply_kit && (
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
+                  Personalized Apply Kit (Copy &amp; Fill)
+                </h3>
+                {manual_apply_kit.notes && (
+                  <span className="text-[11px] text-slate-400">{manual_apply_kit.notes}</span>
+                )}
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {Object.entries({
+                  ...manual_apply_kit.profile_fields,
+                  ...manual_apply_kit.custom_answers,
+                  ...manual_apply_kit.sensitive_fields,
+                }).map(([key, val]) => (
+                  <div
+                    key={key}
+                    className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-mono text-[11px] text-slate-400">{key}</div>
+                      <div className="truncate text-slate-100">{val}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => copyText(key, val)}
+                      className="shrink-0 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-emerald-300 hover:bg-slate-700"
+                    >
+                      {copiedKey === key ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">

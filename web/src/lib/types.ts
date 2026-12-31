@@ -84,6 +84,14 @@ export interface EntailmentAudit {
   retry_count: number;
 }
 
+export interface ManualApplyKit {
+  apply_url: string;
+  profile_fields: Record<string, string>;
+  sensitive_fields: Record<string, string>;
+  custom_answers: Record<string, string>;
+  notes?: string | null;
+}
+
 export interface LeadDiffResponse {
   job: JobSpec;
   geo_evaluation: GeoEvaluation | null;
@@ -94,6 +102,7 @@ export interface LeadDiffResponse {
   matched_profile_name?: string | null;
   matched_keywords?: string[];
   matched_profile_snapshot?: MasterResume | null;
+  manual_apply_kit?: ManualApplyKit | null;
 }
 
 export interface BulletMetric {
