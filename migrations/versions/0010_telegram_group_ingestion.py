@@ -57,6 +57,43 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_table("telegram_ingest_cursors")
 
+    # Archive tier_c jobs and manual_external applied_ledger rows before restoring constraints.
+    op.execute(
+        sa.text(
+            "CREATE TABLE IF NOT EXISTS applied_ledger_v0010_archive "
+            "(LIKE applied_ledger INCLUDING DEFAULTS)"
+        )
+    )
+    op.execute(
+        sa.text(
+            "INSERT INTO applied_ledger_v0010_archive "
+            "SELECT * FROM applied_ledger "
+            "WHERE channel = 'manual_external' "
+            "OR job_id IN (SELECT job_id FROM jobs WHERE source_tier = 'tier_c')"
+        )
+    )
+    op.execute(
+        sa.text(
+            "DELETE FROM applied_ledger "
+            "WHERE channel = 'manual_external' "
+            "OR job_id IN (SELECT job_id FROM jobs WHERE source_tier = 'tier_c')"
+        )
+    )
+
+    op.execute(
+        sa.text("CREATE TABLE IF NOT EXISTS jobs_v0010_archive (LIKE jobs INCLUDING DEFAULTS)")
+    )
+    op.execute(
+        sa.text(
+            "INSERT INTO jobs_v0010_archive "
+            "SELECT * FROM jobs WHERE source_tier = 'tier_c' OR channel = 'manual_external'"
+        )
+    )
+    op.execute(
+        sa.text("UPDATE jobs SET channel = NULL WHERE channel = 'manual_external'")
+    )
+    op.execute(sa.text("DELETE FROM jobs WHERE source_tier = 'tier_c'"))
+
     op.drop_constraint("ck_applied_ledger_channel", "applied_ledger", type_="check")
     op.create_check_constraint(
         "ck_applied_ledger_channel",

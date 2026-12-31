@@ -45,7 +45,7 @@ _QUERY_SECRET_RE = re.compile(
     r"([?&](?:api_key|token|password|secret|authorization|auth|email|phone)=)([^&\s]+)",
     re.IGNORECASE,
 )
-_TELEGRAM_BOT_TOKEN_RE = re.compile(r"(?:\bbot)?\d{6,}:[A-Za-z0-9_-]{20,}\b")
+_TELEGRAM_BOT_TOKEN_RE = re.compile(r"(?:\bbot)?(?<!\d)\d{6,}:[A-Za-z0-9_-]{20,}\b")
 
 
 def _is_sensitive_key(key: str) -> bool:

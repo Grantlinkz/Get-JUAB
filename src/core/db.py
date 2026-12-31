@@ -323,6 +323,43 @@ class TelegramIngestCursorRow(Base):
     )
 
 
+class TelegramSeenMessageRow(Base):
+    """Processed `(chat_id, message_id)` identities for out-of-order replay suppression."""
+
+    __tablename__ = "telegram_seen_messages"
+
+    chat_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+
+
+class TelegramPendingLeadRow(Base):
+    """Durable queue of parsed Telegram leads awaiting capped/retried ingestion."""
+
+    __tablename__ = "telegram_pending_leads"
+
+    lead_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    job_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False, unique=True)
+    spec_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+
+    __table_args__ = (
+        Index("ix_telegram_pending_leads_due", "next_retry_at", "created_at"),
+    )
+
+
 class SpendLedgerRow(Base):
     """Unit-economics ledger enforced by the Budget Governor."""
 
@@ -472,7 +509,7 @@ async def check_postgres_health(session_factory: async_sessionmaker[AsyncSession
     try:
         async with session_factory() as session:
             result = await session.execute(text("SELECT 1"))
-            return result.scalar_one() == 1
+            return bool(result.scalar_one() == 1)
     except Exception as exc:
         logger.warning("postgres_health_check_failed", error=str(exc))
         return False

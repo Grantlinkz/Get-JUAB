@@ -35,7 +35,7 @@ export const HITL_ATTENTION_STATES: ReadonlySet<JobState> = new Set([
 
 export interface JobSpec {
   job_id: string;
-  source_tier: "tier_a" | "tier_b";
+  source_tier: "tier_a" | "tier_b" | "tier_c";
   connector: string;
   canonical_url: string;
   ats_req_id: string | null;

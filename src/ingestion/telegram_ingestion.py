@@ -16,7 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import Settings, get_settings
-from src.core.db import TelegramIngestCursorRow
+from src.core.db import TelegramIngestCursorRow, TelegramSeenMessageRow
 from src.core.logging import get_logger
 from src.core.schemas.domain import JobSpec, JobState
 from src.ingestion.health import ConnectorHealthMonitor
@@ -46,7 +46,7 @@ _FREEMAIL_DOMAINS: frozenset[str] = frozenset(
 _COMPANY_LINE_RE = re.compile(r"^\s*(?:company|employer|org|organization)\s*:\s*(.+)$", re.I)
 _ROLE_LINE_RE = re.compile(r"^\s*(?:role|position|title|job\s*title)\s*:\s*(.+)$", re.I)
 _HIRING_RE = re.compile(
-    r"^\s*([A-Z][A-Za-z0-9&.,' \-]{1,60}?)\s+(?:is\s+hiring|is\s+looking\s+for)\s+(?:a|an)?\s*(.+?)(?:[!.]|$)",
+    r"^\s*([A-Z][A-Za-z0-9&.,' \-]{1,60}?)\s+(?:is\s+hiring|is\s+looking\s+for)\s+(?:(?:an|a)\s+)?(.+?)(?:[!.]|$)",
     re.IGNORECASE,
 )
 
@@ -107,7 +107,10 @@ def _extract_urls_and_emails(message: Mapping[str, Any], text: str) -> tuple[lis
     seen_urls: set[str] = set()
     for raw_url in raw_urls:
         cleaned = raw_url.rstrip(".,;:!?")
-        canon = canonicalize_url(cleaned)
+        try:
+            canon = canonicalize_url(cleaned)
+        except ValueError:
+            continue
         if canon not in seen_urls and not _is_telegram_host(canon):
             seen_urls.add(canon)
             canonical_urls.append(canon)
@@ -332,10 +335,12 @@ class TelegramBotIngestor:
         *,
         trace_id: str | None = None,
     ) -> list[JobSpec]:
-        """Filter, deduplicate by cursor, and parse Telegram `Update` dicts."""
+        """Filter, deduplicate by seen-message identity, and parse Telegram `Update` dicts."""
         specs: list[JobSpec] = []
         max_update_id: int | None = None
         chat_cursors: dict[str, int] = {}
+        seen_in_batch: set[tuple[str, int]] = set()
+        now = datetime.now(UTC)
 
         for upd in updates:
             raw_uid = upd.get("update_id")
@@ -358,9 +363,30 @@ class TelegramBotIngestor:
             chat: Mapping[str, Any] = raw_chat if isinstance(raw_chat, Mapping) else {}
             chat_id = str(chat.get("id") or "0")
             raw_mid = msg.get("message_id")
-            msg_id = int(raw_mid) if isinstance(raw_mid, int) else 0
+            msg_id = raw_mid if isinstance(raw_mid, int) and not isinstance(raw_mid, bool) else 0
 
             if msg_id > 0:
+                key = (chat_id, msg_id)
+                if key in seen_in_batch:
+                    continue
+                seen_row = (
+                    await session.execute(
+                        select(TelegramSeenMessageRow).where(
+                            TelegramSeenMessageRow.chat_id == chat_id,
+                            TelegramSeenMessageRow.message_id == msg_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if seen_row is not None:
+                    continue
+                seen_in_batch.add(key)
+                session.add(
+                    TelegramSeenMessageRow(
+                        chat_id=chat_id,
+                        message_id=msg_id,
+                        seen_at=now,
+                    )
+                )
                 if chat_id not in chat_cursors:
                     cursor_row = (
                         await session.execute(
@@ -372,15 +398,12 @@ class TelegramBotIngestor:
                     chat_cursors[chat_id] = (
                         cursor_row.last_message_id if cursor_row is not None else 0
                     )
-                if msg_id <= chat_cursors[chat_id]:
-                    continue
-                chat_cursors[chat_id] = msg_id
+                if msg_id > chat_cursors[chat_id]:
+                    chat_cursors[chat_id] = msg_id
 
             spec = self._parser.parse_message(msg, trace_id=trace_id)
             if spec is not None:
                 specs.append(spec)
-
-        now = datetime.now(UTC)
         for chat_id, last_mid in chat_cursors.items():
             row = (
                 await session.execute(
@@ -496,9 +519,8 @@ class TelegramBotIngestor:
             return []
 
         latency_ms = (time.monotonic() - start) * 1000.0
-        updates = payload.get("result") if isinstance(payload, Mapping) else None
-        if not isinstance(updates, list):
-            updates = []
+        raw_updates = payload.get("result") if isinstance(payload, Mapping) else None
+        updates: list[Any] = raw_updates if isinstance(raw_updates, list) else []
 
         specs = await self.process_updates(session, updates, trace_id=trace_id)
         if self._health_monitor is not None:

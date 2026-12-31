@@ -10,21 +10,28 @@ from collections.abc import Sequence
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 from pydantic import Field
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.core.budget import BudgetExceededError, BudgetGovernor
 from src.core.config import Settings, get_settings
-from src.core.db import JobRow, ResumeProfileRow, create_db_engine, create_session_factory
+from src.core.db import (
+    JobRow,
+    ResumeProfileRow,
+    TelegramPendingLeadRow,
+    create_db_engine,
+    create_session_factory,
+)
 from src.core.llm_router import LiteLLMRouter, is_local_transport_error
 from src.core.logging import configure_logging, get_logger
 from src.core.schemas.domain import JobSpec, JobState, StrictModel
 from src.core.schemas.fixtures import CandidateFacts, MasterResume
 from src.execution.ats_rpc_client import AtsPlatformCircuitBreaker, AtsRpcClient
+from src.execution.screening_guard import format_desired_salary
 from src.ingestion.ats_feeds import AtsFeedPoller
 from src.ingestion.freshness import check_url_freshness
 from src.ingestion.polite_crawlers import PlaywrightRenderClient, PoliteBoardCrawler
@@ -101,7 +108,7 @@ def load_feeds_config(path: Path | None = None) -> FeedsConfig:
     """Load and validate `seed/feeds.json`."""
     target = path or _DEFAULT_FEEDS_PATH
     raw = json.loads(target.read_text(encoding="utf-8"))
-    return FeedsConfig.model_validate(raw)
+    return cast(FeedsConfig, FeedsConfig.model_validate(raw))
 
 
 def load_master_resume(path: Path | None = None) -> MasterResume:
@@ -155,7 +162,7 @@ def build_screening_answers(
 
     if include_sensitive:
         sens = facts.human_gated_sensitive_fields
-        answers["desired_salary"] = str(sens.desired_salary_range.usd_annual_min)
+        answers["desired_salary"] = format_desired_salary(sens.desired_salary_range)
         answers["visa_sponsorship_required"] = "yes" if sens.visa_sponsorship_required else "no"
         answers["notice_period_days"] = str(sens.notice_period.days)
         answers["willingness_to_relocate"] = (
@@ -182,6 +189,202 @@ def infer_submission_channel(
     return None
 
 
+async def ingest_single_job_spec(
+    session: AsyncSession,
+    spec: JobSpec,
+    *,
+    deduplicator: ThreeLayerDeduplicator | None = None,
+    embedder: Embedder | None = None,
+    settings: Settings | None = None,
+    check_freshness: bool = True,
+    render_client: PlaywrightRenderClient | None = None,
+) -> Literal["inserted", "rejected", "transient_failure"]:
+    """Deduplicate, verify freshness, and persist a single `DISCOVERED` job into PostgreSQL."""
+    cfg = settings or get_settings()
+    dedup = deduplicator or ThreeLayerDeduplicator(settings=cfg)
+    emb_attr = active_embedding_attr(cfg)
+
+    clean_desc = sanitize_text(spec.raw_description_sanitized)
+    if not clean_desc:
+        return "rejected"
+
+    canonical = canonicalize_url(str(spec.canonical_url))
+    employer = extract_employer_entity(spec.company_name, canonical)
+    if is_synthetic_telegram_permalink(canonical) and employer.startswith("unknown"):
+        employer = spec.employer_entity
+    norm_role = normalize_role_title(spec.role_title)
+    content_hash = compute_content_hash(clean_desc)
+    job_id = spec.job_id or uuid4()
+
+    desc_vec: list[float] | None = None
+    if embedder is not None:
+        [desc_vec] = await embedder.embed(
+            [f"{spec.role_title}\n{clean_desc}".strip()],
+            session=session,
+            trace_id=spec.trace_id,
+        )
+
+    dedup_res = await dedup.evaluate(
+        session,
+        DedupCandidate(
+            job_id=job_id,
+            canonical_url=canonical,
+            ats_req_id=spec.ats_req_id,
+            content_hash=content_hash,
+            employer_entity=employer,
+            normalized_role_title=norm_role,
+            description_embedding=desc_vec,
+            recipient_email=spec.recipient_email,
+        ),
+    )
+    if dedup_res.outcome != "unique":
+        return "rejected"
+
+    if check_freshness and not is_synthetic_telegram_permalink(canonical):
+        freshness = await check_url_freshness(canonical, render_client=render_client)
+        if freshness.status != "LIVE_VERIFIED":
+            logger.info(
+                "ingest_skipped_not_live",
+                connector=spec.connector,
+                status=freshness.status,
+                trace_id=spec.trace_id,
+                stage="ingestion_freshness",
+            )
+            if freshness.status in {"BOT_BLOCKED", "FAILED"}:
+                return "transient_failure"
+            return "rejected"
+        resolved_canonical = canonicalize_url(freshness.final_url)
+        if resolved_canonical and resolved_canonical != canonical:
+            canonical = resolved_canonical
+            employer = extract_employer_entity(spec.company_name, canonical)
+            redirect_dedup = await dedup.evaluate(
+                session,
+                DedupCandidate(
+                    job_id=job_id,
+                    canonical_url=canonical,
+                    ats_req_id=spec.ats_req_id,
+                    content_hash=content_hash,
+                    employer_entity=employer,
+                    normalized_role_title=norm_role,
+                    description_embedding=desc_vec,
+                    recipient_email=spec.recipient_email,
+                ),
+            )
+            if redirect_dedup.outcome != "unique":
+                return "rejected"
+            dedup_res = redirect_dedup
+
+    channel = infer_submission_channel(canonical, spec.recipient_email)
+    row = JobRow(
+        job_id=job_id,
+        source_tier=spec.source_tier,
+        connector=spec.connector,
+        canonical_url=canonical,
+        ats_req_id=spec.ats_req_id,
+        content_hash=content_hash,
+        company_name=spec.company_name,
+        employer_entity=employer,
+        role_title=spec.role_title,
+        normalized_role_title=norm_role,
+        raw_description_sanitized=clean_desc,
+        dedup_flag=dedup_res.dedup_flag,
+        state=JobState.DISCOVERED.value,
+        channel=channel,
+        recipient_email=spec.recipient_email,
+        trace_id=spec.trace_id or f"ingest-{uuid4().hex[:12]}",
+        discovered_at=spec.discovered_at,
+    )
+    if desc_vec is not None:
+        setattr(row, emb_attr, desc_vec)
+    session.add(row)
+    return "inserted"
+
+
+async def enqueue_telegram_pending_leads(
+    session: AsyncSession,
+    specs: Sequence[JobSpec],
+) -> int:
+    """Persist parsed Telegram `JobSpec` leads in `telegram_pending_leads` for durable drain."""
+    if not specs:
+        return 0
+    now = datetime.now(UTC)
+    for spec in specs:
+        session.add(
+            TelegramPendingLeadRow(
+                lead_id=uuid4(),
+                job_id=spec.job_id or uuid4(),
+                spec_json=spec.model_dump(mode="json"),
+                attempts=0,
+                next_retry_at=None,
+                created_at=now,
+            )
+        )
+    return len(specs)
+
+
+async def drain_telegram_pending_leads(
+    session: AsyncSession,
+    *,
+    deduplicator: ThreeLayerDeduplicator | None = None,
+    embedder: Embedder | None = None,
+    settings: Settings | None = None,
+    check_freshness: bool = True,
+    render_client: PlaywrightRenderClient | None = None,
+    max_insert: int | None = None,
+    max_attempts: int = 5,
+) -> int:
+    """Drain due `telegram_pending_leads` subject to `max_insert`, retaining retryable failures."""
+    if max_insert is not None and max_insert <= 0:
+        return 0
+    now = datetime.now(UTC)
+    due_rows = list(
+        (
+            await session.execute(
+                select(TelegramPendingLeadRow)
+                .where(
+                    or_(
+                        TelegramPendingLeadRow.next_retry_at.is_(None),
+                        TelegramPendingLeadRow.next_retry_at <= now,
+                    )
+                )
+                .order_by(TelegramPendingLeadRow.created_at.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    inserted = 0
+    for pending in due_rows:
+        if max_insert is not None and inserted >= max_insert:
+            break
+        spec = JobSpec.model_validate(pending.spec_json)
+        outcome = await ingest_single_job_spec(
+            session,
+            spec,
+            deduplicator=deduplicator,
+            embedder=embedder,
+            settings=settings,
+            check_freshness=check_freshness,
+            render_client=render_client,
+        )
+        if outcome == "inserted":
+            inserted += 1
+            await session.delete(pending)
+        elif outcome == "rejected":
+            await session.delete(pending)
+        else:
+            pending.attempts += 1
+            if pending.attempts >= max_attempts:
+                await session.delete(pending)
+            else:
+                backoff_s = 60 * (2 ** max(pending.attempts - 1, 0))
+                pending.next_retry_at = now + timedelta(seconds=backoff_s)
+
+    if inserted > 0:
+        await notify_job_event(session, payload=f"discovered:{inserted}")
+    return inserted
+
+
 async def ingest_job_specs(
     session: AsyncSession,
     specs: Sequence[JobSpec],
@@ -196,105 +399,22 @@ async def ingest_job_specs(
     """Deduplicate, verify freshness, and persist new `DISCOVERED` jobs into PostgreSQL."""
     cfg = settings or get_settings()
     dedup = deduplicator or ThreeLayerDeduplicator(settings=cfg)
-    emb_attr = active_embedding_attr(cfg)
     inserted = 0
 
     for spec in specs:
         if max_insert is not None and inserted >= max_insert:
             break
-
-        clean_desc = sanitize_text(spec.raw_description_sanitized)
-        if not clean_desc:
-            continue
-
-        canonical = canonicalize_url(str(spec.canonical_url))
-        employer = extract_employer_entity(spec.company_name, canonical)
-        if is_synthetic_telegram_permalink(canonical) and employer.startswith("unknown"):
-            employer = spec.employer_entity
-        norm_role = normalize_role_title(spec.role_title)
-        content_hash = compute_content_hash(clean_desc)
-        job_id = spec.job_id or uuid4()
-
-        desc_vec: list[float] | None = None
-        if embedder is not None:
-            [desc_vec] = await embedder.embed(
-                [f"{spec.role_title}\n{clean_desc}".strip()],
-                session=session,
-                trace_id=spec.trace_id,
-            )
-
-        dedup_res = await dedup.evaluate(
+        outcome = await ingest_single_job_spec(
             session,
-            DedupCandidate(
-                job_id=job_id,
-                canonical_url=canonical,
-                ats_req_id=spec.ats_req_id,
-                content_hash=content_hash,
-                employer_entity=employer,
-                normalized_role_title=norm_role,
-                description_embedding=desc_vec,
-                recipient_email=spec.recipient_email,
-            ),
+            spec,
+            deduplicator=dedup,
+            embedder=embedder,
+            settings=cfg,
+            check_freshness=check_freshness,
+            render_client=render_client,
         )
-        if dedup_res.outcome != "unique":
-            continue
-
-        if check_freshness and not is_synthetic_telegram_permalink(canonical):
-            freshness = await check_url_freshness(canonical, render_client=render_client)
-            if freshness.status != "LIVE_VERIFIED":
-                logger.info(
-                    "ingest_skipped_not_live",
-                    connector=spec.connector,
-                    status=freshness.status,
-                    trace_id=spec.trace_id,
-                    stage="ingestion_freshness",
-                )
-                continue
-            resolved_canonical = canonicalize_url(freshness.final_url)
-            if resolved_canonical and resolved_canonical != canonical:
-                canonical = resolved_canonical
-                employer = extract_employer_entity(spec.company_name, canonical)
-                redirect_dedup = await dedup.evaluate(
-                    session,
-                    DedupCandidate(
-                        job_id=job_id,
-                        canonical_url=canonical,
-                        ats_req_id=spec.ats_req_id,
-                        content_hash=content_hash,
-                        employer_entity=employer,
-                        normalized_role_title=norm_role,
-                        description_embedding=desc_vec,
-                        recipient_email=spec.recipient_email,
-                    ),
-                )
-                if redirect_dedup.outcome != "unique":
-                    continue
-                dedup_res = redirect_dedup
-
-        channel = infer_submission_channel(canonical, spec.recipient_email)
-        row = JobRow(
-            job_id=job_id,
-            source_tier=spec.source_tier,
-            connector=spec.connector,
-            canonical_url=canonical,
-            ats_req_id=spec.ats_req_id,
-            content_hash=content_hash,
-            company_name=spec.company_name,
-            employer_entity=employer,
-            role_title=spec.role_title,
-            normalized_role_title=norm_role,
-            raw_description_sanitized=clean_desc,
-            dedup_flag=dedup_res.dedup_flag,
-            state=JobState.DISCOVERED.value,
-            channel=channel,
-            recipient_email=spec.recipient_email,
-            trace_id=spec.trace_id or f"ingest-{uuid4().hex[:12]}",
-            discovered_at=spec.discovered_at,
-        )
-        if desc_vec is not None:
-            setattr(row, emb_attr, desc_vec)
-        session.add(row)
-        inserted += 1
+        if outcome == "inserted":
+            inserted += 1
 
     if inserted > 0:
         await notify_job_event(session, payload=f"discovered:{inserted}")
@@ -378,7 +498,7 @@ async def run_discovery_once(
         tg_ingestor = TelegramBotIngestor(settings=cfg)
         async with session_factory() as session, session.begin():
             tg_specs = await tg_ingestor.fetch_updates(session, trace_id=trace_id)
-            specs.extend(tg_specs)
+            await enqueue_telegram_pending_leads(session, tg_specs)
 
     dedup = ThreeLayerDeduplicator(settings=cfg)
     use_litellm_embedder = cfg.LLM_ROUTE_MODE == "local" or bool(cfg.OPENAI_API_KEY.strip())
@@ -399,6 +519,20 @@ async def run_discovery_once(
             check_freshness=True,
             render_client=render_client,
             max_insert=feeds.max_jobs_per_run,
+        )
+        remaining_cap = (
+            max(0, feeds.max_jobs_per_run - inserted)
+            if feeds.max_jobs_per_run is not None
+            else None
+        )
+        inserted += await drain_telegram_pending_leads(
+            session,
+            deduplicator=dedup,
+            embedder=discovery_embedder,
+            settings=cfg,
+            check_freshness=True,
+            render_client=render_client,
+            max_insert=remaining_cap,
         )
 
     logger.info(

@@ -115,35 +115,47 @@ def _is_hostname_denied(hostname: str) -> bool:
     return any(host.endswith(suffix) for suffix in _DENIED_SUFFIXES)
 
 
+def _resolve_safe_ips(
+    url: str,
+    *,
+    dns_resolver: Callable[[str], list[str]] | None = None,
+    skip_dns: bool = False,
+) -> list[str] | None:
+    """Validate URL safety and return safe resolved IPs (or `[]` when DNS is skipped)."""
+    parsed = urlparse(url.strip())
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return None
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if _is_hostname_denied(hostname):
+        return None
+    try:
+        ipaddress.ip_address(hostname)
+        return None if _is_ip_blocked(hostname) else [hostname]
+    except ValueError:
+        pass
+
+    if skip_dns:
+        return []
+
+    resolver = dns_resolver or _default_dns_resolver
+    try:
+        resolved_ips = resolver(hostname)
+    except OSError:
+        return None
+    if not resolved_ips:
+        return None
+    if any(_is_ip_blocked(ip_str) for ip_str in resolved_ips):
+        return None
+    return resolved_ips
+
+
 def _validate_crawler_url(
     url: str,
     *,
     dns_resolver: Callable[[str], list[str]] | None = None,
     skip_dns: bool = False,
 ) -> bool:
-    parsed = urlparse(url.strip())
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return False
-    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
-    if _is_hostname_denied(hostname):
-        return False
-    try:
-        ipaddress.ip_address(hostname)
-        return not _is_ip_blocked(hostname)
-    except ValueError:
-        pass
-
-    if skip_dns:
-        return True
-
-    resolver = dns_resolver or _default_dns_resolver
-    try:
-        resolved_ips = resolver(hostname)
-    except OSError:
-        return False
-    if not resolved_ips:
-        return False
-    return not any(_is_ip_blocked(ip_str) for ip_str in resolved_ips)
+    return _resolve_safe_ips(url, dns_resolver=dns_resolver, skip_dns=skip_dns) is not None
 
 
 _EXTERNAL_ATS_HOSTS: frozenset[str] = frozenset(
@@ -454,12 +466,36 @@ class PoliteBoardCrawler:
     async def _fetch_once(self, url: str) -> tuple[int, str, str | None]:
         headers = {"User-Agent": self._user_agent}
         if self._external_client is not None:
+            if not await self._is_url_safe(url):
+                raise httpx.HTTPError(f"Blocked unsafe URL: {url}")
             resp = await self._external_client.get(
                 url, headers=headers, timeout=self._timeout, follow_redirects=False
             )
         else:
+            resolved_ips = await asyncio.to_thread(
+                _resolve_safe_ips,
+                url,
+                dns_resolver=self._dns_resolver,
+                skip_dns=False,
+            )
+            if not resolved_ips:
+                raise httpx.HTTPError(f"Blocked unsafe URL: {url}")
+            parsed = urlparse(url.strip())
+            hostname = (parsed.hostname or "").strip()
+            target_ip = resolved_ips[0]
+            ip_host = f"[{target_ip}]" if ":" in target_ip else target_ip
+            pinned_netloc = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
+            pinned_url = parsed._replace(netloc=pinned_netloc).geturl()
+            pinned_headers = {**headers, "Host": parsed.netloc}
+            extensions: dict[str, Any] = (
+                {"sni_hostname": hostname} if parsed.scheme.lower() == "https" else {}
+            )
             async with httpx.AsyncClient(timeout=self._timeout, follow_redirects=False) as client:
-                resp = await client.get(url, headers=headers)
+                resp = await client.get(
+                    pinned_url,
+                    headers=pinned_headers,
+                    extensions=extensions,
+                )
         location = (
             resp.headers.get("location") if resp.status_code in {301, 302, 303, 307, 308} else None
         )

@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.core.config import Settings, get_settings
 from src.ingestion.telegram_ingestion import TelegramBotIngestor
-from src.worker import ingest_job_specs
+from src.worker import enqueue_telegram_pending_leads, ingest_single_job_spec
 
 router = APIRouter(prefix="/v1/ingest", tags=["ingest"])
 
@@ -72,10 +72,19 @@ async def ingest_telegram_update(
         )
         if not specs:
             return TelegramIngestResponse(parsed=0, accepted=0)
-        inserted = await ingest_job_specs(
-            session,
-            specs,
-            settings=cfg,
-            check_freshness=True,
-        )
+        inserted = 0
+        transient_specs = []
+        for spec in specs:
+            outcome = await ingest_single_job_spec(
+                session,
+                spec,
+                settings=cfg,
+                check_freshness=True,
+            )
+            if outcome == "inserted":
+                inserted += 1
+            elif outcome == "transient_failure":
+                transient_specs.append(spec)
+        if transient_specs:
+            await enqueue_telegram_pending_leads(session, transient_specs)
         return TelegramIngestResponse(parsed=len(specs), accepted=inserted)

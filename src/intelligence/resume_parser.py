@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import docx
 import pymupdf
-from sqlalchemy import func, select, text, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.budget import BudgetGovernor
@@ -118,7 +118,7 @@ def _validate_docx_zip(data: bytes) -> None:
     try:
         with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
             infos = zf.infolist()
-            total_uncompressed = sum(max(0, int(info.file_size)) for info in infos)
+            total_uncompressed = sum(max(0, info.file_size) for info in infos)
             if total_uncompressed > MAX_DOCX_UNCOMPRESSED_BYTES:
                 raise ResumeUploadValidationError(
                     f"DOCX uncompressed payload exceeds {MAX_DOCX_UNCOMPRESSED_BYTES} bytes"
@@ -197,12 +197,21 @@ async def reserve_daily_parse_slot(
         .where(
             SpendLedgerRow.recorded_at >= day_start,
             SpendLedgerRow.stage.in_(("resume_parse", "resume_keywords")),
-            SpendLedgerRow.status != "released",
+            or_(
+                and_(
+                    SpendLedgerRow.model_or_provider == "quota_slot",
+                    SpendLedgerRow.status == "reserved",
+                ),
+                and_(
+                    SpendLedgerRow.model_or_provider != "quota_slot",
+                    SpendLedgerRow.status.in_(("settled", "needs_reconciliation")),
+                ),
+            ),
         )
     )
     if not isinstance(session, AsyncSession) or session.bind is None:
         async with _PARSE_QUOTA_LOCAL_LOCK:
-            count = int((await session.execute(count_stmt)).scalar_one())
+            count = (await session.execute(count_stmt)).scalar_one()
             if count >= daily_limit:
                 raise ResumeParseQuotaError(
                     f"Daily resume parse/keyword limit ({daily_limit}) reached; try again tomorrow"
@@ -219,7 +228,7 @@ async def reserve_daily_parse_slot(
                     text("SELECT pg_advisory_xact_lock(:key)"),
                     {"key": _PARSE_QUOTA_LOCK_KEY},
                 )
-            count = int((await ledger_session.execute(count_stmt)).scalar_one())
+            count = (await ledger_session.execute(count_stmt)).scalar_one()
             if count >= daily_limit:
                 raise ResumeParseQuotaError(
                     f"Daily resume parse/keyword limit ({daily_limit}) reached; try again tomorrow"

@@ -268,7 +268,12 @@ async def transition_job_state(
         job.next_retry_at = next_retry_at
 
     if target_state in {JobState.SUBMITTED, JobState.CONFIRMED}:
-        await _ensure_applied_ledger_entry(session, job, applied_at=now)
+        await _ensure_applied_ledger_entry(
+            session,
+            job,
+            applied_at=now,
+            refresh_existing=(current_state == JobState.NO_CHANNEL),
+        )
 
     await session.flush()
 
@@ -389,13 +394,20 @@ async def _ensure_applied_ledger_entry(
     job: JobRow,
     *,
     applied_at: datetime,
+    refresh_existing: bool = False,
 ) -> AppliedLedgerRow:
-    """Insert an `applied_ledger` record idempotently when a job reaches `SUBMITTED`."""
+    """Insert or refresh an `applied_ledger` record when a job reaches `SUBMITTED`."""
     existing = await session.execute(
         select(AppliedLedgerRow).where(AppliedLedgerRow.job_id == job.job_id)
     )
     found = existing.scalar_one_or_none()
     if found is not None:
+        has_ats_req_id = bool(found.ats_req_id and found.ats_req_id.strip())
+        if refresh_existing and not has_ats_req_id:
+            found.applied_at = applied_at
+            found.expires_at = applied_at + timedelta(days=90)
+            if job.channel:
+                found.channel = job.channel
         return found
 
     effective_channel = job.channel or "playwright_ats"

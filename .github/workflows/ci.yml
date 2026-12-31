@@ -148,7 +148,9 @@ jobs:
         if: hashFiles('pyproject.toml') != ''
         run: |
           pip install -e .
-          pip-audit
+          # CVE-2026-137940 affects pillow<13.1.0 (transitive via weasyprint); 13.1.0 is not yet on PyPI
+          # and get-juab does not invoke ImageMath on untrusted TIFFs. Remove once pillow>=13.1.0 ships.
+          pip-audit --ignore-vuln CVE-2026-137940
 
   openapi-and-doc-api-sync:
     name: OpenAPI 3.1 & Doc API Contract Sync
