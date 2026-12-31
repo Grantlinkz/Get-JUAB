@@ -248,3 +248,27 @@ async def test_sweep_no_channel_backlog_and_api_endpoint() -> None:
     assert resp.status_code == 200
     assert resp.json()["resolved_email"] == 1
     assert job2.state == JobState.AWAITING_APPROVAL.value
+
+
+@pytest.mark.asyncio
+async def test_lead_diff_includes_manual_apply_kit_for_no_channel() -> None:
+    job = _make_job(
+        canonical_url="https://acme.example.com/careers/apply",
+        state=JobState.NO_CHANNEL,
+    )
+    job.reconcile_notes = "offsite_redirect: https://acme.example.com/careers/apply"
+    job.screening_answers_override = {"why_acme": "Distributed systems fit"}
+    app = create_app(settings=Settings(ENVIRONMENT="test"))
+    app.state.session_factory = lambda: _FakeSession(jobs=[job])
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        resp = await client.get(f"/v1/leads/{job.job_id}/diff")
+    assert resp.status_code == 200
+    kit = resp.json()["manual_apply_kit"]
+    assert kit is not None
+    assert kit["apply_url"] == "https://acme.example.com/careers/apply"
+    assert kit["custom_answers"]["why_acme"] == "Distributed systems fit"
+    assert "full_name" in kit["profile_fields"]
+    assert "desired_salary" in kit["sensitive_fields"]

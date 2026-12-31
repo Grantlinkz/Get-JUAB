@@ -245,3 +245,26 @@ async def test_ready_to_submit_persists_handoff_url() -> None:
     )
     assert outcome.job_state == JobState.CAPTCHA_PAUSED
     assert job.handoff_url == handoff
+
+
+@pytest.mark.asyncio
+async def test_unrecognized_redirect_promotes_canonical_url_for_no_channel() -> None:
+    job = _make_job()
+    session = _FakeAsyncSession(job)
+    external_url = "https://acme.example.com/careers/apply?utm_source=indeed"
+    client = AtsRpcClient(
+        settings=Settings(PLAYWRIGHT_RPC_SECRET="test-secret"),
+        client=_mock_client({"status": "NO_CHANNEL", "redirect_url": external_url}),
+        url_validator=lambda _: True,
+    )
+    outcome = await client.submit_application(
+        lambda: session,  # type: ignore[arg-type]
+        job_id=job.job_id,
+        ats_platform="indeed",
+        target_url=job.canonical_url,
+        pdf_path=job.pdf_path or "",
+        screening_answers={},
+    )
+    assert outcome.job_state == JobState.NO_CHANNEL
+    assert job.canonical_url == "https://acme.example.com/careers/apply"
+    assert job.reconcile_notes == "offsite_redirect: https://acme.example.com/careers/apply"

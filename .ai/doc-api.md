@@ -22,7 +22,7 @@ This document is the authoritative specification for all FastAPI operational/adm
 | `GET` | `/openapi.yaml` | Raw OpenAPI 3.1 YAML specification | Internal / Tailscale |
 | `GET` | `/docs` | Swagger UI / ReDoc interface | Internal / Tailscale |
 | `GET` | `/v1/leads` | Paginated list of leads filterable by `state`, `channel`, and `archetype` | Tailscale Admin |
-| `GET` | `/v1/leads/{job_id}/diff` | Per-bullet diff (`master_resume.json` or `matched_profile_snapshot` vs. tailored bullets), `GeoEvaluation`, `EntailmentAudit`, matched profile metadata, and PDF preview metadata | Tailscale Admin |
+| `GET` | `/v1/leads/{job_id}/diff` | Per-bullet diff (`master_resume.json` or `matched_profile_snapshot` vs. tailored bullets), `GeoEvaluation`, `EntailmentAudit`, matched profile metadata, PDF preview metadata, and `ManualApplyKit` (for `NO_CHANNEL` / `CAPTCHA_PAUSED` / `PAUSED_QUESTION`) | Tailscale Admin |
 | `GET` | `/v1/leads/{job_id}/pdf` | Stream the rendered tailored PDF artifact (`application/pdf`, `inline` or `?download=1` `attachment`) with path-traversal protection | Tailscale Admin |
 | `GET` | `/v1/resumes` | List all non-archived resume profiles (max 5 active slots), keywords, confirmation status, and bullet counts | Tailscale Admin |
 | `GET` | `/v1/resumes/{profile_id}` | Return full parsed `MasterResume` JSON and validation warnings for a resume profile | Tailscale Admin |
