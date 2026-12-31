@@ -440,6 +440,49 @@ paths:
         "404":
           $ref: "#/components/responses/NotFoundError"
 
+  /v1/leads/resolve-no-channel:
+    post:
+      summary: Trigger an on-demand ChannelResolver sweep over NO_CHANNEL leads
+      operationId: resolveNoChannelLeads
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                job_id:
+                  type: ["string", "null"]
+                  format: uuid
+                batch_size:
+                  type: integer
+                  minimum: 1
+                  maximum: 50
+                  default: 10
+      responses:
+        "200":
+          description: ChannelResolver sweep summary
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [checked, resolved_ats, resolved_email, still_no_channel]
+                properties:
+                  checked:
+                    type: integer
+                    minimum: 0
+                  resolved_ats:
+                    type: integer
+                    minimum: 0
+                  resolved_email:
+                    type: integer
+                    minimum: 0
+                  still_no_channel:
+                    type: integer
+                    minimum: 0
+
   /v1/ingest/telegram:
     post:
       summary: Ingest a Telegram Bot API Update payload into tier_c discovery
@@ -805,6 +848,11 @@ components:
           minLength: 1
         recipient_email:
           type: ["string", "null"]
+        ats_platform:
+          type: ["string", "null"]
+        channel_checked_at:
+          type: ["string", "null"]
+          format: date-time
         matched_profile_id:
           type: ["string", "null"]
           format: uuid
