@@ -1759,6 +1759,9 @@ components:
           type: ["string", "null"]
           enum: [greenhouse, lever, ashby, wellfound, indeed, trulyremotework, trulyremote, myjobmag, jobberman, null]
           default: null
+        storage_state_b64:
+          type: ["string", "null"]
+          description: Optional inline base64 Playwright storage_state JSON (max 1 MB decoded) for authenticated boards in serverless mode; redacted from logs and deleted immediately after run.
 
     PlaywrightRenderResponse:
       type: object
@@ -1803,6 +1806,9 @@ components:
         pdf_sha256:
           type: ["string", "null"]
           description: Optional SHA-256 hex digest verified in constant time for pdf_bytes_b64.
+        storage_state_b64:
+          type: ["string", "null"]
+          description: Optional inline base64 Playwright storage_state JSON (max 1 MB decoded) for authenticated boards in serverless mode; redacted from logs and deleted immediately after run.
         return_screenshot_inline:
           type: boolean
           default: false
