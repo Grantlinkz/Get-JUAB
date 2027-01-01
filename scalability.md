@@ -1,10 +1,11 @@
 # Get JUAB — Scalability Guide & Practical Staged Roadmap
 
-- **Baseline Assumption**: `get-juab` v1.2+ with `ADR-011` (Clerk RS256 auth, multi-tenancy, AES-256-GCM BYOK vault), `ADR-012` (Paddle/Paystack/Flutterwave hybrid billing, PPP pricing), and **Option B** ([`prompt/serverless-playwright-option-b.md`](prompt/serverless-playwright-option-b.md)) **already implemented**:
-  - `PLAYWRIGHT_RPC_MODE=serverless` (Fly.io Machines or Cloud Run, `min_machines_running = 0`, `auto_stop_machines = "stop"`, `max_machines_running = 5`, `PLAYWRIGHT_MAX_CONCURRENCY = 5`).
-  - Local `1.5 GB` `juab-playwright` container removed from `docker-compose.yml` on the main VPS, reclaiming RAM for `juab-db`, `juab-core`, `juab-worker`, and `juab-web`.
-  - Per-tenant daily caps active (`0` Free, `8` Flexible T3, `15` Flexible T1–2, `20` Managed) + burst cap (`3 submits / 10 min`).
-  - Monthly serverless Playwright cost alert set at `$5.00/mo`.
+- **Baseline Assumption**: `get-juab` v1.2+ with `ADR-011` (Clerk RS256 auth, multi-tenancy, AES-256-GCM BYOK vault), `ADR-012` (Paddle/Paystack/Flutterwave hybrid billing, PPP pricing), and **Option B** ([`prompt/serverless-playwright-option-b.md`](prompt/serverless-playwright-option-b.md)) **code support implemented** (runtime defaults remain `PLAYWRIGHT_RPC_MODE=local` and `PLAYWRIGHT_MAX_CONCURRENCY=1` until cutover):
+  - `PLAYWRIGHT_RPC_MODE=serverless` (Fly.io Machines or Cloud Run, `min_machines_running = 0`, `auto_stop_machines = "stop"`, `PLAYWRIGHT_MAX_CONCURRENCY = 5`). **Required cutover step**: `playwright_runner/fly.toml` documents the 5-machine ceiling in a comment only, so run `fly scale count --max-per-region 5` explicitly during deploy.
+  - `juab-playwright` is already gated behind `profiles: ["local-playwright"]` in `docker-compose.yml` so disabling the profile on the main VPS reclaims RAM for `juab-db`, `juab-core`, `juab-worker`, and `juab-web`.
+  - Authenticated boards (`wellfound`, `indeed`, `myjobmag`, `jobberman`) remain **`local`-only** until encrypted session-blob delivery exists.
+  - Per-tenant daily caps active in `serverless` mode (`0` Free, `8` Flexible T3, `15` Flexible T1–2, `20` Managed) + Postgres-backed burst cap (`3 submits / 10 min`, deferring to `RETRY` without incrementing `retry_count`).
+  - Atomic monthly serverless Playwright spend reservation under advisory lock `748201` with 80% warning and 100% hard-throttle at `$5.00/mo` (`needs_reconciliation` persists elapsed cost on timeouts/cancellations).
 
 ---
 
@@ -44,9 +45,10 @@ Advance through each stage only when real usage crosses its **upgrade trigger**.
 - Single-transaction PostgreSQL queue (`FOR UPDATE SKIP LOCKED` + `lease_expires_at` + reaper).
 
 **What to tune as you grow from 50 → 500 users:**
-- Reallocate the reclaimed `1.5 GB` VPS RAM across `juab-db` (higher `shared_buffers` / HNSW index cache) and `juab-worker`.
-- Raise the serverless Playwright spend alert from `$5.00/mo` proportionally with paid MRR (keeping browser compute a small fraction of plan revenue).
-- Monitor `cold_start_suspected` latency, `SUBMIT_UNKNOWN` rate, and queue wait times.
+- Since `juab-playwright` is already behind `profiles: ["local-playwright"]`, raise `juab-db` `mem_limit` from `768m` (e.g., to `1536m` for higher `shared_buffers` / HNSW index cache) and `juab-worker` `mem_limit` from `768m` (e.g., to `1024m`). Move artifacts off inline base64 to S3/R2 if worker peak RSS spikes under `PLAYWRIGHT_MAX_CONCURRENCY=5` alongside WeasyPrint.
+- Prefer Fly private networking (WireGuard / 6pn / Tailscale) alongside HMAC-SHA256 RPC auth (`PLAYWRIGHT_RPC_SECRET`).
+- Raise `PLAYWRIGHT_SERVERLESS_MONTHLY_CAP_USD` from `$5.00/mo` proportionally with paid MRR (keeping browser compute a small fraction of plan revenue).
+- Monitor `cold_start_suspected` latency, `SUBMIT_UNKNOWN` rate, `needs_reconciliation` spend entries, and queue wait times.
 
 **Upgrade trigger to Stage 2:**
 - Queue p95 wait time exceeds `2 min` during peak hours, Postgres CPU/RAM consistently stays above `75%`, or `max_machines_running = 5` saturates regularly.
@@ -59,7 +61,7 @@ Advance through each stage only when real usage crosses its **upgrade trigger**.
 
 **Key Changes:**
 1. **Enforce Global Job Catalog vs. Per-Tenant State**
-   - Ingest, sanitize, deduplicate, embed (`Vector(1536)`), and geo-evaluate each unique job posting **once** into `canonical_jobs`.
+   - `canonical_jobs` currently exists as **schema only** (`src/core/db.py`); wire it into the ingestion, dedup, and embedding pipelines so each unique job posting is ingested, sanitized, deduplicated, embedded (`Vector(1536)`), and geo-evaluated **once** into `canonical_jobs`.
    - Perform matching, tailoring, Dual Gatekeeper checks, and execution **per tenant**. This eliminates massive duplicate scraping, embedding, and LLM costs.
 2. **Move to Managed PostgreSQL + PgBouncer**
    - Replace the local `juab-db` container with managed PostgreSQL (RDS / Cloud SQL / Neon / Supabase) with automated PITR backups and higher IOPS.

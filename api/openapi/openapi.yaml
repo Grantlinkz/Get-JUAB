@@ -1780,6 +1780,11 @@ components:
       type: object
       additionalProperties: false
       required: [job_id, ats_platform, target_url]
+      description: >-
+        In serverless mode, JUAB_HANDOFF_BASE_URL is required at startup on both services,
+        spend is atomically reserved in spend_ledger under advisory lock 748201 (persisting
+        elapsed cost_usd on needs_reconciliation), and daily/burst cap deferrals transition
+        to RETRY without incrementing retry_count.
       properties:
         job_id:
           type: string
