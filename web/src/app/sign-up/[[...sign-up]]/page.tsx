@@ -9,9 +9,9 @@ export default function SignUpPage() {
             variables: {
               colorPrimary: "#10b981",
               colorBackground: "#0f172a",
-              colorText: "#f1f5f9",
-              colorInputBackground: "#020617",
-              colorInputText: "#f8fafc",
+              colorForeground: "#f1f5f9",
+              colorInput: "#020617",
+              colorInputForeground: "#f8fafc",
             },
           }}
         />
