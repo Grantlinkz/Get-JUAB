@@ -60,7 +60,7 @@ async function proxyRequest(
       cache: "no-store",
     });
 
-    const payload = await upstream.arrayBuffer();
+    const responseBody = upstream.status === 204 ? null : await upstream.arrayBuffer();
     const resHeaders = new Headers();
     for (const key of ["content-type", "content-disposition", "x-content-type-options"]) {
       const val = upstream.headers.get(key);
@@ -68,7 +68,7 @@ async function proxyRequest(
         resHeaders.set(key, val);
       }
     }
-    return new NextResponse(payload, {
+    return new NextResponse(responseBody, {
       status: upstream.status,
       headers: resHeaders,
     });

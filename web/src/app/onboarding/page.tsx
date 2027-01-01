@@ -86,8 +86,11 @@ export default function OnboardingPage() {
         className="space-y-5 rounded-xl border border-slate-800 bg-slate-900/60 p-6"
       >
         <div>
-          <label className="block text-sm font-medium text-slate-200">Country</label>
+          <label htmlFor="onboarding-country" className="block text-sm font-medium text-slate-200">
+            Country
+          </label>
           <select
+            id="onboarding-country"
             value={country}
             onChange={(e) => handleCountryChange(e.target.value)}
             className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
@@ -102,8 +105,14 @@ export default function OnboardingPage() {
 
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
-            <label className="block text-sm font-medium text-slate-200">IANA Timezone</label>
+            <label
+              htmlFor="onboarding-timezone"
+              className="block text-sm font-medium text-slate-200"
+            >
+              IANA Timezone
+            </label>
             <input
+              id="onboarding-timezone"
               type="text"
               value={timezone}
               onChange={(e) => setTimezone(e.target.value)}
@@ -111,8 +120,14 @@ export default function OnboardingPage() {
             />
           </div>
           <div>
-            <label className="block text-sm font-medium text-slate-200">Working Hours</label>
+            <label
+              htmlFor="onboarding-working-hours"
+              className="block text-sm font-medium text-slate-200"
+            >
+              Working Hours
+            </label>
             <input
+              id="onboarding-working-hours"
               type="text"
               value={workingHours}
               onChange={(e) => setWorkingHours(e.target.value)}
@@ -123,10 +138,11 @@ export default function OnboardingPage() {
         </div>
 
         <div>
-          <label className="block text-sm font-medium text-slate-200">
+          <label htmlFor="onboarding-overlap" className="block text-sm font-medium text-slate-200">
             Minimum Timezone Overlap: <span className="text-emerald-400">{overlapHours}h</span>
           </label>
           <input
+            id="onboarding-overlap"
             type="range"
             min={0}
             max={8}

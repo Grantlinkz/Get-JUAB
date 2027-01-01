@@ -379,8 +379,29 @@ async def test_reject_geo_channel_screening_and_reconcile_endpoints(tmp_path: Pa
         assert len(store["applied_ledger"]) == 1
         assert store["applied_ledger"][0].job_id == unknown_job.job_id
 
-        # Observability summary and /metrics
-        obs_res = await client.get("/v1/observability/summary")
+        # Observability summary requires auth in clerk mode
+        unauth_obs = await client.get("/v1/observability/summary")
+        assert unauth_obs.status_code == 401
+
+        # Observability summary with explicit tenant context and /metrics
+        from src.core.auth import AuthenticatedTenant, get_current_tenant
+        from src.core.db import LEGACY_TENANT_UUID
+
+        async def _fake_tenant() -> AuthenticatedTenant:
+            return AuthenticatedTenant(
+                user_id=LEGACY_TENANT_UUID,
+                clerk_user_id="test_user",
+                email="test@example.com",
+                country="NG",
+                timezone="Africa/Lagos",
+                plan="managed",
+            )
+
+        app.dependency_overrides[get_current_tenant] = _fake_tenant
+        try:
+            obs_res = await client.get("/v1/observability/summary")
+        finally:
+            app.dependency_overrides.pop(get_current_tenant, None)
         assert obs_res.status_code == 200
         obs = obs_res.json()
         assert obs["monthly_spend_usd"] == 17.25

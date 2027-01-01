@@ -9,7 +9,8 @@ from uuid import uuid4
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import Field
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.core.auth import AuthenticatedTenant, get_current_tenant
@@ -160,33 +161,45 @@ async def upsert_api_key(
         ) from exc
 
     sf: async_sessionmaker[AsyncSession] = request.app.state.session_factory
+    now = datetime.now(UTC)
     async with sf() as session:
-        row = (
-            await session.execute(
-                select(UserApiKeyRow).where(
-                    UserApiKeyRow.user_id == tenant.user_id,
-                    UserApiKeyRow.provider == normalized,
-                )
-            )
-        ).scalar_one_or_none()
-        if row is None:
-            row = UserApiKeyRow(
+        stmt = (
+            pg_insert(UserApiKeyRow)
+            .values(
                 key_id=uuid4(),
                 user_id=tenant.user_id,
                 provider=normalized,
+                label=payload.label.strip(),
+                key_ciphertext=blob.ciphertext,
+                key_nonce=blob.nonce,
+                key_version=blob.key_version,
+                key_fingerprint_last4=blob.fingerprint_last4,
+                is_active=payload.is_active,
+                validation_status="unverified",
+                last_validation_error=None,
+                last_validated_at=None,
+                created_at=now,
+                updated_at=now,
             )
-            session.add(row)
-        row.label = payload.label.strip()
-        row.key_ciphertext = blob.ciphertext
-        row.key_nonce = blob.nonce
-        row.key_version = blob.key_version
-        row.key_fingerprint_last4 = blob.fingerprint_last4
-        row.is_active = payload.is_active
-        row.validation_status = "unverified"
-        row.last_validation_error = None
-        row.last_validated_at = None
+            .on_conflict_do_update(
+                constraint="uq_user_api_keys_user_provider",
+                set_={
+                    "label": payload.label.strip(),
+                    "key_ciphertext": blob.ciphertext,
+                    "key_nonce": blob.nonce,
+                    "key_version": blob.key_version,
+                    "key_fingerprint_last4": blob.fingerprint_last4,
+                    "is_active": payload.is_active,
+                    "validation_status": "unverified",
+                    "last_validation_error": None,
+                    "last_validated_at": None,
+                    "updated_at": now,
+                },
+            )
+            .returning(UserApiKeyRow)
+        )
+        row = (await session.execute(stmt)).scalar_one()
         await session.commit()
-        await session.refresh(row)
         meta = _to_metadata(row)
     return meta.model_copy(update={"masked_preview": mask_api_key(payload.api_key)})
 
@@ -246,13 +259,34 @@ async def verify_api_key(
                 detail="Unable to decrypt stored API key",
             ) from exc
 
+        probed_ciphertext = row.key_ciphertext
+        probed_nonce = row.key_nonce
         ok, err_msg = await _probe_provider_key(normalized, plaintext)
-        row.validation_status = "valid" if ok else "invalid"
-        row.last_validation_error = err_msg[:255] if err_msg else None
-        row.last_validated_at = datetime.now(UTC)
+        upd_stmt = (
+            update(UserApiKeyRow)
+            .where(
+                UserApiKeyRow.user_id == tenant.user_id,
+                UserApiKeyRow.provider == normalized,
+                UserApiKeyRow.key_ciphertext == probed_ciphertext,
+                UserApiKeyRow.key_nonce == probed_nonce,
+            )
+            .values(
+                validation_status="valid" if ok else "invalid",
+                last_validation_error=err_msg[:255] if err_msg else None,
+                last_validated_at=datetime.now(UTC),
+                updated_at=datetime.now(UTC),
+            )
+            .returning(UserApiKeyRow)
+        )
+        updated_row = (await session.execute(upd_stmt)).scalar_one_or_none()
+        if updated_row is None:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="API key was modified during verification; please retry",
+            )
         await session.commit()
-        await session.refresh(row)
-        return _to_metadata(row)
+        return _to_metadata(updated_row)
 
 
 @router.delete("/{provider}", status_code=status.HTTP_204_NO_CONTENT)

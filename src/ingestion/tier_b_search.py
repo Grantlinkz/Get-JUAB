@@ -7,7 +7,7 @@ import json
 import re
 import time
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any
 from uuid import uuid4
 
 import httpx

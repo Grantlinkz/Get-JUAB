@@ -107,10 +107,14 @@ export default function LeadDetailPage() {
     manual_apply_kit,
   } = data;
 
-  const copyText = (key: string, value: string) => {
-    void navigator.clipboard.writeText(value);
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
+  const copyText = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
+    } catch {
+      setError(`Failed to copy "${key}" to clipboard`);
+    }
   };
   const auditMap = new Map(audits.map((a) => [a.source_bullet_id, a]));
 
@@ -317,8 +321,8 @@ export default function LeadDetailPage() {
               <div className="grid gap-2 sm:grid-cols-2">
                 {Object.entries({
                   ...manual_apply_kit.profile_fields,
-                  ...manual_apply_kit.custom_answers,
                   ...manual_apply_kit.sensitive_fields,
+                  ...manual_apply_kit.custom_answers,
                 }).map(([key, val]) => (
                   <div
                     key={key}

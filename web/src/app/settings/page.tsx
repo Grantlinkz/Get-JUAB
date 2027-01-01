@@ -45,6 +45,7 @@ export default function SettingsPage() {
   });
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pendingProviders, setPendingProviders] = useState<Record<string, boolean>>({});
 
   const loadData = useCallback(async () => {
     try {
@@ -52,8 +53,11 @@ export default function SettingsPage() {
         fetch("/api/v1/me"),
         fetch("/api/v1/api-keys"),
       ]);
+      const failed: string[] = [];
       if (meRes.ok) {
         setProfile(await meRes.json());
+      } else {
+        failed.push(`profile (${meRes.status})`);
       }
       if (keysRes.ok) {
         const list: ApiKeyMeta[] = await keysRes.json();
@@ -62,6 +66,11 @@ export default function SettingsPage() {
           mapped[item.provider] = item;
         }
         setKeys(mapped);
+      } else {
+        failed.push(`API keys (${keysRes.status})`);
+      }
+      if (failed.length > 0) {
+        setError(`Failed to load ${failed.join(" and ")}. Please retry.`);
       }
     } catch {
       setError("Failed to load account settings");
@@ -76,46 +85,73 @@ export default function SettingsPage() {
   const dualFamilyReady = activeProviders >= 2;
 
   async function saveKey(provider: Provider) {
+    if (pendingProviders[provider]) return;
+    const submittedValue = draftKeys[provider];
     setNotice(null);
     setError(null);
-    const res = await fetch(`/api/v1/api-keys/${provider}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ api_key: draftKeys[provider], is_active: true }),
-    });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      setError(body.message || `Failed to save ${provider} key`);
-      return;
+    setPendingProviders((prev) => ({ ...prev, [provider]: true }));
+    try {
+      const res = await fetch(`/api/v1/api-keys/${provider}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ api_key: submittedValue, is_active: true }),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        setError(body.message || `Failed to save ${provider} key`);
+        return;
+      }
+      setDraftKeys((prev) =>
+        prev[provider] === submittedValue ? { ...prev, [provider]: "" } : prev,
+      );
+      setNotice(`${provider} key encrypted and stored (write-only).`);
+      await loadData();
+    } catch {
+      setError(`Network error while saving ${provider} key`);
+    } finally {
+      setPendingProviders((prev) => ({ ...prev, [provider]: false }));
     }
-    setDraftKeys((prev) => ({ ...prev, [provider]: "" }));
-    setNotice(`${provider} key encrypted and stored (write-only).`);
-    await loadData();
   }
 
   async function verifyKey(provider: Provider) {
+    if (pendingProviders[provider]) return;
     setNotice(null);
     setError(null);
-    const res = await fetch(`/api/v1/api-keys/${provider}/verify`, { method: "POST" });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      setError(body.message || `Verification failed for ${provider}`);
-      return;
+    setPendingProviders((prev) => ({ ...prev, [provider]: true }));
+    try {
+      const res = await fetch(`/api/v1/api-keys/${provider}/verify`, { method: "POST" });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        setError(body.message || `Verification failed for ${provider}`);
+        return;
+      }
+      await loadData();
+      setNotice(`Verification completed for ${provider}.`);
+    } catch {
+      setError(`Network error while verifying ${provider} key`);
+    } finally {
+      setPendingProviders((prev) => ({ ...prev, [provider]: false }));
     }
-    await loadData();
-    setNotice(`Verification completed for ${provider}.`);
   }
 
   async function deleteKey(provider: Provider) {
+    if (pendingProviders[provider]) return;
     setNotice(null);
     setError(null);
-    const res = await fetch(`/api/v1/api-keys/${provider}`, { method: "DELETE" });
-    if (!res.ok) {
-      setError(`Failed to delete ${provider} key`);
-      return;
+    setPendingProviders((prev) => ({ ...prev, [provider]: true }));
+    try {
+      const res = await fetch(`/api/v1/api-keys/${provider}`, { method: "DELETE" });
+      if (!res.ok) {
+        setError(`Failed to delete ${provider} key`);
+        return;
+      }
+      await loadData();
+      setNotice(`Deleted ${provider} key from vault.`);
+    } catch {
+      setError(`Network error while deleting ${provider} key`);
+    } finally {
+      setPendingProviders((prev) => ({ ...prev, [provider]: false }));
     }
-    await loadData();
-    setNotice(`Deleted ${provider} key from vault.`);
   }
 
   return (

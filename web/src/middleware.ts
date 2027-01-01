@@ -1,3 +1,4 @@
+import { NextResponse, type NextFetchEvent, type NextRequest } from "next/server";
 import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
 
 const isPublicRoute = createRouteMatcher([
@@ -6,11 +7,18 @@ const isPublicRoute = createRouteMatcher([
   "/api/healthz",
 ]);
 
-export default clerkMiddleware(async (auth, request) => {
+const protectedClerkMiddleware = clerkMiddleware(async (auth, request) => {
   if (!isPublicRoute(request)) {
     await auth.protect();
   }
 });
+
+export default function middleware(request: NextRequest, event: NextFetchEvent) {
+  if (process.env.NEXT_PUBLIC_AUTH_MODE === "single_tenant") {
+    return NextResponse.next();
+  }
+  return protectedClerkMiddleware(request, event);
+}
 
 export const config = {
   matcher: [

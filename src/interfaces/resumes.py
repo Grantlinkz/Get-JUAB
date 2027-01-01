@@ -14,7 +14,6 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.core.auth import AuthenticatedTenant, get_current_tenant
-
 from src.core.config import Settings, get_settings
 from src.core.db import AppliedLedgerRow, JobRow, ResumeProfileRow
 from src.core.llm_router import LiteLLMRouter
@@ -163,14 +162,20 @@ async def _read_upload_bounded(file: UploadFile) -> bytes:
 
 
 @router.get("", response_model=ResumesListResponse)
-async def list_resumes(request: Request) -> ResumesListResponse:
-    """List all non-archived resume profiles (max 5)."""
+async def list_resumes(
+    request: Request,
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
+) -> ResumesListResponse:
+    """List all non-archived resume profiles for the authenticated tenant (max 5)."""
     sf = _get_session_factory(request)
     facts_path: Path | None = getattr(request.app.state, "candidate_facts_path", None)
     async with sf() as session:
         stmt = (
             select(ResumeProfileRow)
-            .where(ResumeProfileRow.archived_at.is_(None))
+            .where(
+                ResumeProfileRow.user_id == tenant.user_id,
+                ResumeProfileRow.archived_at.is_(None),
+            )
             .order_by(ResumeProfileRow.created_at.asc())
         )
         rows = list((await session.execute(stmt)).scalars().all())
@@ -216,6 +221,7 @@ async def create_resume(
     name: Annotated[str, Form(..., min_length=1, max_length=120)],
     keywords: Annotated[str, Form()] = "",
     auto_generate_keywords: Annotated[bool, Form()] = True,
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
 ) -> ResumeProfileDetail:
     """Upload a new resume profile (`.pdf`/`.docx`/`.txt`/`.json`, <= 5 MB; max 5 active)."""
     sf = _get_session_factory(request)
@@ -249,7 +255,10 @@ async def create_resume(
                 await session.execute(
                     select(func.count())
                     .select_from(ResumeProfileRow)
-                    .where(ResumeProfileRow.archived_at.is_(None))
+                    .where(
+                        ResumeProfileRow.user_id == tenant.user_id,
+                        ResumeProfileRow.archived_at.is_(None),
+                    )
                 )
             ).scalar_one()
         )
@@ -294,6 +303,7 @@ async def create_resume(
         now = datetime.now(UTC)
         row = ResumeProfileRow(
             profile_id=profile_id,
+            user_id=tenant.user_id,
             name=normalized_name,
             version=1,
             keywords=parsed.keywords,
@@ -320,6 +330,7 @@ async def replace_resume(
     name: Annotated[str | None, Form()] = None,
     keywords: Annotated[str | None, Form()] = None,
     auto_generate_keywords: Annotated[bool, Form()] = True,
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
 ) -> ResumeProfileDetail:
     """Replace an existing resume profile in-place with a newly uploaded file."""
     sf = _get_session_factory(request)
@@ -343,6 +354,7 @@ async def replace_resume(
                 select(ResumeProfileRow)
                 .where(
                     ResumeProfileRow.profile_id == profile_id,
+                    ResumeProfileRow.user_id == tenant.user_id,
                     ResumeProfileRow.archived_at.is_(None),
                 )
                 .with_for_update()
@@ -411,6 +423,7 @@ async def regenerate_resume_keywords(
     request: Request,
     profile_id: UUID,
     body: KeywordsRegenerateRequest | None = None,
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
 ) -> ResumeProfileSummary:
     """Regenerate or update entailed keywords and re-compute active profile embedding."""
     sf = _get_session_factory(request)
@@ -427,6 +440,7 @@ async def regenerate_resume_keywords(
                 select(ResumeProfileRow)
                 .where(
                     ResumeProfileRow.profile_id == profile_id,
+                    ResumeProfileRow.user_id == tenant.user_id,
                     ResumeProfileRow.archived_at.is_(None),
                 )
                 .with_for_update()
@@ -484,6 +498,7 @@ async def update_resume(
     request: Request,
     profile_id: UUID,
     body: ResumeProfileUpdate,
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
 ) -> ResumeProfileDetail:
     """Update profile metadata, keywords, confirmation state, or edited bullets."""
     sf = _get_session_factory(request)
@@ -499,6 +514,7 @@ async def update_resume(
                 select(ResumeProfileRow)
                 .where(
                     ResumeProfileRow.profile_id == profile_id,
+                    ResumeProfileRow.user_id == tenant.user_id,
                     ResumeProfileRow.archived_at.is_(None),
                 )
                 .with_for_update()
@@ -558,7 +574,11 @@ async def update_resume(
 
 
 @router.delete("/{profile_id}", response_model=DeleteResumeResponse)
-async def delete_resume(request: Request, profile_id: UUID) -> DeleteResumeResponse:
+async def delete_resume(
+    request: Request,
+    profile_id: UUID,
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
+) -> DeleteResumeResponse:
     """Soft-delete (`archived_at`) if referenced by `jobs`/`applied_ledger`; hard-delete otherwise."""
     sf = _get_session_factory(request)
     async with sf() as session, session.begin():
@@ -567,6 +587,7 @@ async def delete_resume(request: Request, profile_id: UUID) -> DeleteResumeRespo
                 select(ResumeProfileRow)
                 .where(
                     ResumeProfileRow.profile_id == profile_id,
+                    ResumeProfileRow.user_id == tenant.user_id,
                     ResumeProfileRow.archived_at.is_(None),
                 )
                 .with_for_update()
