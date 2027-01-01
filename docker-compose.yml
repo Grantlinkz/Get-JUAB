@@ -3,8 +3,8 @@ services:
     image: pgvector/pgvector:pg16
     container_name: juab-db
     restart: unless-stopped
-    # Stage 1 serverless VPS override (when local-playwright profile is disabled): raise to 1536m
-    mem_limit: 768m
+    # Stage 1 serverless VPS sizing (local-playwright profile disabled by default)
+    mem_limit: 1536m
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-juab}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-juab_dev_password}
@@ -55,8 +55,8 @@ services:
     image: getjuab-juab-core
     container_name: juab-worker
     restart: unless-stopped
-    # Stage 1 serverless VPS override (concurrency=5 inline base64 + WeasyPrint): raise to 1024m
-    mem_limit: 768m
+    # Stage 1 serverless VPS sizing (concurrency=5 inline base64 + WeasyPrint)
+    mem_limit: 1024m
     env_file:
       - .env
     command: ["python", "-m", "src.worker"]
