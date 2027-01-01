@@ -43,7 +43,7 @@ def upgrade() -> None:
                 working_hours, plan, status, onboarding_completed_at
             )
             VALUES (
-                :uid, 'legacy_single_tenant', 'legacy@local.invalid', 'NG', 'Africa/Lagos',
+                CAST(:uid AS uuid), 'legacy_single_tenant', 'legacy@local.invalid', 'NG', 'Africa/Lagos',
                 '09:00-18:00', 'managed', 'active', NOW()
             )
             ON CONFLICT (user_id) DO NOTHING
@@ -57,9 +57,9 @@ def upgrade() -> None:
             sa.Column("user_id", postgresql.UUID(as_uuid=True), nullable=True),
         )
         op.execute(
-            sa.text(f"UPDATE {table} SET user_id = :uid WHERE user_id IS NULL").bindparams(
-                uid=_LEGACY_TENANT_ID
-            )
+            sa.text(
+                f"UPDATE {table} SET user_id = CAST(:uid AS uuid) WHERE user_id IS NULL"
+            ).bindparams(uid=_LEGACY_TENANT_ID)
         )
         op.alter_column(table, "user_id", nullable=False)
         op.create_foreign_key(
@@ -181,6 +181,6 @@ def downgrade() -> None:
 
     op.execute(
         sa.text(
-            "DELETE FROM users WHERE user_id = :uid AND clerk_user_id = 'legacy_single_tenant'"
+            "DELETE FROM users WHERE user_id = CAST(:uid AS uuid) AND clerk_user_id = 'legacy_single_tenant'"
         ).bindparams(uid=_LEGACY_TENANT_ID)
     )
