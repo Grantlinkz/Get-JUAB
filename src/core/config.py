@@ -112,8 +112,16 @@ class Settings(BaseSettings):
 
     # --- Isolated Playwright Runner ---
     PLAYWRIGHT_RPC_URL: str = "http://juab-playwright:8100"
-    PLAYWRIGHT_RPC_TIMEOUT_SECONDS: int = Field(default=60, ge=5, le=300)
+    PLAYWRIGHT_RPC_TIMEOUT_SECONDS: int = Field(default=90, ge=5, le=300)
     PLAYWRIGHT_RPC_SECRET: str = ""
+    PLAYWRIGHT_DAILY_CAP_FLEX_T3: int = Field(default=8, ge=0, le=100)
+    PLAYWRIGHT_DAILY_CAP_FLEX_T12: int = Field(default=15, ge=0, le=100)
+    PLAYWRIGHT_DAILY_CAP_MANAGED: int = Field(default=20, ge=0, le=100)
+    PLAYWRIGHT_SERVERLESS_MONTHLY_CAP_USD: float = Field(default=5.00, gt=0.0, le=50.0)
+    PLAYWRIGHT_SERVERLESS_COST_PER_SECOND_USD: float = Field(default=0.000025, gt=0.0)
+    PLAYWRIGHT_BURST_MAX_SUBMITS: int = Field(default=3, ge=1, le=20)
+    PLAYWRIGHT_BURST_WINDOW_SECONDS: int = Field(default=600, ge=60, le=3600)
+    JUAB_HANDOFF_BASE_URL: str = ""
 
     # --- PII-Free Telegram Summary Bot ---
     TELEGRAM_BOT_TOKEN: str = ""

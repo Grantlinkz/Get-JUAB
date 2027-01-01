@@ -1595,7 +1595,7 @@ components:
           format: uuid
         service:
           type: string
-          enum: [llm_cloud, llm_local, serper, resend, vps_fixed]
+          enum: [llm_cloud, llm_local, serper, resend, vps_fixed, playwright_serverless]
         stage:
           type: string
           minLength: 1
@@ -1779,19 +1779,28 @@ components:
     PlaywrightSubmitRequest:
       type: object
       additionalProperties: false
-      required: [job_id, ats_platform, target_url, pdf_path]
+      required: [job_id, ats_platform, target_url]
       properties:
         job_id:
           type: string
           format: uuid
         ats_platform:
           type: string
-          enum: [greenhouse, lever, ashby, wellfound, indeed, trulyremotework, trulyremote, myjobmag, jobberman]
+          enum: [greenhouse, lever, ashby, workable, wellfound, indeed, trulyremotework, trulyremote, myjobmag, jobberman, generic_form]
         target_url:
           type: string
           format: uri
         pdf_path:
-          type: string
+          type: ["string", "null"]
+        pdf_bytes_b64:
+          type: ["string", "null"]
+          description: Stateless base64-encoded PDF payload for serverless mode (max 10 MB decoded).
+        pdf_sha256:
+          type: ["string", "null"]
+          description: Optional SHA-256 hex digest verified in constant time for pdf_bytes_b64.
+        return_screenshot_inline:
+          type: boolean
+          default: false
         screening_answers:
           type: object
           additionalProperties:
@@ -1819,6 +1828,9 @@ components:
           type: ["string", "null"]
         confirmation_screenshot_path:
           type: ["string", "null"]
+        confirmation_screenshot_b64:
+          type: ["string", "null"]
+          description: Bounded base64-encoded confirmation/CAPTCHA PNG returned inline in serverless mode (max 5 MB).
         confirmation_id:
           type: ["string", "null"]
         redirect_url:

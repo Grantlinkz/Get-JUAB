@@ -36,3 +36,4 @@ class SlidingWindowRateLimiter:
 
 api_key_verify_limiter = SlidingWindowRateLimiter(max_requests=5, window_seconds=60.0)
 billing_checkout_limiter = SlidingWindowRateLimiter(max_requests=10, window_seconds=60.0)
+playwright_submit_burst_limiter = SlidingWindowRateLimiter(max_requests=3, window_seconds=600.0)

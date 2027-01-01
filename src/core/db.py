@@ -786,18 +786,14 @@ class TelegramPendingLeadRow(Base):
     job_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False, unique=True)
     spec_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    next_retry_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
         default=lambda: datetime.now(UTC),
     )
 
-    __table_args__ = (
-        Index("ix_telegram_pending_leads_due", "next_retry_at", "created_at"),
-    )
+    __table_args__ = (Index("ix_telegram_pending_leads_due", "next_retry_at", "created_at"),)
 
 
 class SpendLedgerRow(Base):
@@ -826,7 +822,7 @@ class SpendLedgerRow(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "service IN ('llm_cloud', 'llm_local', 'serper', 'resend', 'vps_fixed')",
+            "service IN ('llm_cloud', 'llm_local', 'serper', 'resend', 'vps_fixed', 'playwright_serverless')",
             name="ck_spend_ledger_service",
         ),
         CheckConstraint(

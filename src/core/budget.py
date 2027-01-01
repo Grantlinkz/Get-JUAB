@@ -17,7 +17,12 @@ from src.core.metrics import LLM_SPEND_USD_TOTAL
 
 logger = get_logger(__name__)
 
-VARIABLE_DAILY_SERVICES: tuple[str, ...] = ("llm_cloud", "serper", "resend")
+VARIABLE_DAILY_SERVICES: tuple[str, ...] = (
+    "llm_cloud",
+    "serper",
+    "resend",
+    "playwright_serverless",
+)
 TAILORING_STAGES: tuple[str, ...] = ("tailor", "tailoring", "nli_gatekeeper", "tailor_retry")
 
 
@@ -27,7 +32,13 @@ class BudgetExceededError(RuntimeError):
     def __init__(
         self,
         *,
-        scope: Literal["daily_hard", "monthly_hard", "per_app", "tier_b_soft"],
+        scope: Literal[
+            "daily_hard",
+            "monthly_hard",
+            "per_app",
+            "tier_b_soft",
+            "playwright_serverless_monthly",
+        ],
         spent_usd: float,
         limit_usd: float,
         message: str | None = None,
@@ -185,7 +196,9 @@ class BudgetGovernor:
         model_or_provider: str,
         job_id: UUID | None = None,
         now: datetime | None = None,
-        service: Literal["llm_cloud", "llm_local", "serper", "resend", "vps_fixed"] = "llm_cloud",
+        service: Literal[
+            "llm_cloud", "llm_local", "serper", "resend", "vps_fixed", "playwright_serverless"
+        ] = "llm_cloud",
         check_tier_b_throttle: bool = False,
     ) -> UUID | None:
         """Atomically check caps and persist a `reserved` spend row in an independent tx."""
@@ -234,7 +247,9 @@ class BudgetGovernor:
         actual_cost_usd: float | None = None,
         job_id: UUID | None = None,
         route: str = "cloud",
-        service: Literal["llm_cloud", "llm_local", "serper", "resend", "vps_fixed"] = "llm_cloud",
+        service: Literal[
+            "llm_cloud", "llm_local", "serper", "resend", "vps_fixed", "playwright_serverless"
+        ] = "llm_cloud",
     ) -> None:
         """Settle, flag for reconciliation, or release a budget reservation independently."""
         ledger_session = self._new_ledger_session(session)
@@ -311,11 +326,71 @@ class BudgetGovernor:
             )
         return spent
 
+    async def get_playwright_serverless_monthly_spend(
+        self,
+        session: AsyncSession,
+        *,
+        now: datetime | None = None,
+    ) -> float:
+        """Return total monthly `playwright_serverless` spend from `spend_ledger`."""
+        month_start = _utc_month_start(now or datetime.now(UTC))
+        stmt = select(func.coalesce(func.sum(SpendLedgerRow.cost_usd), 0.0)).where(
+            SpendLedgerRow.recorded_at >= month_start,
+            SpendLedgerRow.service == "playwright_serverless",
+            SpendLedgerRow.status != "released",
+        )
+        result = await session.execute(stmt)
+        return float(result.scalar_one() or 0.0)
+
+    async def check_playwright_serverless_allowed(
+        self,
+        session: AsyncSession,
+        *,
+        estimated_cost_usd: float = 0.0,
+        now: datetime | None = None,
+    ) -> float:
+        """Alert at 80% and hard-throttle at 100% of `PLAYWRIGHT_SERVERLESS_MONTHLY_CAP_USD`."""
+        current = now or datetime.now(UTC)
+        pw_monthly = await self.get_playwright_serverless_monthly_spend(session, now=current)
+        cap = self._settings.PLAYWRIGHT_SERVERLESS_MONTHLY_CAP_USD
+        projected = pw_monthly + max(0.0, float(estimated_cost_usd))
+        if pw_monthly >= (0.8 * cap) and projected <= cap:
+            logger.warning(
+                "playwright_serverless_budget_warning",
+                spent_usd=round(pw_monthly, 4),
+                limit_usd=cap,
+                threshold_pct=80,
+                stage="budget_governor",
+            )
+        if pw_monthly >= cap or projected > cap:
+            raise BudgetExceededError(
+                scope="playwright_serverless_monthly",
+                spent_usd=pw_monthly,
+                limit_usd=cap,
+                message=(
+                    f"Playwright serverless monthly cap exceeded: ${pw_monthly:.4f} / ${cap:.4f}"
+                ),
+            )
+        status = await self.get_status(session, now=current)
+        if (
+            status.monthly_hard_exceeded
+            or (status.monthly_total_spend_usd + max(0.0, float(estimated_cost_usd)))
+            > self._settings.BUDGET_MONTHLY_CAP_USD
+        ):
+            raise BudgetExceededError(
+                scope="monthly_hard",
+                spent_usd=status.monthly_total_spend_usd,
+                limit_usd=self._settings.BUDGET_MONTHLY_CAP_USD,
+            )
+        return pw_monthly
+
     async def record_spend(
         self,
         session: AsyncSession,
         *,
-        service: Literal["llm_cloud", "llm_local", "serper", "resend", "vps_fixed"],
+        service: Literal[
+            "llm_cloud", "llm_local", "serper", "resend", "vps_fixed", "playwright_serverless"
+        ],
         stage: str,
         model_or_provider: str,
         cost_usd: float,

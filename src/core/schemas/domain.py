@@ -154,7 +154,9 @@ class SpendLedgerEntry(StrictModel):
 
     spend_id: UUID
     job_id: UUID | None = None
-    service: Literal["llm_cloud", "llm_local", "serper", "resend", "vps_fixed"]
+    service: Literal[
+        "llm_cloud", "llm_local", "serper", "resend", "vps_fixed", "playwright_serverless"
+    ]
     stage: str = Field(min_length=1)
     model_or_provider: str = Field(min_length=1)
     cost_usd: float = Field(ge=0.0, allow_inf_nan=False)

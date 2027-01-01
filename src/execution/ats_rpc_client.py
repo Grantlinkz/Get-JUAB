@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import hmac
 import json
+import os
 import re
 import time
 from collections.abc import Callable, Collection, Mapping
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -18,6 +22,7 @@ from pydantic import AnyHttpUrl, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from src.core.budget import BudgetExceededError, BudgetGovernor
 from src.core.config import Settings, get_settings
 from src.core.db import BounceSuppressionRow, JobRow
 from src.core.logging import get_logger
@@ -35,6 +40,25 @@ from src.queue.state_machine import retry_or_fail_job, transition_job_state
 logger = get_logger(__name__)
 
 _EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_MAX_INLINE_SCREENSHOT_BYTES = 5 * 1024 * 1024
+_COLD_START_HTTP_STATUSES: frozenset[int] = frozenset({502, 503})
+_COLD_START_LATENCY_THRESHOLD_MS = 3000.0
+
+
+def playwright_daily_cap_for_plan(plan: str, settings: Settings | None = None) -> int:
+    """Return the v1.2+ daily Playwright submission cap for a billing plan/tier."""
+    cfg = settings or get_settings()
+    normalized = plan.strip().lower()
+    if normalized == "free":
+        return 0
+    if normalized in {"flexible_t3", "tier3", "flex_t3"}:
+        return cfg.PLAYWRIGHT_DAILY_CAP_FLEX_T3
+    if normalized in {"flexible_t1", "flexible_t2", "flexible", "flex_t12"}:
+        return cfg.PLAYWRIGHT_DAILY_CAP_FLEX_T12
+    if normalized == "managed":
+        return cfg.PLAYWRIGHT_DAILY_CAP_MANAGED
+    return cfg.HITL_MAX_DAILY_INTERRUPTS
+
 
 AtsPlatform = Literal[
     "greenhouse",
@@ -175,6 +199,7 @@ class PlaywrightSubmitRpcResponse(StrictModel):
     missing_question: str | None = None
     handoff_url: str | None = None
     confirmation_screenshot_path: str | None = None
+    confirmation_screenshot_b64: str | None = None
     confirmation_id: str | None = None
     redirect_url: str | None = None
 
@@ -221,10 +246,21 @@ class AtsRpcClient:
         self._circuit_breaker = circuit_breaker
         self._url_validator = url_validator or _validate_crawler_url
 
-    async def _post_json(self, path: str, payload: dict[str, Any]) -> httpx.Response:
+    async def _post_json(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        job_id: UUID | None = None,
+        trace_id: str | None = None,
+    ) -> httpx.Response:
         url = f"{self._base_url}{path}"
         body_bytes = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
         headers: dict[str, str] = {"Content-Type": "application/json"}
+        if trace_id:
+            headers["X-Juab-Trace-Id"] = trace_id
+        if job_id is not None:
+            headers["X-Juab-Job-Id"] = str(job_id)
         if self._rpc_secret:
             ts = str(int(time.time()))
             signed_msg = f"{ts}.{path}.".encode() + body_bytes
@@ -242,6 +278,68 @@ class AtsRpcClient:
         async with httpx.AsyncClient(timeout=self._timeout) as local:
             return await local.post(url, content=body_bytes, headers=headers)
 
+    async def _post_readonly_with_retry(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        job_id: UUID | None = None,
+        trace_id: str | None = None,
+        retry_backoff_seconds: float = 0.5,
+    ) -> tuple[httpx.Response, bool, float]:
+        """POST to a read-only RPC endpoint with 1 cold-start retry on HTTP 502/503."""
+        started = time.monotonic()
+        retried = False
+        resp = await self._post_json(path, payload, job_id=job_id, trace_id=trace_id)
+        if resp.status_code in _COLD_START_HTTP_STATUSES:
+            retried = True
+            logger.info(
+                "playwright_rpc_cold_start_retry",
+                path=path,
+                http_status=resp.status_code,
+                trace_id=trace_id,
+                job_id=str(job_id) if job_id is not None else None,
+                stage="playwright_rpc_readonly",
+            )
+            await asyncio.sleep(retry_backoff_seconds)
+            resp = await self._post_json(path, payload, job_id=job_id, trace_id=trace_id)
+        latency_ms = (time.monotonic() - started) * 1000.0
+        cold_start_suspected = retried or latency_ms >= _COLD_START_LATENCY_THRESHOLD_MS
+        logger.info(
+            "playwright_rpc_readonly_completed",
+            path=path,
+            http_status=resp.status_code,
+            latency_ms=round(latency_ms, 1),
+            cold_start_suspected=cold_start_suspected,
+            trace_id=trace_id,
+            job_id=str(job_id) if job_id is not None else None,
+            stage="playwright_rpc_readonly",
+        )
+        return resp, cold_start_suspected, latency_ms
+
+    @staticmethod
+    def _encode_pdf_inline(pdf_path: str) -> tuple[str, str]:
+        raw = Path(pdf_path).read_bytes()
+        return base64.b64encode(raw).decode("ascii"), hashlib.sha256(raw).hexdigest()
+
+    @staticmethod
+    def _persist_inline_screenshot(job_id: UUID, screenshot_b64: str) -> str | None:
+        try:
+            raw = base64.b64decode(screenshot_b64, validate=True)
+        except (binascii.Error, ValueError):
+            return None
+        if not raw or len(raw) > _MAX_INLINE_SCREENSHOT_BYTES:
+            return None
+        root = Path(os.environ.get("JUAB_ARTIFACTS_DIR", "/app/artifacts")).resolve()
+        target = (root / "confirmations" / f"{job_id}.png").resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            return None
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+        return str(target)
+
     async def render_page(
         self,
         url: str,
@@ -249,6 +347,7 @@ class AtsRpcClient:
         timeout_ms: int = 15000,
         wait_until: str = "networkidle",
         ats_platform: AtsPlatform | None = None,
+        trace_id: str | None = None,
     ) -> PlaywrightRenderRpcResponse:
         """Call `POST /rpc/render` on `juab-playwright`."""
         payload: dict[str, Any] = {
@@ -259,7 +358,11 @@ class AtsRpcClient:
         if ats_platform is not None:
             payload["ats_platform"] = ats_platform
         try:
-            resp = await self._post_json("/rpc/render", payload)
+            resp, _cold_start, _latency = await self._post_readonly_with_retry(
+                "/rpc/render",
+                payload,
+                trace_id=trace_id,
+            )
             resp.raise_for_status()
             return PlaywrightRenderRpcResponse.model_validate(resp.json())
         except (httpx.HTTPError, ValueError) as exc:
@@ -275,12 +378,14 @@ class AtsRpcClient:
         target_url: str,
         *,
         timeout_ms: int = 15000,
+        trace_id: str | None = None,
     ) -> ExtractFormRpcResponse:
         """Call `POST /rpc/extract-form` on `juab-playwright`."""
         try:
-            resp = await self._post_json(
+            resp, _cold_start, _latency = await self._post_readonly_with_retry(
                 "/rpc/extract-form",
                 {"target_url": target_url, "timeout_ms": timeout_ms},
+                trace_id=trace_id,
             )
             resp.raise_for_status()
             return ExtractFormRpcResponse.model_validate(resp.json())
@@ -458,6 +563,36 @@ class AtsRpcClient:
                             "Unapproved sensitive screening answers cannot be auto-submitted: "
                             + ", ".join(sorted(unapproved))
                         )
+                if self._settings.PLAYWRIGHT_RPC_MODE == "serverless":
+                    governor = BudgetGovernor(self._settings)
+                    est_cost = 60.0 * self._settings.PLAYWRIGHT_SERVERLESS_COST_PER_SECOND_USD
+                    try:
+                        await governor.check_playwright_serverless_allowed(
+                            session, estimated_cost_usd=est_cost
+                        )
+                    except BudgetExceededError as exc:
+                        logger.warning(
+                            "playwright_serverless_budget_throttled",
+                            job_id=str(job_id),
+                            scope=exc.scope,
+                            spent_usd=round(exc.spent_usd, 4),
+                            limit_usd=exc.limit_usd,
+                            stage="ats_rpc_submit",
+                        )
+                        defer_until = datetime.now(UTC) + timedelta(hours=1)
+                        updated = await transition_job_state(
+                            session,
+                            job_id,
+                            JobState.RETRY,
+                            stage="playwright_serverless_budget_throttled",
+                            next_retry_at=defer_until,
+                            clear_lease=True,
+                        )
+                        return AtsSubmissionOutcome(
+                            job_id=job_id,
+                            rpc_status="BUDGET_THROTTLED",
+                            job_state=JobState(updated.state),
+                        )
                 now = datetime.now(UTC)
                 lease_expires = now + timedelta(seconds=max(60, int(self._timeout) + 30))
                 job.lease_owner = attempt_lease_owner
@@ -471,19 +606,32 @@ class AtsRpcClient:
                     channel="playwright_ats",
                 )
 
-            # 2. Dispatch RPC; route any interruption/timeout/transport error to SUBMIT_UNKNOWN.
+            # 2. Dispatch RPC; NEVER retry /rpc/submit — route any error/timeout to SUBMIT_UNKNOWN.
+            is_serverless = self._settings.PLAYWRIGHT_RPC_MODE == "serverless"
+            submit_payload: dict[str, Any] = {
+                "job_id": str(job_id),
+                "ats_platform": ats_platform,
+                "target_url": target_url,
+                "screening_answers": effective_answers,
+                "auto_submit": auto_submit,
+                "approved_sensitive_fields": approved_list,
+            }
+            if is_serverless:
+                pdf_b64, pdf_sha256 = self._encode_pdf_inline(pdf_path)
+                submit_payload["pdf_bytes_b64"] = pdf_b64
+                submit_payload["pdf_sha256"] = pdf_sha256
+                submit_payload["return_screenshot_inline"] = True
+            else:
+                submit_payload["pdf_path"] = pdf_path
+
+            rpc_started = time.monotonic()
+            trace_id = uuid4().hex
             try:
                 resp = await self._post_json(
                     "/rpc/submit",
-                    {
-                        "job_id": str(job_id),
-                        "ats_platform": ats_platform,
-                        "target_url": target_url,
-                        "pdf_path": pdf_path,
-                        "screening_answers": effective_answers,
-                        "auto_submit": auto_submit,
-                        "approved_sensitive_fields": approved_list,
-                    },
+                    submit_payload,
+                    job_id=job_id,
+                    trace_id=trace_id,
                 )
                 resp.raise_for_status()
                 rpc_result = PlaywrightSubmitRpcResponse.model_validate(resp.json())
@@ -503,9 +651,29 @@ class AtsRpcClient:
                 )
                 raise
 
+            rpc_elapsed_s = max(0.0, time.monotonic() - rpc_started)
+            screenshot_path_out = rpc_result.confirmation_screenshot_path
+            if is_serverless and rpc_result.confirmation_screenshot_b64:
+                persisted = self._persist_inline_screenshot(
+                    job_id, rpc_result.confirmation_screenshot_b64
+                )
+                if persisted is not None:
+                    screenshot_path_out = persisted
+
             # 3. Map RPC status -> JobState in PostgreSQL.
             ledger_written = False
             async with session_factory() as session, session.begin():
+                if is_serverless:
+                    await BudgetGovernor(self._settings).record_spend(
+                        session,
+                        service="playwright_serverless",
+                        stage="playwright_submit",
+                        model_or_provider="playwright_serverless",
+                        cost_usd=rpc_elapsed_s
+                        * self._settings.PLAYWRIGHT_SERVERLESS_COST_PER_SECOND_USD,
+                        job_id=job_id,
+                        route="serverless",
+                    )
                 job = (
                     await session.execute(
                         select(JobRow).where(JobRow.job_id == job_id).with_for_update()
@@ -528,7 +696,7 @@ class AtsRpcClient:
                         handoff_url=rpc_result.handoff_url,
                         missing_question=rpc_result.missing_question,
                         confirmation_id=rpc_result.confirmation_id,
-                        confirmation_screenshot_path=rpc_result.confirmation_screenshot_path,
+                        confirmation_screenshot_path=screenshot_path_out,
                         ledger_written=False,
                     )
 
@@ -755,7 +923,7 @@ class AtsRpcClient:
             handoff_url=rpc_result.handoff_url,
             missing_question=rpc_result.missing_question,
             confirmation_id=rpc_result.confirmation_id,
-            confirmation_screenshot_path=rpc_result.confirmation_screenshot_path,
+            confirmation_screenshot_path=screenshot_path_out,
             redirect_url=rpc_result.redirect_url,
             ledger_written=ledger_written,
         )
