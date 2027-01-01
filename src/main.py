@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from src.core.config import Settings, get_settings
+from src.core.config import Settings, get_settings, validate_startup_config
 from src.core.db import (
     check_postgres_health,
     check_schema_revision_health,
@@ -30,8 +30,12 @@ from src.core.db import (
 from src.core.logging import bind_log_context, configure_logging, get_logger
 from src.core.metrics import refresh_jobs_state_metrics
 from src.core.schemas.operational import ErrorResponse, HealthResponse, ReadyResponse
+from src.interfaces.api_keys import router as api_keys_router
+from src.interfaces.billing import router as billing_router
+from src.interfaces.clerk_webhook import router as clerk_webhook_router
 from src.interfaces.ingest import router as ingest_router
 from src.interfaces.leads import router as leads_router
+from src.interfaces.me import router as me_router
 from src.interfaces.observability import compute_funnel_counts
 from src.interfaces.observability import router as observability_router
 from src.interfaces.resumes import router as resumes_router
@@ -52,6 +56,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        validate_startup_config(cfg)
         engine: AsyncEngine | None = None
         if session_factory is None:
             engine = create_db_engine(cfg)
@@ -252,6 +257,10 @@ def create_app(
             media_type="application/yaml",
         )
 
+    app.include_router(me_router)
+    app.include_router(api_keys_router)
+    app.include_router(billing_router)
+    app.include_router(clerk_webhook_router)
     app.include_router(leads_router)
     app.include_router(resumes_router)
     app.include_router(observability_router)

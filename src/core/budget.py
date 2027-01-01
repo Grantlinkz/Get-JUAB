@@ -77,6 +77,7 @@ class BudgetGovernor:
         session: AsyncSession,
         *,
         now: datetime | None = None,
+        user_id: UUID | None = None,
     ) -> BudgetStatus:
         """Compute daily variable spend and monthly total spend from `spend_ledger`."""
         current = now or datetime.now(UTC)
@@ -102,6 +103,9 @@ class BudgetGovernor:
             SpendLedgerRow.recorded_at >= month_start,
             SpendLedgerRow.status != "released",
         )
+        if user_id is not None:
+            daily_stmt = daily_stmt.where(SpendLedgerRow.user_id == user_id)
+            monthly_stmt = monthly_stmt.where(SpendLedgerRow.user_id == user_id)
 
         daily_res = await session.execute(daily_stmt)
         monthly_res = await session.execute(monthly_stmt)

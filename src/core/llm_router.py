@@ -129,9 +129,28 @@ def _compute_settled_cost_usd(response: Any, model: str) -> float | None:
     return None
 
 
-def _resolve_cloud_api_key(settings: Settings, model: str) -> str | None:
-    """Resolve provider API key from `Settings` so `.env` overrides take effect."""
+class MissingProviderKeyError(RuntimeError):
+    """Raised when a `flexible` BYOK tenant lacks the required vendor API key."""
+
+    def __init__(self, provider: str) -> None:
+        self.provider = provider
+        super().__init__(f"Missing BYOK API key for provider '{provider}'")
+
+
+def _resolve_cloud_api_key(
+    settings: Settings,
+    model: str,
+    *,
+    tenant_keys: dict[str, str] | None = None,
+    plan: str | None = None,
+) -> str | None:
+    """Resolve provider API key with plan-aware BYOK precedence (no silent platform fallback)."""
     family = extract_model_family(model)
+    provider = "gemini" if family in ("gemini", "google") else family
+    if tenant_keys is not None and provider in tenant_keys and tenant_keys[provider].strip():
+        return tenant_keys[provider].strip()
+    if plan == "flexible" and not settings.ALLOW_PLATFORM_KEY_FALLBACK:
+        raise MissingProviderKeyError(provider)
     if family == "openai":
         return settings.OPENAI_API_KEY.strip() or None
     if family == "anthropic":

@@ -78,45 +78,57 @@ def resolve_candidate_geo_profile(
     facts: CandidateFacts | None = None,
     *,
     facts_path: Path | None = None,
+    user_profile: object | None = None,
 ) -> CandidateGeoProfile:
-    """Merge `Settings` and `candidate_facts.json` into a non-PII `CandidateGeoProfile`."""
+    """Merge `Settings`, optional tenant `user_profile`, and `candidate_facts.json` into a `CandidateGeoProfile`."""
     resolved_facts = facts if facts is not None else load_candidate_facts_safe(facts_path)
+
+    country = str(getattr(user_profile, "country", None) or settings.CANDIDATE_COUNTRY)
+    timezone = str(getattr(user_profile, "timezone", None) or settings.CANDIDATE_TIMEZONE)
+    working_hours = str(
+        getattr(user_profile, "working_hours", None) or settings.CANDIDATE_WORKING_HOURS
+    )
+    min_overlap = float(
+        getattr(user_profile, "min_timezone_overlap_hours", None)
+        if getattr(user_profile, "min_timezone_overlap_hours", None) is not None
+        else settings.GEO_MIN_TIMEZONE_OVERLAP_HOURS
+    )
+    user_visa_req = getattr(user_profile, "visa_sponsorship_required", None)
 
     if resolved_facts is not None:
         facts_tz = resolved_facts.low_stakes_autofill.timezone
-        if (
-            settings.CANDIDATE_TIMEZONE not in facts_tz
-            and facts_tz not in settings.CANDIDATE_TIMEZONE
-        ):
+        if timezone not in facts_tz and facts_tz not in timezone:
             logger.warning(
                 "candidate_timezone_config_divergence",
-                configured_timezone=settings.CANDIDATE_TIMEZONE,
-                configured_country=settings.CANDIDATE_COUNTRY,
+                configured_timezone=timezone,
+                configured_country=country,
                 stage="candidate_profile",
             )
         sens = resolved_facts.human_gated_sensitive_fields
         reloc = sens.willingness_to_relocate
         return CandidateGeoProfile(
-            country=settings.CANDIDATE_COUNTRY,
-            timezone=settings.CANDIDATE_TIMEZONE,
-            working_hours=settings.CANDIDATE_WORKING_HOURS,
-            min_overlap_hours=settings.GEO_MIN_TIMEZONE_OVERLAP_HOURS,
+            country=country,
+            timezone=timezone,
+            working_hours=working_hours,
+            min_overlap_hours=min_overlap,
             work_authorization_by_country=dict(sens.work_authorization_by_country),
-            visa_sponsorship_required=sens.visa_sponsorship_required,
+            visa_sponsorship_required=(
+                bool(user_visa_req) if user_visa_req is not None else sens.visa_sponsorship_required
+            ),
             preferred_regions=tuple(reloc.preferred_regions),
             remote_preferred=reloc.remote_preferred,
             open_to_relocation_with_sponsorship=reloc.open_to_relocation_with_sponsorship,
         )
 
     return CandidateGeoProfile(
-        country=settings.CANDIDATE_COUNTRY,
-        timezone=settings.CANDIDATE_TIMEZONE,
-        working_hours=settings.CANDIDATE_WORKING_HOURS,
-        min_overlap_hours=settings.GEO_MIN_TIMEZONE_OVERLAP_HOURS,
-        work_authorization_by_country={settings.CANDIDATE_COUNTRY: "local_resident"},
-        visa_sponsorship_required=True,
+        country=country,
+        timezone=timezone,
+        working_hours=working_hours,
+        min_overlap_hours=min_overlap,
+        work_authorization_by_country={country: "local_resident"},
+        visa_sponsorship_required=bool(user_visa_req) if user_visa_req is not None else True,
         preferred_regions=(
-            f"Remote ({settings.CANDIDATE_TIMEZONE} overlap >= {settings.GEO_MIN_TIMEZONE_OVERLAP_HOURS:.1f}h)",
+            f"Remote ({timezone} overlap >= {min_overlap:.1f}h)",
         ),
         remote_preferred=True,
         open_to_relocation_with_sponsorship=True,
