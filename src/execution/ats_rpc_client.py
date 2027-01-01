@@ -25,7 +25,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from src.billing.pricing import BillingPlan, PPPTier, compute_daily_playwright_limit
 from src.core.budget import BudgetExceededError, BudgetGovernor
 from src.core.config import Settings, get_settings
-from src.core.db import BounceSuppressionRow, JobRow, SubscriptionRow
+from src.core.crypto import decrypt_ats_session
+from src.core.db import BounceSuppressionRow, JobRow, SubscriptionRow, UserAtsSessionRow
 from src.core.logging import get_logger
 from src.core.rate_limit import (
     check_playwright_burst_limit_pg,
@@ -98,6 +99,64 @@ async def _resolve_tenant_daily_playwright_limit(
 def _next_utc_midnight(now: datetime) -> datetime:
     utc_now = now.astimezone(UTC)
     return utc_now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+
+
+async def load_encrypted_ats_session_b64(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    platform: str,
+    keyring: dict[int, bytes],
+) -> str | None:
+    """Load, decrypt, and base64-encode an active `UserAtsSessionRow` for inline RPC delivery."""
+    norm_platform = platform.strip().lower()
+    row = (
+        await session.execute(
+            select(UserAtsSessionRow).where(
+                UserAtsSessionRow.user_id == user_id,
+                UserAtsSessionRow.platform == norm_platform,
+                UserAtsSessionRow.status == "active",
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        return None
+    if row.expires_at is not None and row.expires_at <= datetime.now(UTC):
+        row.status = "expired"
+        return None
+    state_dict = decrypt_ats_session(
+        row.ciphertext,
+        row.nonce,
+        row.key_version,
+        user_id=user_id,
+        platform=norm_platform,
+        keyring=keyring,
+    )
+    raw = json.dumps(state_dict, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return base64.b64encode(raw).decode("ascii")
+
+
+async def mark_ats_session_expired(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    platform: str,
+) -> bool:
+    """Mark a tenant's encrypted ATS session row as `expired` after login-wall detection."""
+    norm_platform = platform.strip().lower()
+    row = (
+        await session.execute(
+            select(UserAtsSessionRow).where(
+                UserAtsSessionRow.user_id == user_id,
+                UserAtsSessionRow.platform == norm_platform,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        return False
+    row.status = "expired"
+    row.updated_at = datetime.now(UTC)
+    return True
 
 
 AtsPlatform = Literal[
@@ -387,6 +446,7 @@ class AtsRpcClient:
         timeout_ms: int = 15000,
         wait_until: str = "networkidle",
         ats_platform: AtsPlatform | None = None,
+        storage_state_b64: str | None = None,
         trace_id: str | None = None,
     ) -> PlaywrightRenderRpcResponse:
         """Call `POST /rpc/render` on `juab-playwright`."""
@@ -397,6 +457,8 @@ class AtsRpcClient:
         }
         if ats_platform is not None:
             payload["ats_platform"] = ats_platform
+        if storage_state_b64 is not None:
+            payload["storage_state_b64"] = storage_state_b64
         try:
             resp, _cold_start, _latency = await self._post_readonly_with_retry(
                 "/rpc/render",
@@ -498,6 +560,7 @@ class AtsRpcClient:
         screening_answers: dict[str, str],
         auto_submit: bool = False,
         approved_sensitive_fields: Collection[str] | None = None,
+        storage_state_b64: str | None = None,
         lease_owner: str = "juab-core-ats-rpc",
         max_retries: int = 3,
     ) -> AtsSubmissionOutcome:
@@ -777,6 +840,8 @@ class AtsRpcClient:
                 submit_payload["return_screenshot_inline"] = True
             else:
                 submit_payload["pdf_path"] = pdf_path
+            if storage_state_b64 is not None:
+                submit_payload["storage_state_b64"] = storage_state_b64
 
             rpc_started = time.monotonic()
             trace_id = uuid4().hex

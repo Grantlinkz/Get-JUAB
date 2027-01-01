@@ -133,6 +133,49 @@ class UserRow(Base):
     )
 
 
+class UserAtsSessionRow(Base):
+    """Write-only AES-256-GCM encrypted Playwright `storage_state` per `(user_id, platform)`."""
+
+    __tablename__ = "user_ats_sessions"
+
+    session_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False
+    )
+    platform: Mapped[str] = mapped_column(String(32), nullable=False)
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    key_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="active", server_default=text("'active'")
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "platform", name="uq_user_ats_sessions_user_platform"),
+        CheckConstraint(
+            "platform IN ('wellfound', 'indeed', 'myjobmag', 'jobberman')",
+            name="ck_user_ats_sessions_platform",
+        ),
+        CheckConstraint(
+            "status IN ('active', 'expired')",
+            name="ck_user_ats_sessions_status",
+        ),
+        Index("ix_user_ats_sessions_user_status", "user_id", "status"),
+    )
+
+
 class UserApiKeyRow(Base):
     """Write-only AES-256-GCM encrypted BYOK LLM API key vault (`user_api_keys`)."""
 

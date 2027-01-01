@@ -240,3 +240,49 @@ def decrypt_sensitive_facts(
     if not isinstance(parsed, dict):
         raise CryptoVaultError("Decrypted candidate facts payload must be a JSON object")
     return parsed
+
+
+def encrypt_ats_session(
+    storage_state: dict[str, Any],
+    *,
+    user_id: UUID,
+    platform: str,
+    master_key: bytes,
+    key_version: int = 1,
+) -> tuple[bytes, bytes, int]:
+    """Encrypt Playwright `storage_state` JSON bound to `(user_id, ats_session:<platform>)`."""
+    if len(master_key) != _KEY_SIZE_BYTES:
+        raise CryptoVaultError(f"Master key must be {_KEY_SIZE_BYTES} bytes")
+    norm_platform = platform.strip().lower()
+    if not norm_platform:
+        raise CryptoVaultError("ATS platform must not be empty")
+    nonce = os.urandom(_NONCE_SIZE_BYTES)
+    aad = _build_aad(user_id, f"ats_session:{norm_platform}", key_version)
+    payload = json.dumps(storage_state, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ciphertext = AESGCM(master_key).encrypt(nonce, payload, aad)
+    return ciphertext, nonce, key_version
+
+
+def decrypt_ats_session(
+    ciphertext: bytes,
+    nonce: bytes,
+    key_version: int,
+    *,
+    user_id: UUID,
+    platform: str,
+    keyring: dict[int, bytes],
+) -> dict[str, Any]:
+    """Decrypt Playwright `storage_state` payload verifying integrity and tenant+platform AAD."""
+    master_key = keyring.get(key_version)
+    if master_key is None:
+        raise CryptoVaultError(f"Master key version {key_version} not found in keyring")
+    norm_platform = platform.strip().lower()
+    aad = _build_aad(user_id, f"ats_session:{norm_platform}", key_version)
+    try:
+        raw = AESGCM(master_key).decrypt(nonce, ciphertext, aad)
+    except InvalidTag as exc:
+        raise CryptoVaultError("ATS session decryption failed") from exc
+    parsed = json.loads(raw.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise CryptoVaultError("Decrypted ATS session payload must be a JSON object")
+    return parsed

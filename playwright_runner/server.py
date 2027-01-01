@@ -151,6 +151,7 @@ _REDACTED_KEYS: frozenset[str] = frozenset(
         "phone",
         "pdf_bytes_b64",
         "confirmation_screenshot_b64",
+        "storage_state_b64",
         "screening_answers",
     }
 )
@@ -235,6 +236,7 @@ class RenderRequest(StrictRpcModel):
     timeout_ms: int = Field(default=15000, ge=1000, le=60000)
     wait_until: Literal["domcontentloaded", "networkidle"] = "networkidle"
     ats_platform: AtsPlatform | None = None
+    storage_state_b64: str | None = None
 
 
 class RenderResponse(StrictRpcModel):
@@ -248,7 +250,39 @@ class RenderResponse(StrictRpcModel):
 
 _MAX_PDF_BYTES = 10 * 1024 * 1024
 _MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024
+_MAX_STORAGE_STATE_BYTES = 1 * 1024 * 1024
 _CORRELATION_ID_RE = re.compile(r"^[A-Za-z0-9\-_.:]{1,128}$")
+
+
+def _decode_inline_storage_state(storage_state_b64: str) -> bytes:
+    """Decode base64 Playwright `storage_state` JSON, enforcing size cap and object shape."""
+    try:
+        raw = base64.b64decode(storage_state_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Invalid base64 storage_state payload") from exc
+    if not raw:
+        raise ValueError("Empty storage_state payload")
+    if len(raw) > _MAX_STORAGE_STATE_BYTES:
+        raise ValueError("storage_state payload exceeds maximum allowed size")
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("Invalid JSON storage_state payload") from exc
+    if not isinstance(parsed, dict) or not parsed:
+        raise ValueError("storage_state payload must be a non-empty JSON object")
+    return raw
+
+
+def _write_ephemeral_session_file(raw_json: bytes) -> tuple[tempfile.TemporaryDirectory[str], Path]:
+    """Write decrypted `storage_state` JSON to a `0600` temp file in an ephemeral directory."""
+    tmp_dir = tempfile.TemporaryDirectory(prefix="juab_session_")
+    session_path = Path(tmp_dir.name) / "state.json"
+    fd = os.open(str(session_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, raw_json)
+    finally:
+        os.close(fd)
+    return tmp_dir, session_path
 
 
 def _extract_correlation_fields(request: Request) -> dict[str, str]:
@@ -304,6 +338,7 @@ class SubmitRequest(StrictRpcModel):
     pdf_path: str | None = Field(default=None, min_length=1)
     pdf_bytes_b64: str | None = None
     pdf_sha256: str | None = None
+    storage_state_b64: str | None = None
     return_screenshot_inline: bool = False
     screening_answers: dict[str, str] = Field(default_factory=dict)
     auto_submit: bool = False
@@ -661,11 +696,26 @@ def create_playwright_app(
             return RenderResponse(status="SSRF_BLOCKED")
 
         storage_state_path: Path | None = None
+        session_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
         if payload.ats_platform in _AUTH_PLATFORMS:
-            storage_state_path = resolve_session_state_path(
-                payload.ats_platform,
-                sessions_dir=app.state.sessions_dir,
-            )
+            if payload.storage_state_b64 is not None:
+                try:
+                    raw_state = _decode_inline_storage_state(payload.storage_state_b64)
+                    session_tmp_dir, storage_state_path = _write_ephemeral_session_file(raw_state)
+                except ValueError as exc:
+                    _log_event(
+                        logging.WARNING,
+                        "render_session_state_rejected",
+                        ats_platform=payload.ats_platform,
+                        reason=_classify_artifact_rejection(exc),
+                        **corr,
+                    )
+                    return RenderResponse(status="BOT_BLOCKED")
+            else:
+                storage_state_path = resolve_session_state_path(
+                    payload.ats_platform,
+                    sessions_dir=app.state.sessions_dir,
+                )
             if storage_state_path is None:
                 _log_event(
                     logging.WARNING,
@@ -763,6 +813,8 @@ def create_playwright_app(
                 return RenderResponse(status="FAILED")
             finally:
                 await _close_browser_resources(context, browser, pw, stage="rpc_render")
+                if session_tmp_dir is not None:
+                    session_tmp_dir.cleanup()
 
     @app.post("/rpc/extract-form", response_model=ExtractFormResponse)
     async def rpc_extract_form(
@@ -908,11 +960,31 @@ def create_playwright_app(
             return SubmitResponse(status="FAILED")
 
         storage_state_path: Path | None = None
+        session_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
         if payload.ats_platform in _AUTH_PLATFORMS:
-            storage_state_path = resolve_session_state_path(
-                payload.ats_platform,
-                sessions_dir=app.state.sessions_dir,
-            )
+            if payload.storage_state_b64 is not None:
+                try:
+                    raw_state = _decode_inline_storage_state(payload.storage_state_b64)
+                    session_tmp_dir, storage_state_path = _write_ephemeral_session_file(raw_state)
+                except ValueError as exc:
+                    _log_event(
+                        logging.WARNING,
+                        "submit_session_state_rejected",
+                        ats_platform=payload.ats_platform,
+                        reason=_classify_artifact_rejection(exc),
+                        **corr,
+                    )
+                    if tmp_dir is not None:
+                        tmp_dir.cleanup()
+                    return SubmitResponse(
+                        status="CAPTCHA_PAUSED",
+                        handoff_url=_build_handoff_url(payload.job_id),
+                    )
+            else:
+                storage_state_path = resolve_session_state_path(
+                    payload.ats_platform,
+                    sessions_dir=app.state.sessions_dir,
+                )
             if storage_state_path is None:
                 _log_event(
                     logging.WARNING,
@@ -1017,6 +1089,8 @@ def create_playwright_app(
                 return SubmitResponse(status="FAILED")
             finally:
                 await _close_browser_resources(context, browser, pw, stage="rpc_submit")
+                if session_tmp_dir is not None:
+                    session_tmp_dir.cleanup()
                 if tmp_dir is not None:
                     tmp_dir.cleanup()
 
