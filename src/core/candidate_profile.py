@@ -88,9 +88,10 @@ def resolve_candidate_geo_profile(
     working_hours = str(
         getattr(user_profile, "working_hours", None) or settings.CANDIDATE_WORKING_HOURS
     )
-    min_overlap = float(
-        getattr(user_profile, "min_timezone_overlap_hours", None)
-        if getattr(user_profile, "min_timezone_overlap_hours", None) is not None
+    raw_min_overlap = getattr(user_profile, "min_timezone_overlap_hours", None)
+    min_overlap = (
+        float(raw_min_overlap)
+        if raw_min_overlap is not None
         else settings.GEO_MIN_TIMEZONE_OVERLAP_HOURS
     )
     user_visa_req = getattr(user_profile, "visa_sponsorship_required", None)
