@@ -140,6 +140,55 @@ _EXPIRED_MARKERS: tuple[str, ...] = (
 )
 
 
+_REDACTED_KEYS: frozenset[str] = frozenset(
+    {
+        "secret",
+        "token",
+        "signature",
+        "authorization",
+        "cookie",
+        "email",
+        "phone",
+        "pdf_bytes_b64",
+        "confirmation_screenshot_b64",
+        "screening_answers",
+    }
+)
+_ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:\\[^\s'\"]+|/(?:app|tmp|var|home|etc|usr|opt)/[^\s'\"]+)")
+
+
+def _redact_log_value(key: str, value: Any) -> Any:
+    """Redact sensitive keys and strip absolute filesystem paths from log values."""
+    key_l = key.lower()
+    if key_l in _REDACTED_KEYS or any(
+        tok in key_l for tok in ("secret", "token", "signature", "authorization", "cookie")
+    ):
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        return {str(k): _redact_log_value(str(k), v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_log_value(key, item) for item in value]
+    if isinstance(value, str):
+        return _ABS_PATH_RE.sub("[PATH_REDACTED]", value)
+    return value
+
+
+def _classify_artifact_rejection(exc: ValueError) -> str:
+    """Map artifact `ValueError` messages to fixed PII/path-free reason codes."""
+    msg = str(exc).lower()
+    if "base64" in msg:
+        return "invalid_base64"
+    if "empty" in msg:
+        return "empty_pdf"
+    if "size" in msg or "exceeds" in msg:
+        return "pdf_too_large"
+    if "checksum" in msg or "sha-256" in msg or "sha256" in msg:
+        return "sha256_mismatch"
+    if "escapes" in msg or "traversal" in msg:
+        return "path_traversal"
+    return "invalid_artifact"
+
+
 def _configure_json_logging() -> logging.Logger:
     logger = logging.getLogger("juab_playwright")
     if not logger.handlers:
@@ -151,11 +200,12 @@ def _configure_json_logging() -> logging.Logger:
                     "timestamp": datetime.now(UTC).isoformat(),
                     "level": record.levelname,
                     "logger": record.name,
-                    "message": record.getMessage(),
+                    "message": _ABS_PATH_RE.sub("[PATH_REDACTED]", record.getMessage()),
                 }
                 extra = getattr(record, "extra_fields", None)
                 if isinstance(extra, dict):
-                    payload.update(extra)
+                    for k, v in extra.items():
+                        payload[str(k)] = _redact_log_value(str(k), v)
                 return json.dumps(payload, default=str)
 
         handler.setFormatter(_JsonFormatter())
@@ -553,6 +603,12 @@ def create_playwright_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> Any:
+        mode = os.environ.get("PLAYWRIGHT_RPC_MODE", "local").strip().lower()
+        handoff_base = os.environ.get("JUAB_HANDOFF_BASE_URL", "").strip()
+        if mode == "serverless" and not handoff_base:
+            raise RuntimeError(
+                "JUAB_HANDOFF_BASE_URL must be set when PLAYWRIGHT_RPC_MODE='serverless'"
+            )
         app.state.browser_semaphore = asyncio.Semaphore(1)
         app.state.browser_context_factory = browser_context_factory
         app.state.dns_resolver = dns_resolver
@@ -844,7 +900,7 @@ def create_playwright_app(
             _log_event(
                 logging.WARNING,
                 "submit_artifact_rejected",
-                reason=str(exc),
+                reason=_classify_artifact_rejection(exc),
                 **corr,
             )
             if tmp_dir is not None:
