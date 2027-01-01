@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -42,7 +43,12 @@ logger = get_logger(__name__)
 router = APIRouter(prefix="/v1/resumes", tags=["resumes"])
 
 MAX_ACTIVE_RESUME_PROFILES = 5
-_RESUME_CAP_LOCK_KEY = 900_105
+
+
+def _tenant_resume_cap_lock_key(user_id: UUID) -> int:
+    """Derive a deterministic signed 64-bit advisory lock key per tenant."""
+    digest = hashlib.sha256(f"resume_cap:{user_id}".encode()).digest()
+    return int.from_bytes(digest[:8], byteorder="big", signed=True)
 
 
 class ResumesListResponse(StrictModel):
@@ -247,7 +253,7 @@ async def create_resume(
         if dialect_name != "sqlite":
             await session.execute(
                 text("SELECT pg_advisory_xact_lock(:key)"),
-                {"key": _RESUME_CAP_LOCK_KEY},
+                {"key": _tenant_resume_cap_lock_key(tenant.user_id)},
             )
 
         active_count = int(

@@ -92,7 +92,7 @@ def _deterministic_match(field: ExtractedFormField, lookup: dict[str, str]) -> s
         if cand in lookup:
             return lookup[cand]
     combined = " ".join(c for c in candidates if c)
-    tokens = set(combined.split("_"))
+    tokens = {tok for cand in candidates if cand for tok in cand.split("_") if tok}
     if "first" in tokens and "name" in tokens:
         return lookup.get("first_name")
     if "last" in tokens and "name" in tokens:

@@ -212,11 +212,14 @@ async def process_resend_webhook_event(
         reason = str(bounce_info.get("message") or event_type)
         bounce_type = str(bounce_info.get("type") or event_type)
 
-        owner_user_id = (
-            outbox.user_id
-            if outbox is not None
-            else (job.user_id if job is not None else LEGACY_TENANT_UUID)
-        )
+        if outbox is not None and outbox.user_id != LEGACY_TENANT_UUID:
+            owner_user_id = outbox.user_id
+        elif job is not None:
+            owner_user_id = job.user_id
+        elif outbox is not None:
+            owner_user_id = outbox.user_id
+        else:
+            owner_user_id = LEGACY_TENANT_UUID
         for recipient in recipients:
             stmt = (
                 pg_insert(BounceSuppressionRow)

@@ -65,12 +65,10 @@ def upgrade() -> None:
         """
         CREATE POLICY rls_user_ats_sessions_tenant_isolation ON user_ats_sessions
         USING (
-            current_setting('app.current_user_id', true) IS NULL
-            OR user_id = current_setting('app.current_user_id', true)::uuid
+            user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
         )
         WITH CHECK (
-            current_setting('app.current_user_id', true) IS NULL
-            OR user_id = current_setting('app.current_user_id', true)::uuid
+            user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
         )
         """
     )

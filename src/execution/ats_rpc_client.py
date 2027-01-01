@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from src.billing.pricing import BillingPlan, PPPTier, compute_daily_playwright_limit
 from src.core.budget import BudgetExceededError, BudgetGovernor
 from src.core.config import Settings, get_settings
-from src.core.crypto import decrypt_ats_session
+from src.core.crypto import build_keyring, decrypt_ats_session
 from src.core.db import BounceSuppressionRow, JobRow, SubscriptionRow, UserAtsSessionRow
 from src.core.logging import get_logger
 from src.core.rate_limit import (
@@ -46,9 +46,22 @@ from src.queue.state_machine import retry_or_fail_job, transition_job_state
 logger = get_logger(__name__)
 
 _EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_AUTH_SESSION_PLATFORMS: frozenset[str] = frozenset(
+    {"wellfound", "indeed", "myjobmag", "jobberman"}
+)
 _MAX_INLINE_SCREENSHOT_BYTES = 5 * 1024 * 1024
 _COLD_START_HTTP_STATUSES: frozenset[int] = frozenset({502, 503})
 _COLD_START_LATENCY_THRESHOLD_MS = 3000.0
+
+
+class _PlaywrightRateLimitExceededError(Exception):
+    """Internal signal raised inside the reservation advisory lock when daily/burst caps trip."""
+
+    def __init__(self, *, reason: str, stage: str, defer_until: datetime) -> None:
+        self.reason = reason
+        self.stage = stage
+        self.defer_until = defer_until
+        super().__init__(reason)
 
 
 def playwright_daily_cap_for_plan(plan: str, settings: Settings | None = None) -> int:
@@ -609,12 +622,12 @@ class AtsRpcClient:
                     job_state=final_state,
                 )
 
-        # 0. In serverless mode, encode & validate PDF BEFORE transitioning to SUBMITTING.
+        # 0. In serverless mode, encode & validate PDF inside the probe-cleanup try block
+        #    and BEFORE transitioning to SUBMITTING.
         is_serverless = self._settings.PLAYWRIGHT_RPC_MODE == "serverless"
         pdf_b64: str | None = None
         pdf_sha256: str | None = None
-        if is_serverless:
-            pdf_b64, pdf_sha256 = self._encode_pdf_inline(pdf_path)
+        effective_storage_state_b64: str | None = storage_state_b64
 
         # 1. Commit SUBMITTING + lease BEFORE external RPC dispatch (crash-recoverability invariant).
         governor = BudgetGovernor(self._settings)
@@ -622,11 +635,15 @@ class AtsRpcClient:
         outcome_recorded = False
         submitting_committed = False
         try:
+            if is_serverless:
+                pdf_b64, pdf_sha256 = self._encode_pdf_inline(pdf_path)
             try:
                 async with session_factory() as session, session.begin():
                     job = (
                         await session.execute(
-                            select(JobRow).where(JobRow.job_id == job_id).with_for_update()
+                            select(JobRow)
+                            .where(JobRow.job_id == job_id)
+                            .with_for_update(key_share=True)
                         )
                     ).scalar_one_or_none()
                     if job is None:
@@ -679,90 +696,65 @@ class AtsRpcClient:
                             )
                     now = datetime.now(UTC)
                     job_user_id: UUID | None = getattr(job, "user_id", None)
-                    if is_serverless and job_user_id is not None:
-                        daily_cap = await _resolve_tenant_daily_playwright_limit(
-                            session, job_user_id, self._settings
-                        )
-                        daily_used = await count_daily_playwright_attempts_pg(
-                            session, user_id=job_user_id, now=now
-                        )
-                        if daily_cap <= 0 or daily_used >= daily_cap:
-                            defer_until = _next_utc_midnight(now)
-                            logger.warning(
-                                "playwright_rate_limited",
-                                job_id=str(job_id),
-                                reason="daily_cap_exceeded",
-                                daily_used=daily_used,
-                                daily_cap=daily_cap,
-                                retry_after=defer_until.isoformat(),
-                                stage="ats_rpc_submit",
-                            )
-                            if job.state == JobState.RETRY.value:
-                                job.next_retry_at = defer_until
-                                job.lease_owner = None
-                                job.lease_expires_at = None
-                                job.updated_at = now
-                                final_state = JobState.RETRY
-                            else:
-                                updated = await transition_job_state(
-                                    session,
-                                    job_id,
-                                    JobState.RETRY,
-                                    stage="playwright_daily_cap_deferred",
-                                    next_retry_at=defer_until,
-                                    clear_lease=True,
-                                )
-                                final_state = JobState(updated.state)
-                            return AtsSubmissionOutcome(
-                                job_id=job_id,
-                                rpc_status="RATE_LIMITED",
-                                job_state=final_state,
+                    if is_serverless:
+                        daily_cap: int | None = None
+                        if job_user_id is not None:
+                            daily_cap = await _resolve_tenant_daily_playwright_limit(
+                                session, job_user_id, self._settings
                             )
 
-                        burst_ok, burst_retry_after = await check_playwright_burst_limit_pg(
-                            session,
-                            user_id=job_user_id,
-                            max_submits=self._settings.PLAYWRIGHT_BURST_MAX_SUBMITS,
-                            window_seconds=self._settings.PLAYWRIGHT_BURST_WINDOW_SECONDS,
-                            now=now,
-                        )
-                        if not burst_ok:
-                            defer_until = burst_retry_after or (
-                                now
-                                + timedelta(seconds=self._settings.PLAYWRIGHT_BURST_WINDOW_SECONDS)
+                        async def _check_playwright_caps(lock_session: AsyncSession) -> None:
+                            if job_user_id is None or daily_cap is None:
+                                return
+                            daily_used = await count_daily_playwright_attempts_pg(
+                                lock_session, user_id=job_user_id, now=now
                             )
-                            logger.warning(
-                                "playwright_rate_limited",
-                                job_id=str(job_id),
-                                reason="burst_cap_exceeded",
+                            if daily_cap <= 0 or daily_used >= daily_cap:
+                                defer_until = _next_utc_midnight(now)
+                                logger.warning(
+                                    "playwright_rate_limited",
+                                    job_id=str(job_id),
+                                    reason="daily_cap_exceeded",
+                                    daily_used=daily_used,
+                                    daily_cap=daily_cap,
+                                    retry_after=defer_until.isoformat(),
+                                    stage="ats_rpc_submit",
+                                )
+                                raise _PlaywrightRateLimitExceededError(
+                                    reason="daily_cap_exceeded",
+                                    stage="playwright_daily_cap_deferred",
+                                    defer_until=defer_until,
+                                )
+
+                            burst_ok, burst_retry_after = await check_playwright_burst_limit_pg(
+                                lock_session,
+                                user_id=job_user_id,
                                 max_submits=self._settings.PLAYWRIGHT_BURST_MAX_SUBMITS,
                                 window_seconds=self._settings.PLAYWRIGHT_BURST_WINDOW_SECONDS,
-                                retry_after=defer_until.isoformat(),
-                                stage="ats_rpc_submit",
+                                now=now,
                             )
-                            if job.state == JobState.RETRY.value:
-                                job.next_retry_at = defer_until
-                                job.lease_owner = None
-                                job.lease_expires_at = None
-                                job.updated_at = now
-                                final_state = JobState.RETRY
-                            else:
-                                updated = await transition_job_state(
-                                    session,
-                                    job_id,
-                                    JobState.RETRY,
-                                    stage="playwright_burst_cap_deferred",
-                                    next_retry_at=defer_until,
-                                    clear_lease=True,
+                            if not burst_ok:
+                                defer_until = burst_retry_after or (
+                                    now
+                                    + timedelta(
+                                        seconds=self._settings.PLAYWRIGHT_BURST_WINDOW_SECONDS
+                                    )
                                 )
-                                final_state = JobState(updated.state)
-                            return AtsSubmissionOutcome(
-                                job_id=job_id,
-                                rpc_status="RATE_LIMITED",
-                                job_state=final_state,
-                            )
+                                logger.warning(
+                                    "playwright_rate_limited",
+                                    job_id=str(job_id),
+                                    reason="burst_cap_exceeded",
+                                    max_submits=self._settings.PLAYWRIGHT_BURST_MAX_SUBMITS,
+                                    window_seconds=self._settings.PLAYWRIGHT_BURST_WINDOW_SECONDS,
+                                    retry_after=defer_until.isoformat(),
+                                    stage="ats_rpc_submit",
+                                )
+                                raise _PlaywrightRateLimitExceededError(
+                                    reason="burst_cap_exceeded",
+                                    stage="playwright_burst_cap_deferred",
+                                    defer_until=defer_until,
+                                )
 
-                    if is_serverless:
                         est_cost = 60.0 * self._settings.PLAYWRIGHT_SERVERLESS_COST_PER_SECOND_USD
                         try:
                             reserved_spend_id = await governor.reserve_playwright_serverless(
@@ -771,6 +763,29 @@ class AtsRpcClient:
                                 job_id=job_id,
                                 user_id=job_user_id,
                                 now=now,
+                                pre_reserve_check=_check_playwright_caps,
+                            )
+                        except _PlaywrightRateLimitExceededError as exc:
+                            if job.state == JobState.RETRY.value:
+                                job.next_retry_at = exc.defer_until
+                                job.lease_owner = None
+                                job.lease_expires_at = None
+                                job.updated_at = now
+                                final_state = JobState.RETRY
+                            else:
+                                updated = await transition_job_state(
+                                    session,
+                                    job_id,
+                                    JobState.RETRY,
+                                    stage=exc.stage,
+                                    next_retry_at=exc.defer_until,
+                                    clear_lease=True,
+                                )
+                                final_state = JobState(updated.state)
+                            return AtsSubmissionOutcome(
+                                job_id=job_id,
+                                rpc_status="RATE_LIMITED",
+                                job_state=final_state,
                             )
                         except BudgetExceededError as exc:
                             logger.warning(
@@ -803,6 +818,23 @@ class AtsRpcClient:
                                 rpc_status="BUDGET_THROTTLED",
                                 job_state=final_state,
                             )
+                    if (
+                        effective_storage_state_b64 is None
+                        and job_user_id is not None
+                        and ats_platform in _AUTH_SESSION_PLATFORMS
+                        and self._settings.BYOK_MASTER_KEY.strip()
+                    ):
+                        keyring = build_keyring(
+                            self._settings.BYOK_MASTER_KEY,
+                            self._settings.BYOK_PREVIOUS_MASTER_KEYS,
+                            current_version=self._settings.BYOK_KEY_VERSION,
+                        )
+                        effective_storage_state_b64 = await load_encrypted_ats_session_b64(
+                            session,
+                            user_id=job_user_id,
+                            platform=ats_platform,
+                            keyring=keyring,
+                        )
                     lease_expires = now + timedelta(seconds=max(60, int(self._timeout) + 30))
                     job.lease_owner = attempt_lease_owner
                     job.lease_expires_at = lease_expires
@@ -846,8 +878,8 @@ class AtsRpcClient:
                 submit_payload["return_screenshot_inline"] = True
             else:
                 submit_payload["pdf_path"] = pdf_path
-            if storage_state_b64 is not None:
-                submit_payload["storage_state_b64"] = storage_state_b64
+            if effective_storage_state_b64 is not None:
+                submit_payload["storage_state_b64"] = effective_storage_state_b64
 
             rpc_started = time.monotonic()
             trace_id = uuid4().hex
@@ -1065,8 +1097,9 @@ class AtsRpcClient:
                             suppressed_id = (
                                 await session.execute(
                                     select(BounceSuppressionRow.suppression_id).where(
+                                        BounceSuppressionRow.user_id == job.user_id,
                                         func.lower(BounceSuppressionRow.recipient_email)
-                                        == mailto_addr
+                                        == mailto_addr,
                                     )
                                 )
                             ).scalar_one_or_none()

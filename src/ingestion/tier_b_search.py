@@ -260,7 +260,7 @@ class TierBSearchClient:
                 "cache_hit"
                 if cache_hit
                 else (
-                    getattr(self, "_last_search_status", "ok")  # type: ignore[arg-type]
+                    getattr(self, "_last_search_status", "ok")
                     if getattr(self, "_last_search_status", "ok") in {"throttled", "http_error"}
                     else ("ok" if jobs else "empty")
                 )

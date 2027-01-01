@@ -6,8 +6,8 @@ import argparse
 import asyncio
 import json
 import signal
-from collections.abc import Sequence
-from contextlib import suppress
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -625,6 +625,36 @@ class PipelineRunner:
         # (or a distributed Redis semaphore).
         self._playwright_semaphore = asyncio.Semaphore(self._settings.PLAYWRIGHT_MAX_CONCURRENCY)
 
+    @asynccontextmanager
+    async def _acquire_playwright_slot(self, job_id: UUID) -> AsyncIterator[None]:
+        """Acquire `_playwright_semaphore` while renewing the job lease so waits don't expire."""
+        wait_task = asyncio.create_task(self._playwright_semaphore.acquire())
+        acquired = False
+        try:
+            while not wait_task.done():
+                done, _ = await asyncio.wait({wait_task}, timeout=30.0)
+                if wait_task in done:
+                    break
+                async with self._sf() as renew_session, renew_session.begin():
+                    db_job = (
+                        await renew_session.execute(
+                            select(JobRow).where(JobRow.job_id == job_id).with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if db_job is not None and db_job.lease_owner is not None:
+                        db_job.lease_expires_at = datetime.now(UTC) + timedelta(seconds=180)
+                        db_job.updated_at = datetime.now(UTC)
+            await wait_task
+            acquired = True
+            yield
+        finally:
+            if not wait_task.done():
+                wait_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await wait_task
+            if acquired:
+                self._playwright_semaphore.release()
+
     async def process_job(self, job: JobRow) -> None:
         """Advance a single claimed `JobRow` through the pipeline until a HITL/terminal state."""
         job_id = job.job_id
@@ -719,7 +749,7 @@ class PipelineRunner:
                     if target_url != db_job.canonical_url:
                         db_job.canonical_url = target_url
 
-                async with self._playwright_semaphore:
+                async with self._acquire_playwright_slot(job_id):
                     await self._ats_client.submit_application(
                         self._sf,
                         job_id=job_id,
@@ -748,7 +778,7 @@ class PipelineRunner:
                     phone=contact_phone,
                     include_sensitive=bool(getattr(job, "approve_sensitive_fields", False)),
                 )
-                async with self._playwright_semaphore:
+                async with self._acquire_playwright_slot(job_id):
                     await self._ats_client.submit_application(
                         self._sf,
                         job_id=job_id,
@@ -1052,12 +1082,15 @@ async def sweep_no_channel_backlog(
     batch_size: int = 10,
     now: datetime | None = None,
     job_id: UUID | None = None,
+    user_id: UUID | None = None,
 ) -> dict[str, int]:
     """Re-check `NO_CHANNEL` leads with 24h backoff (or a single forced `job_id`)."""
     reference = now or datetime.now(UTC)
     backoff_cutoff = reference - timedelta(hours=24)
 
     stmt = select(JobRow).where(JobRow.state == JobState.NO_CHANNEL.value)
+    if user_id is not None:
+        stmt = stmt.where(JobRow.user_id == user_id)
     if job_id is not None:
         stmt = stmt.where(JobRow.job_id == job_id)
     else:

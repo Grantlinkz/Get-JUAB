@@ -103,10 +103,12 @@ def create_app(
                 from src.billing.fx_drift import run_monthly_fx_drift_check
 
                 last_checked_month: tuple[int, int] | None = None
+                delivered_by_month: dict[tuple[int, int], set[str]] = {}
                 while not app.state.draining:
                     now = datetime.now(UTC)
                     month_key = (now.year, now.month)
                     if month_key != last_checked_month:
+                        month_delivered = delivered_by_month.setdefault(month_key, set())
 
                         async def _send_telegram(msg: str) -> None:
                             if not (cfg.TELEGRAM_BOT_TOKEN and cfg.TELEGRAM_CHAT_ID):
@@ -144,8 +146,10 @@ def create_app(
                                     cfg,
                                     send_telegram=_send_telegram,
                                     send_email=_send_email,
+                                    delivered_keys=month_delivered,
                                 )
                             last_checked_month = month_key
+                            delivered_by_month.pop(month_key, None)
                         except Exception as exc:
                             logger.warning(
                                 "monthly_fx_drift_check_failed",

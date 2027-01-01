@@ -278,7 +278,7 @@ jobs:
 
       - name: Scan playwright_runner image with Trivy
         if: hashFiles('playwright_runner/Dockerfile') != ''
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: juab-playwright:ci
           format: table
@@ -297,21 +297,23 @@ jobs:
             context: .
             dockerfile: Dockerfile.core
             image: juab-core:ci
+            build_args: ""
           - name: juab-web
             context: ./web
             dockerfile: web/Dockerfile
             image: juab-web:ci
+            build_args: "--build-arg NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_Y2xlcmsuZXhhbXBsZS5jb20k"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Build ${{ matrix.name }} image
         if: hashFiles(matrix.dockerfile) != ''
-        run: docker build -f "${{ matrix.dockerfile }}" -t "${{ matrix.image }}" "${{ matrix.context }}"
+        run: docker build ${{ matrix.build_args }} -f "${{ matrix.dockerfile }}" -t "${{ matrix.image }}" "${{ matrix.context }}"
 
       - name: Scan ${{ matrix.name }} image with Trivy
         if: hashFiles(matrix.dockerfile) != ''
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ matrix.image }}
           format: table

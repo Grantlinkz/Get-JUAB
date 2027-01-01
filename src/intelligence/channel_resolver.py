@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Literal
 from urllib.parse import urljoin, urlparse
+from uuid import UUID
 
 import httpx
 from sqlalchemy import func, select
@@ -218,14 +219,15 @@ class ChannelResolver:
         self._mx_checker = mx_checker or _default_mx_checker
         self._dedup = ThreeLayerDeduplicator(settings=self._settings)
 
-    async def _is_suppressed_email(self, session: AsyncSession, email: str) -> bool:
-        row_id = (
-            await session.execute(
-                select(BounceSuppressionRow.suppression_id).where(
-                    func.lower(BounceSuppressionRow.recipient_email) == email.lower()
-                )
-            )
-        ).scalar_one_or_none()
+    async def _is_suppressed_email(
+        self, session: AsyncSession, email: str, *, user_id: UUID | None = None
+    ) -> bool:
+        stmt = select(BounceSuppressionRow.suppression_id).where(
+            func.lower(BounceSuppressionRow.recipient_email) == email.lower()
+        )
+        if user_id is not None:
+            stmt = stmt.where(BounceSuppressionRow.user_id == user_id)
+        row_id = (await session.execute(stmt)).scalar_one_or_none()
         return row_id is not None
 
     async def _evaluate_ats_url(
@@ -276,10 +278,11 @@ class ChannelResolver:
         session: AsyncSession,
         candidates: list[str],
         *,
+        user_id: UUID | None = None,
         verify_mx: bool = False,
     ) -> str | None:
         for email in candidates:
-            if await self._is_suppressed_email(session, email):
+            if await self._is_suppressed_email(session, email, user_id=user_id):
                 continue
             if verify_mx:
                 domain = email.partition("@")[2]
@@ -311,7 +314,9 @@ class ChannelResolver:
             inspector.mailto_emails, require_hiring_prefix=False
         )
         text_emails = _filter_hiring_emails(_EMAIL_RE.findall(html), require_hiring_prefix=True)
-        email = await self._first_unsuppressed_email(session, mailto_candidates + text_emails)
+        email = await self._first_unsuppressed_email(
+            session, mailto_candidates + text_emails, user_id=job.user_id
+        )
         if email is not None:
             return (
                 ChannelResolutionResult(
@@ -384,7 +389,9 @@ class ChannelResolver:
 
         mailto_jd = _filter_hiring_emails(_MAILTO_RE.findall(desc), require_hiring_prefix=False)
         plain_jd = _filter_hiring_emails(_EMAIL_RE.findall(desc), require_hiring_prefix=True)
-        jd_email = await self._first_unsuppressed_email(session, mailto_jd + plain_jd)
+        jd_email = await self._first_unsuppressed_email(
+            session, mailto_jd + plain_jd, user_id=job.user_id
+        )
         if jd_email is not None:
             return ChannelResolutionResult(
                 outcome="resolved_email",
@@ -452,7 +459,7 @@ class ChannelResolver:
                         _EMAIL_RE.findall(snippet), require_hiring_prefix=True
                     )
                     verified_email = await self._first_unsuppressed_email(
-                        session, search_emails, verify_mx=True
+                        session, search_emails, user_id=job.user_id, verify_mx=True
                     )
                     if verified_email is not None:
                         return ChannelResolutionResult(

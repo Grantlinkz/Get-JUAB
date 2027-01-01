@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
@@ -417,12 +418,15 @@ class BudgetGovernor:
         stage: str = "playwright_submit",
         model_or_provider: str = "playwright_serverless",
         now: datetime | None = None,
+        pre_reserve_check: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> UUID | None:
         """Atomically reserve `playwright_serverless` spend under advisory lock `748201`."""
         current = now or datetime.now(UTC)
         est_cost = max(0.0, float(estimated_cost_usd))
         ledger_session = self._new_ledger_session(session)
         if ledger_session is None:
+            if pre_reserve_check is not None:
+                await pre_reserve_check(session)
             await self.check_playwright_serverless_allowed(
                 session, estimated_cost_usd=est_cost, now=current
             )
@@ -444,6 +448,8 @@ class BudgetGovernor:
 
         async with ledger_session, ledger_session.begin():
             await ledger_session.execute(text("SELECT pg_advisory_xact_lock(748201)"))
+            if pre_reserve_check is not None:
+                await pre_reserve_check(ledger_session)
             await self.check_playwright_serverless_allowed(
                 ledger_session, estimated_cost_usd=est_cost, now=current
             )

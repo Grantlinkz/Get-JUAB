@@ -507,6 +507,7 @@ class PoliteBoardCrawler:
             if resp is None:
                 assert last_error is not None
                 raise last_error
+        assert resp is not None
         location = (
             resp.headers.get("location") if resp.status_code in {301, 302, 303, 307, 308} else None
         )

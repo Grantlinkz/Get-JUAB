@@ -96,6 +96,7 @@ async def run_monthly_fx_drift_check(
     rates: dict[str, float] | None = None,
     send_telegram: Callable[[str], Awaitable[None]] | None = None,
     send_email: Callable[[str, str], Awaitable[None]] | None = None,
+    delivered_keys: set[str] | None = None,
 ) -> list[FxDriftAlert]:
     """Inspect active `pricing_matrix` rows and alert operator via BOTH Telegram and email."""
     fx_rates = rates if rates is not None else await fetch_usd_fx_rates(settings.FX_RATES_API_URL)
@@ -111,6 +112,7 @@ async def run_monthly_fx_drift_check(
 
     alerts: list[FxDriftAlert] = []
     delivery_errors: list[str] = []
+    sent_tracker = delivered_keys if delivered_keys is not None else set()
     for row in rows:
         cur = str(row.currency).strip().upper()
         rate = fx_rates.get(cur)
@@ -138,9 +140,11 @@ async def run_monthly_fx_drift_check(
             drift_pct=round(alert.drift_pct, 4),
             stage="fx_drift",
         )
-        if send_telegram is not None:
+        tg_key = f"telegram:{alert.currency}:{alert.plan}:{alert.ppp_tier}"
+        if send_telegram is not None and tg_key not in sent_tracker:
             try:
                 await send_telegram(message)
+                sent_tracker.add(tg_key)
             except Exception as exc:
                 logger.error(
                     "fx_drift_telegram_failed",
@@ -152,12 +156,18 @@ async def run_monthly_fx_drift_check(
                 delivery_errors.append(
                     f"telegram:{alert.currency}:{alert.plan}:{type(exc).__name__}"
                 )
-        if send_email is not None and settings.OPERATOR_ALERT_EMAIL.strip():
+        email_key = f"email:{alert.currency}:{alert.plan}:{alert.ppp_tier}"
+        if (
+            send_email is not None
+            and settings.OPERATOR_ALERT_EMAIL.strip()
+            and email_key not in sent_tracker
+        ):
             try:
                 await send_email(
                     f"[Get JUAB] FX Drift Alert: {alert.currency} {alert.plan}",
                     message,
                 )
+                sent_tracker.add(email_key)
             except Exception as exc:
                 logger.error(
                     "fx_drift_email_failed",

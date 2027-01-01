@@ -9,12 +9,13 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
 from pydantic import AnyHttpUrl, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from src.core.auth import AuthenticatedTenant, get_current_tenant
 from src.core.db import JobRow, ResumeProfileRow, TailoringAuditRow
 from src.core.logging import get_logger
 from src.core.metrics import HUMAN_REVIEW_DWELL_SECONDS
@@ -298,11 +299,12 @@ async def list_leads(
     archetype: str | None = None,
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
 ) -> LeadsListResponse:
     """List job leads with optional `state`, `channel`, and `archetype` filters."""
     sf = _get_session_factory(request)
     async with sf() as session:
-        filters: list[Any] = []
+        filters: list[Any] = [JobRow.user_id == tenant.user_id]
         if state is not None:
             filters.append(JobRow.state == state.value)
         if channel is not None:
@@ -407,12 +409,21 @@ def _build_manual_apply_kit(
 
 
 @router.get("/{job_id}/diff", response_model=LeadDiffResponse)
-async def get_lead_diff(request: Request, job_id: UUID) -> LeadDiffResponse:
+async def get_lead_diff(
+    request: Request,
+    job_id: UUID,
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
+) -> LeadDiffResponse:
     """Return per-bullet diffs, GeoEvaluation, EntailmentAudits, and PDF metadata."""
     sf = _get_session_factory(request)
     async with sf() as session:
         job = (
-            await session.execute(select(JobRow).where(JobRow.job_id == job_id))
+            await session.execute(
+                select(JobRow).where(
+                    JobRow.job_id == job_id,
+                    JobRow.user_id == tenant.user_id,
+                )
+            )
         ).scalar_one_or_none()
         if job is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lead not found")
@@ -421,7 +432,10 @@ async def get_lead_diff(request: Request, job_id: UUID) -> LeadDiffResponse:
             (
                 await session.execute(
                     select(TailoringAuditRow)
-                    .where(TailoringAuditRow.job_id == job_id)
+                    .where(
+                        TailoringAuditRow.job_id == job_id,
+                        TailoringAuditRow.user_id == tenant.user_id,
+                    )
                     .order_by(TailoringAuditRow.created_at.asc(), TailoringAuditRow.bullet_id.asc())
                 )
             )
@@ -459,7 +473,8 @@ async def get_lead_diff(request: Request, job_id: UUID) -> LeadDiffResponse:
             matched_profile_name = (
                 await session.execute(
                     select(ResumeProfileRow.name).where(
-                        ResumeProfileRow.profile_id == job.matched_profile_id
+                        ResumeProfileRow.profile_id == job.matched_profile_id,
+                        ResumeProfileRow.user_id == tenant.user_id,
                     )
                 )
             ).scalar_one_or_none()
@@ -486,12 +501,22 @@ async def get_lead_diff(request: Request, job_id: UUID) -> LeadDiffResponse:
 
 
 @router.get("/{job_id}/pdf")
-async def get_lead_pdf(request: Request, job_id: UUID, download: bool = False) -> FileResponse:
+async def get_lead_pdf(
+    request: Request,
+    job_id: UUID,
+    download: bool = False,
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
+) -> FileResponse:
     """Serve the rendered tailored PDF artifact for a lead safely."""
     sf = _get_session_factory(request)
     async with sf() as session:
         job = (
-            await session.execute(select(JobRow).where(JobRow.job_id == job_id))
+            await session.execute(
+                select(JobRow).where(
+                    JobRow.job_id == job_id,
+                    JobRow.user_id == tenant.user_id,
+                )
+            )
         ).scalar_one_or_none()
         if job is None or not job.pdf_path:
             raise HTTPException(
@@ -526,12 +551,21 @@ async def get_lead_pdf(request: Request, job_id: UUID, download: bool = False) -
 
 
 @router.post("/{job_id}/approve", response_model=JobSpec)
-async def approve_lead(request: Request, job_id: UUID, body: ApproveLeadRequest) -> JobSpec:
+async def approve_lead(
+    request: Request,
+    job_id: UUID,
+    body: ApproveLeadRequest,
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
+) -> JobSpec:
     """Approve an `AWAITING_APPROVAL` lead, re-validating edits and re-rendering PDF."""
     sf = _get_session_factory(request)
     async with sf() as session, session.begin():
         job = (
-            await session.execute(select(JobRow).where(JobRow.job_id == job_id).with_for_update())
+            await session.execute(
+                select(JobRow)
+                .where(JobRow.job_id == job_id, JobRow.user_id == tenant.user_id)
+                .with_for_update()
+            )
         ).scalar_one_or_none()
         if job is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lead not found")
@@ -552,7 +586,10 @@ async def approve_lead(request: Request, job_id: UUID, body: ApproveLeadRequest)
                 (
                     await session.execute(
                         select(TailoringAuditRow)
-                        .where(TailoringAuditRow.job_id == job_id)
+                        .where(
+                            TailoringAuditRow.job_id == job_id,
+                            TailoringAuditRow.user_id == tenant.user_id,
+                        )
                         .with_for_update()
                     )
                 )
@@ -586,7 +623,10 @@ async def approve_lead(request: Request, job_id: UUID, body: ApproveLeadRequest)
                 (
                     await session.execute(
                         select(TailoringAuditRow)
-                        .where(TailoringAuditRow.job_id == job_id)
+                        .where(
+                            TailoringAuditRow.job_id == job_id,
+                            TailoringAuditRow.user_id == tenant.user_id,
+                        )
                         .order_by(
                             TailoringAuditRow.created_at.asc(),
                             TailoringAuditRow.bullet_id.asc(),
@@ -624,12 +664,21 @@ async def approve_lead(request: Request, job_id: UUID, body: ApproveLeadRequest)
 
 
 @router.post("/{job_id}/reject", response_model=JobSpec)
-async def reject_lead(request: Request, job_id: UUID, body: RejectLeadRequest) -> JobSpec:
+async def reject_lead(
+    request: Request,
+    job_id: UUID,
+    body: RejectLeadRequest,
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
+) -> JobSpec:
     """Human rejection to `GEO_REJECTED` (geo-stage) or `EXPIRED` (never `FAILED`)."""
     sf = _get_session_factory(request)
     async with sf() as session, session.begin():
         job = (
-            await session.execute(select(JobRow).where(JobRow.job_id == job_id).with_for_update())
+            await session.execute(
+                select(JobRow)
+                .where(JobRow.job_id == job_id, JobRow.user_id == tenant.user_id)
+                .with_for_update()
+            )
         ).scalar_one_or_none()
         if job is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lead not found")
@@ -658,12 +707,21 @@ async def reject_lead(request: Request, job_id: UUID, body: RejectLeadRequest) -
 
 
 @router.post("/{job_id}/geo-review", response_model=JobSpec)
-async def adjudicate_geo_review(request: Request, job_id: UUID, body: GeoReviewRequest) -> JobSpec:
+async def adjudicate_geo_review(
+    request: Request,
+    job_id: UUID,
+    body: GeoReviewRequest,
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
+) -> JobSpec:
     """Adjudicate a `GEO_REVIEW` lead to `GEO_APPROVED` or `GEO_REJECTED`."""
     sf = _get_session_factory(request)
     async with sf() as session, session.begin():
         job = (
-            await session.execute(select(JobRow).where(JobRow.job_id == job_id).with_for_update())
+            await session.execute(
+                select(JobRow)
+                .where(JobRow.job_id == job_id, JobRow.user_id == tenant.user_id)
+                .with_for_update()
+            )
         ).scalar_one_or_none()
         if job is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lead not found")
@@ -688,13 +746,20 @@ async def adjudicate_geo_review(request: Request, job_id: UUID, body: GeoReviewR
 
 @router.post("/{job_id}/channel", response_model=JobSpec)
 async def supply_lead_channel(
-    request: Request, job_id: UUID, body: SupplyChannelRequest
+    request: Request,
+    job_id: UUID,
+    body: SupplyChannelRequest,
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
 ) -> JobSpec:
     """Supply manual ATS URL or recruiter email for a `NO_CHANNEL` lead."""
     sf = _get_session_factory(request)
     async with sf() as session, session.begin():
         job = (
-            await session.execute(select(JobRow).where(JobRow.job_id == job_id).with_for_update())
+            await session.execute(
+                select(JobRow)
+                .where(JobRow.job_id == job_id, JobRow.user_id == tenant.user_id)
+                .with_for_update()
+            )
         ).scalar_one_or_none()
         if job is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lead not found")
@@ -727,7 +792,10 @@ async def supply_lead_channel(
 
 @router.post("/{job_id}/screening-answer", response_model=JobSpec)
 async def supply_screening_answer(
-    request: Request, job_id: UUID, body: ScreeningAnswerRequest
+    request: Request,
+    job_id: UUID,
+    body: ScreeningAnswerRequest,
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
 ) -> JobSpec:
     """Record a missing screening answer for a `PAUSED_QUESTION` lead."""
     sf = _get_session_factory(request)
@@ -739,7 +807,11 @@ async def supply_screening_answer(
         )
     async with sf() as session, session.begin():
         job = (
-            await session.execute(select(JobRow).where(JobRow.job_id == job_id).with_for_update())
+            await session.execute(
+                select(JobRow)
+                .where(JobRow.job_id == job_id, JobRow.user_id == tenant.user_id)
+                .with_for_update()
+            )
         ).scalar_one_or_none()
         if job is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lead not found")
@@ -788,12 +860,21 @@ async def supply_screening_answer(
 
 
 @router.post("/{job_id}/reconcile", response_model=JobSpec)
-async def reconcile_lead(request: Request, job_id: UUID, body: ReconcileLeadRequest) -> JobSpec:
+async def reconcile_lead(
+    request: Request,
+    job_id: UUID,
+    body: ReconcileLeadRequest,
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
+) -> JobSpec:
     """Reconcile `SUBMIT_UNKNOWN`, `CAPTCHA_PAUSED`, or `NO_CHANNEL` lead to `SUBMITTED`, `CONFIRMED`, or `FAILED`."""
     sf = _get_session_factory(request)
     async with sf() as session, session.begin():
         job = (
-            await session.execute(select(JobRow).where(JobRow.job_id == job_id).with_for_update())
+            await session.execute(
+                select(JobRow)
+                .where(JobRow.job_id == job_id, JobRow.user_id == tenant.user_id)
+                .with_for_update()
+            )
         ).scalar_one_or_none()
         if job is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lead not found")
@@ -856,6 +937,7 @@ async def reconcile_lead(request: Request, job_id: UUID, body: ReconcileLeadRequ
 async def resolve_no_channel_leads(
     request: Request,
     body: ResolveNoChannelRequest | None = None,
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
 ) -> ResolveNoChannelResponse:
     """Trigger an on-demand `ChannelResolver` sweep over `NO_CHANNEL` leads."""
     from src.core.budget import BudgetGovernor
@@ -880,10 +962,22 @@ async def resolve_no_channel_leads(
         )
 
     async with sf() as session, session.begin():
+        if req.job_id is not None:
+            owned = (
+                await session.execute(
+                    select(JobRow.job_id).where(
+                        JobRow.job_id == req.job_id,
+                        JobRow.user_id == tenant.user_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if owned is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lead not found")
         counts = await sweep_no_channel_backlog(
             session,
             channel_resolver=resolver,
             batch_size=req.batch_size,
             job_id=req.job_id,
+            user_id=tenant.user_id,
         )
     return ResolveNoChannelResponse(**counts)

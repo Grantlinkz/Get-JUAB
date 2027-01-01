@@ -247,9 +247,9 @@ class Settings(BaseSettings):
             raise ValueError("CANDIDATE_WORKING_HOURS start must precede end")
         return cleaned
 
-    @field_validator("ENABLED_NICHE_BOARDS", mode="before")
+    @field_validator("ENABLED_NICHE_BOARDS", "BYOK_ALLOWED_PROVIDERS", mode="before")
     @classmethod
-    def _normalize_enabled_niche_boards(cls, value: Any) -> tuple[str, ...]:
+    def _normalize_csv_tuple(cls, value: Any) -> tuple[str, ...]:
         if isinstance(value, str):
             stripped = value.strip()
             if not stripped:
@@ -257,12 +257,12 @@ class Settings(BaseSettings):
             if stripped.startswith("["):
                 parsed = json.loads(stripped)
                 if not isinstance(parsed, list):
-                    raise ValueError("ENABLED_NICHE_BOARDS JSON value must be a list")
+                    raise ValueError("CSV tuple setting JSON value must be a list")
                 return tuple(str(item).strip().lower() for item in parsed if str(item).strip())
             return tuple(part.strip().lower() for part in stripped.split(",") if part.strip())
         if isinstance(value, (list, tuple, set)):
             return tuple(str(item).strip().lower() for item in value if str(item).strip())
-        raise ValueError("ENABLED_NICHE_BOARDS must be a comma-separated string or list")
+        raise ValueError("Setting must be a comma-separated string or list")
 
     @model_validator(mode="after")
     def _sync_timezone_overlap_alias(self) -> "Settings":

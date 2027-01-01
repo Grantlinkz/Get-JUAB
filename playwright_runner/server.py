@@ -697,40 +697,42 @@ def create_playwright_app(
 
         storage_state_path: Path | None = None
         session_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
-        if payload.ats_platform in _AUTH_PLATFORMS:
-            if payload.storage_state_b64 is not None:
-                try:
-                    raw_state = _decode_inline_storage_state(payload.storage_state_b64)
-                    session_tmp_dir, storage_state_path = _write_ephemeral_session_file(raw_state)
-                except ValueError as exc:
+        pw = None
+        browser = None
+        context = None
+        try:
+            if payload.ats_platform in _AUTH_PLATFORMS:
+                if payload.storage_state_b64 is not None:
+                    try:
+                        raw_state = _decode_inline_storage_state(payload.storage_state_b64)
+                        session_tmp_dir, storage_state_path = _write_ephemeral_session_file(
+                            raw_state
+                        )
+                    except ValueError as exc:
+                        _log_event(
+                            logging.WARNING,
+                            "render_session_state_rejected",
+                            ats_platform=payload.ats_platform,
+                            reason=_classify_artifact_rejection(exc),
+                            **corr,
+                        )
+                        return RenderResponse(status="BOT_BLOCKED")
+                else:
+                    storage_state_path = resolve_session_state_path(
+                        payload.ats_platform,
+                        sessions_dir=app.state.sessions_dir,
+                    )
+                if storage_state_path is None:
                     _log_event(
                         logging.WARNING,
-                        "render_session_state_rejected",
+                        "auth_session_expired",
                         ats_platform=payload.ats_platform,
-                        reason=_classify_artifact_rejection(exc),
-                        **corr,
+                        stage="rpc_render",
                     )
                     return RenderResponse(status="BOT_BLOCKED")
-            else:
-                storage_state_path = resolve_session_state_path(
-                    payload.ats_platform,
-                    sessions_dir=app.state.sessions_dir,
-                )
-            if storage_state_path is None:
-                _log_event(
-                    logging.WARNING,
-                    "auth_session_expired",
-                    ats_platform=payload.ats_platform,
-                    stage="rpc_render",
-                )
-                return RenderResponse(status="BOT_BLOCKED")
 
-        sem: asyncio.Semaphore = app.state.browser_semaphore
-        async with sem:
-            pw = None
-            browser = None
-            context = None
-            try:
+            sem: asyncio.Semaphore = app.state.browser_semaphore
+            async with sem:
                 factory = app.state.browser_context_factory
                 if factory is not None:
                     context = await factory()
@@ -808,13 +810,13 @@ def create_playwright_app(
                     http_status=http_status,
                     html_sanitized=sanitized_html,
                 )
-            except Exception as exc:
-                _log_event(logging.WARNING, "render_failed", error=type(exc).__name__)
-                return RenderResponse(status="FAILED")
-            finally:
-                await _close_browser_resources(context, browser, pw, stage="rpc_render")
-                if session_tmp_dir is not None:
-                    session_tmp_dir.cleanup()
+        except Exception as exc:
+            _log_event(logging.WARNING, "render_failed", error=type(exc).__name__)
+            return RenderResponse(status="FAILED")
+        finally:
+            await _close_browser_resources(context, browser, pw, stage="rpc_render")
+            if session_tmp_dir is not None:
+                session_tmp_dir.cleanup()
 
     @app.post("/rpc/extract-form", response_model=ExtractFormResponse)
     async def rpc_extract_form(
@@ -961,51 +963,49 @@ def create_playwright_app(
 
         storage_state_path: Path | None = None
         session_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
-        if payload.ats_platform in _AUTH_PLATFORMS:
-            if payload.storage_state_b64 is not None:
-                try:
-                    raw_state = _decode_inline_storage_state(payload.storage_state_b64)
-                    session_tmp_dir, storage_state_path = _write_ephemeral_session_file(raw_state)
-                except ValueError as exc:
+        pw = None
+        browser = None
+        context = None
+        try:
+            if payload.ats_platform in _AUTH_PLATFORMS:
+                if payload.storage_state_b64 is not None:
+                    try:
+                        raw_state = _decode_inline_storage_state(payload.storage_state_b64)
+                        session_tmp_dir, storage_state_path = _write_ephemeral_session_file(
+                            raw_state
+                        )
+                    except ValueError as exc:
+                        _log_event(
+                            logging.WARNING,
+                            "submit_session_state_rejected",
+                            ats_platform=payload.ats_platform,
+                            reason=_classify_artifact_rejection(exc),
+                            **corr,
+                        )
+                        return SubmitResponse(
+                            status="CAPTCHA_PAUSED",
+                            handoff_url=_build_handoff_url(payload.job_id),
+                        )
+                else:
+                    storage_state_path = resolve_session_state_path(
+                        payload.ats_platform,
+                        sessions_dir=app.state.sessions_dir,
+                    )
+                if storage_state_path is None:
                     _log_event(
                         logging.WARNING,
-                        "submit_session_state_rejected",
+                        "auth_session_expired",
                         ats_platform=payload.ats_platform,
-                        reason=_classify_artifact_rejection(exc),
+                        stage="rpc_submit",
                         **corr,
                     )
-                    if tmp_dir is not None:
-                        tmp_dir.cleanup()
                     return SubmitResponse(
                         status="CAPTCHA_PAUSED",
                         handoff_url=_build_handoff_url(payload.job_id),
                     )
-            else:
-                storage_state_path = resolve_session_state_path(
-                    payload.ats_platform,
-                    sessions_dir=app.state.sessions_dir,
-                )
-            if storage_state_path is None:
-                _log_event(
-                    logging.WARNING,
-                    "auth_session_expired",
-                    ats_platform=payload.ats_platform,
-                    stage="rpc_submit",
-                    **corr,
-                )
-                if tmp_dir is not None:
-                    tmp_dir.cleanup()
-                return SubmitResponse(
-                    status="CAPTCHA_PAUSED",
-                    handoff_url=_build_handoff_url(payload.job_id),
-                )
 
-        sem: asyncio.Semaphore = app.state.browser_semaphore
-        async with sem:
-            pw = None
-            browser = None
-            context = None
-            try:
+            sem: asyncio.Semaphore = app.state.browser_semaphore
+            async with sem:
                 factory = app.state.browser_context_factory
                 if factory is not None:
                     context = await factory()
@@ -1079,20 +1079,20 @@ def create_playwright_app(
                     confirmation_id=result.confirmation_id,
                     redirect_url=result.redirect_url,
                 )
-            except Exception as exc:
-                _log_event(
-                    logging.WARNING,
-                    "submit_playbook_failed",
-                    error=type(exc).__name__,
-                    **corr,
-                )
-                return SubmitResponse(status="FAILED")
-            finally:
-                await _close_browser_resources(context, browser, pw, stage="rpc_submit")
-                if session_tmp_dir is not None:
-                    session_tmp_dir.cleanup()
-                if tmp_dir is not None:
-                    tmp_dir.cleanup()
+        except Exception as exc:
+            _log_event(
+                logging.WARNING,
+                "submit_playbook_failed",
+                error=type(exc).__name__,
+                **corr,
+            )
+            return SubmitResponse(status="FAILED")
+        finally:
+            await _close_browser_resources(context, browser, pw, stage="rpc_submit")
+            if session_tmp_dir is not None:
+                session_tmp_dir.cleanup()
+            if tmp_dir is not None:
+                tmp_dir.cleanup()
 
     return app
 

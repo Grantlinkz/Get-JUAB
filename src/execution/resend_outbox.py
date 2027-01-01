@@ -265,7 +265,8 @@ class ResendOutbox:
             suppressed = (
                 await session.execute(
                     select(BounceSuppressionRow.suppression_id).where(
-                        BounceSuppressionRow.recipient_email == normalized_recipient
+                        BounceSuppressionRow.user_id == job.user_id,
+                        BounceSuppressionRow.recipient_email == normalized_recipient,
                     )
                 )
             ).scalar_one_or_none()
@@ -287,6 +288,7 @@ class ResendOutbox:
             if existing_outbox is None:
                 outbox = EmailOutboxRow(
                     outbox_id=uuid4(),
+                    user_id=job.user_id,
                     job_id=job_id,
                     idempotency_key=idempotency_key,
                     message_id=message_id,
