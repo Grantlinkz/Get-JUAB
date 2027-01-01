@@ -208,8 +208,12 @@ def compute_daily_playwright_limit(
         return 0
     if settings.PLAYWRIGHT_RPC_MODE == "serverless":
         if plan == "managed":
-            return 20
-        return 8 if ppp_tier == "tier_3" else 15
+            return settings.PLAYWRIGHT_DAILY_CAP_MANAGED
+        return (
+            settings.PLAYWRIGHT_DAILY_CAP_FLEX_T3
+            if ppp_tier == "tier_3"
+            else settings.PLAYWRIGHT_DAILY_CAP_FLEX_T12
+        )
     # Local 4 GB VPS conservative caps
     if plan == "managed":
         return 12

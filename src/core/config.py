@@ -68,8 +68,8 @@ class Settings(BaseSettings):
     TAILOR_MODEL: str = "openai/gpt-4o-mini"
     NLI_JUDGE_MODEL: str = "anthropic/claude-3-5-haiku-latest"
 
-    # --- Budget Governor (Hard Cap <= $50/month) ---
-    BUDGET_MONTHLY_CAP_USD: float = Field(default=49.00, gt=0.0, le=50.0)
+    # --- Budget Governor (Hard Cap <= $50/month in single_tenant mode) ---
+    BUDGET_MONTHLY_CAP_USD: float = Field(default=49.00, gt=0.0, allow_inf_nan=False)
     BUDGET_VPS_FIXED_MONTHLY_USD: float = Field(default=17.00, ge=0.0, le=50.0)
     BUDGET_DAILY_SOFT_USD: float = Field(default=1.10, gt=0.0, allow_inf_nan=False)
     BUDGET_DAILY_HARD_USD: float = Field(default=1.60, gt=0.0, allow_inf_nan=False)
@@ -117,7 +117,7 @@ class Settings(BaseSettings):
     PLAYWRIGHT_DAILY_CAP_FLEX_T3: int = Field(default=8, ge=0, le=100)
     PLAYWRIGHT_DAILY_CAP_FLEX_T12: int = Field(default=15, ge=0, le=100)
     PLAYWRIGHT_DAILY_CAP_MANAGED: int = Field(default=20, ge=0, le=100)
-    PLAYWRIGHT_SERVERLESS_MONTHLY_CAP_USD: float = Field(default=5.00, gt=0.0, le=50.0)
+    PLAYWRIGHT_SERVERLESS_MONTHLY_CAP_USD: float = Field(default=5.00, gt=0.0, allow_inf_nan=False)
     PLAYWRIGHT_SERVERLESS_COST_PER_SECOND_USD: float = Field(default=0.000025, gt=0.0)
     PLAYWRIGHT_BURST_MAX_SUBMITS: int = Field(default=3, ge=1, le=20)
     PLAYWRIGHT_BURST_WINDOW_SECONDS: int = Field(default=600, ge=60, le=3600)
@@ -263,6 +263,16 @@ class Settings(BaseSettings):
     def _validate_budget_caps(self) -> "Settings":
         if self.BUDGET_DAILY_SOFT_USD > self.BUDGET_DAILY_HARD_USD:
             raise ValueError("BUDGET_DAILY_SOFT_USD must not exceed BUDGET_DAILY_HARD_USD")
+        if self.AUTH_MODE == "single_tenant":
+            if self.BUDGET_MONTHLY_CAP_USD > 50.0:
+                raise ValueError(
+                    "BUDGET_MONTHLY_CAP_USD must be <= 50.0 when AUTH_MODE='single_tenant'"
+                )
+            if self.PLAYWRIGHT_SERVERLESS_MONTHLY_CAP_USD > 50.0:
+                raise ValueError(
+                    "PLAYWRIGHT_SERVERLESS_MONTHLY_CAP_USD must be <= 50.0 "
+                    "when AUTH_MODE='single_tenant'"
+                )
         return self
 
     @model_validator(mode="after")
@@ -339,7 +349,9 @@ def get_settings() -> Settings:
 
 
 def validate_startup_config(settings: Settings) -> None:
-    """Fail fast at boot when `AUTH_MODE == 'clerk'` has missing/invalid secrets."""
+    """Fail fast at boot for invalid serverless or multi-tenant clerk configuration."""
+    if settings.PLAYWRIGHT_RPC_MODE == "serverless" and not settings.JUAB_HANDOFF_BASE_URL.strip():
+        raise ValueError("JUAB_HANDOFF_BASE_URL must be set when PLAYWRIGHT_RPC_MODE='serverless'")
     if settings.AUTH_MODE != "clerk":
         return
     if not settings.CLERK_ISSUER.strip():

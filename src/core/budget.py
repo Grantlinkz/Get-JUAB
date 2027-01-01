@@ -77,6 +77,13 @@ class BudgetGovernor:
     def __init__(self, settings: Settings | None = None) -> None:
         self._settings = settings or get_settings()
 
+    @property
+    def effective_monthly_cap_usd(self) -> float:
+        """Return active monthly cap (`BUDGET_MONTHLY_CAP_USD` in single_tenant, `PLATFORM_MONTHLY_BUDGET_CAP_USD` in clerk)."""
+        if self._settings.AUTH_MODE == "clerk":
+            return self._settings.PLATFORM_MONTHLY_BUDGET_CAP_USD
+        return self._settings.BUDGET_MONTHLY_CAP_USD
+
     @staticmethod
     def _new_ledger_session(session: AsyncSession) -> AsyncSession | None:
         if not isinstance(session, AsyncSession) or session.bind is None:
@@ -129,7 +136,7 @@ class BudgetGovernor:
             monthly_total_spend_usd=monthly_total,
             tier_b_throttled=daily_variable >= self._settings.BUDGET_DAILY_SOFT_USD,
             daily_hard_exceeded=daily_variable >= self._settings.BUDGET_DAILY_HARD_USD,
-            monthly_hard_exceeded=monthly_total >= self._settings.BUDGET_MONTHLY_CAP_USD,
+            monthly_hard_exceeded=monthly_total >= self.effective_monthly_cap_usd,
         )
 
     def _assert_caps(
@@ -139,15 +146,15 @@ class BudgetGovernor:
         estimated_cost_usd: float,
         check_tier_b_throttle: bool = False,
     ) -> None:
+        monthly_cap = self.effective_monthly_cap_usd
         if (
             status.monthly_hard_exceeded
-            or (status.monthly_total_spend_usd + estimated_cost_usd)
-            > self._settings.BUDGET_MONTHLY_CAP_USD
+            or (status.monthly_total_spend_usd + estimated_cost_usd) > monthly_cap
         ):
             raise BudgetExceededError(
                 scope="monthly_hard",
                 spent_usd=status.monthly_total_spend_usd,
-                limit_usd=self._settings.BUDGET_MONTHLY_CAP_USD,
+                limit_usd=monthly_cap,
             )
         if (
             status.daily_hard_exceeded
@@ -195,6 +202,7 @@ class BudgetGovernor:
         stage: str,
         model_or_provider: str,
         job_id: UUID | None = None,
+        user_id: UUID | None = None,
         now: datetime | None = None,
         service: Literal[
             "llm_cloud", "llm_local", "serper", "resend", "vps_fixed", "playwright_serverless"
@@ -214,6 +222,18 @@ class BudgetGovernor:
             return None
 
         spend_id = uuid4()
+        row_kwargs: dict[str, object] = {
+            "spend_id": spend_id,
+            "job_id": job_id,
+            "service": service,
+            "stage": stage,
+            "model_or_provider": model_or_provider,
+            "cost_usd": est_cost,
+            "status": "reserved",
+            "recorded_at": now or datetime.now(UTC),
+        }
+        if user_id is not None:
+            row_kwargs["user_id"] = user_id
         async with ledger_session, ledger_session.begin():
             await ledger_session.execute(text("SELECT pg_advisory_xact_lock(748201)"))
             status = await self.get_status(ledger_session, now=now)
@@ -222,18 +242,7 @@ class BudgetGovernor:
                 estimated_cost_usd=est_cost,
                 check_tier_b_throttle=check_tier_b_throttle,
             )
-            ledger_session.add(
-                SpendLedgerRow(
-                    spend_id=spend_id,
-                    job_id=job_id,
-                    service=service,
-                    stage=stage,
-                    model_or_provider=model_or_provider,
-                    cost_usd=est_cost,
-                    status="reserved",
-                    recorded_at=now or datetime.now(UTC),
-                )
-            )
+            ledger_session.add(SpendLedgerRow(**row_kwargs))
         return spend_id
 
     async def settle_reservation(
@@ -280,7 +289,7 @@ class BudgetGovernor:
             row.status = status
             if status == "released":
                 row.cost_usd = 0.0
-            elif status == "settled" and actual_cost_usd is not None:
+            elif status in {"settled", "needs_reconciliation"} and actual_cost_usd is not None:
                 row.cost_usd = max(0.0, float(actual_cost_usd))
             final_cost = float(row.cost_usd)
 
@@ -372,17 +381,70 @@ class BudgetGovernor:
                 ),
             )
         status = await self.get_status(session, now=current)
+        monthly_cap = self.effective_monthly_cap_usd
         if (
             status.monthly_hard_exceeded
-            or (status.monthly_total_spend_usd + max(0.0, float(estimated_cost_usd)))
-            > self._settings.BUDGET_MONTHLY_CAP_USD
+            or (status.monthly_total_spend_usd + max(0.0, float(estimated_cost_usd))) > monthly_cap
         ):
             raise BudgetExceededError(
                 scope="monthly_hard",
                 spent_usd=status.monthly_total_spend_usd,
-                limit_usd=self._settings.BUDGET_MONTHLY_CAP_USD,
+                limit_usd=monthly_cap,
+            )
+        if self._settings.AUTH_MODE == "single_tenant" and (
+            status.daily_hard_exceeded
+            or (status.daily_variable_spend_usd + max(0.0, float(estimated_cost_usd)))
+            > self._settings.BUDGET_DAILY_HARD_USD
+        ):
+            raise BudgetExceededError(
+                scope="daily_hard",
+                spent_usd=status.daily_variable_spend_usd,
+                limit_usd=self._settings.BUDGET_DAILY_HARD_USD,
             )
         return pw_monthly
+
+    async def reserve_playwright_serverless(
+        self,
+        session: AsyncSession,
+        *,
+        estimated_cost_usd: float,
+        job_id: UUID | None = None,
+        user_id: UUID | None = None,
+        stage: str = "playwright_submit",
+        model_or_provider: str = "playwright_serverless",
+        now: datetime | None = None,
+    ) -> UUID | None:
+        """Atomically reserve `playwright_serverless` spend under advisory lock `748201`."""
+        current = now or datetime.now(UTC)
+        est_cost = max(0.0, float(estimated_cost_usd))
+        ledger_session = self._new_ledger_session(session)
+        if ledger_session is None:
+            await self.check_playwright_serverless_allowed(
+                session, estimated_cost_usd=est_cost, now=current
+            )
+            return None
+
+        spend_id = uuid4()
+        row_kwargs: dict[str, object] = {
+            "spend_id": spend_id,
+            "job_id": job_id,
+            "service": "playwright_serverless",
+            "stage": stage,
+            "model_or_provider": model_or_provider,
+            "cost_usd": est_cost,
+            "status": "reserved",
+            "recorded_at": current,
+        }
+        if user_id is not None:
+            row_kwargs["user_id"] = user_id
+
+        async with ledger_session, ledger_session.begin():
+            await ledger_session.execute(text("SELECT pg_advisory_xact_lock(748201)"))
+            await self.check_playwright_serverless_allowed(
+                ledger_session, estimated_cost_usd=est_cost, now=current
+            )
+            ledger_session.add(SpendLedgerRow(**row_kwargs))
+        return spend_id
 
     async def record_spend(
         self,

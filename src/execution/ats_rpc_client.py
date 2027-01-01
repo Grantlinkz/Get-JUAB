@@ -22,10 +22,15 @@ from pydantic import AnyHttpUrl, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from src.billing.pricing import BillingPlan, PPPTier, compute_daily_playwright_limit
 from src.core.budget import BudgetExceededError, BudgetGovernor
 from src.core.config import Settings, get_settings
-from src.core.db import BounceSuppressionRow, JobRow
+from src.core.db import BounceSuppressionRow, JobRow, SubscriptionRow
 from src.core.logging import get_logger
+from src.core.rate_limit import (
+    check_playwright_burst_limit_pg,
+    count_daily_playwright_attempts_pg,
+)
 from src.core.schemas.domain import JobState, StrictModel
 from src.execution.screening_guard import is_sensitive_field, is_sensitive_field_approved
 from src.ingestion.polite_crawlers import _validate_crawler_url
@@ -46,18 +51,53 @@ _COLD_START_LATENCY_THRESHOLD_MS = 3000.0
 
 
 def playwright_daily_cap_for_plan(plan: str, settings: Settings | None = None) -> int:
-    """Return the v1.2+ daily Playwright submission cap for a billing plan/tier."""
+    """Return the daily Playwright submission cap for a billing plan/tier."""
     cfg = settings or get_settings()
     normalized = plan.strip().lower()
-    if normalized == "free":
-        return 0
-    if normalized in {"flexible_t3", "tier3", "flex_t3"}:
-        return cfg.PLAYWRIGHT_DAILY_CAP_FLEX_T3
-    if normalized in {"flexible_t1", "flexible_t2", "flexible", "flex_t12"}:
-        return cfg.PLAYWRIGHT_DAILY_CAP_FLEX_T12
-    if normalized == "managed":
-        return cfg.PLAYWRIGHT_DAILY_CAP_MANAGED
+    mapping: dict[str, tuple[BillingPlan, PPPTier]] = {
+        "free": ("free", "tier_1"),
+        "flexible_t3": ("flexible", "tier_3"),
+        "tier3": ("flexible", "tier_3"),
+        "flex_t3": ("flexible", "tier_3"),
+        "flexible_t1": ("flexible", "tier_1"),
+        "flexible_t2": ("flexible", "tier_2"),
+        "flexible": ("flexible", "tier_1"),
+        "flex_t12": ("flexible", "tier_1"),
+        "managed": ("managed", "tier_1"),
+    }
+    if normalized in mapping:
+        billing_plan, ppp_tier = mapping[normalized]
+        return compute_daily_playwright_limit(billing_plan, ppp_tier, cfg)
     return cfg.HITL_MAX_DAILY_INTERRUPTS
+
+
+async def _resolve_tenant_daily_playwright_limit(
+    session: AsyncSession,
+    user_id: UUID,
+    settings: Settings,
+) -> int:
+    """Resolve daily Playwright cap from active `SubscriptionRow` or safe mode default."""
+    sub_limit = (
+        await session.execute(
+            select(SubscriptionRow.daily_playwright_limit)
+            .where(
+                SubscriptionRow.user_id == user_id,
+                SubscriptionRow.status == "active",
+            )
+            .order_by(SubscriptionRow.updated_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if sub_limit is not None:
+        return int(sub_limit)
+    if settings.AUTH_MODE == "single_tenant":
+        return settings.HITL_MAX_DAILY_INTERRUPTS
+    return compute_daily_playwright_limit("free", "tier_1", settings)
+
+
+def _next_utc_midnight(now: datetime) -> datetime:
+    utc_now = now.astimezone(UTC)
+    return utc_now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
 
 
 AtsPlatform = Literal[
@@ -507,107 +547,221 @@ class AtsRpcClient:
                 )
 
         # 1. Commit SUBMITTING + lease BEFORE external RPC dispatch (crash-recoverability invariant).
+        is_serverless = self._settings.PLAYWRIGHT_RPC_MODE == "serverless"
+        governor = BudgetGovernor(self._settings)
+        reserved_spend_id: UUID | None = None
         outcome_recorded = False
+        submitting_committed = False
         try:
-            async with session_factory() as session, session.begin():
-                job = (
-                    await session.execute(
-                        select(JobRow).where(JobRow.job_id == job_id).with_for_update()
-                    )
-                ).scalar_one_or_none()
-                if job is None:
-                    raise ValueError(f"Job {job_id} not found")
-                if job.state == JobState.SUBMITTING.value:
-                    raise ValueError(
-                        f"Job {job_id} already has an active or unreconciled SUBMITTING attempt"
-                    )
-                if getattr(job, "approved_at", None) is None:
-                    raise ValueError(f"Job {job_id} has no committed operator approval")
-                if getattr(job, "channel", None) != "playwright_ats":
-                    raise ValueError(
-                        f"Job {job_id} channel {getattr(job, 'channel', None)!r} is not authorized for playwright_ats"
-                    )
-                if job.state not in {
-                    JobState.VERIFIED.value,
-                    JobState.RETRY.value,
-                    JobState.CAPTCHA_PAUSED.value,
-                }:
-                    raise ValueError(
-                        f"Job {job_id} state {job.state!r} is not authorized for ATS submission"
-                    )
-                if str(target_url) != str(job.canonical_url):
-                    raise ValueError(
-                        f"Job {job_id} target_url does not match committed canonical_url"
-                    )
-                committed_pdf = getattr(job, "pdf_path", None)
-                if not isinstance(committed_pdf, str) or not committed_pdf.strip():
-                    raise ValueError(f"Job {job_id} has no committed pdf_path")
-                if pdf_path != committed_pdf:
-                    raise ValueError(f"Job {job_id} pdf_path does not match committed pdf_path")
-                if not bool(getattr(job, "approve_sensitive_fields", False)):
-                    approved_list = []
-                override = getattr(job, "screening_answers_override", None)
-                if isinstance(override, Mapping):
-                    # Per-job override takes precedence over base facts answers.
-                    for key, val in override.items():
-                        effective_answers[str(key)] = str(val)
-                if auto_submit:
-                    unapproved = [
-                        key
-                        for key in effective_answers
-                        if is_sensitive_field(key)
-                        and not is_sensitive_field_approved(key, approved_list)
-                    ]
-                    if unapproved:
+            try:
+                async with session_factory() as session, session.begin():
+                    job = (
+                        await session.execute(
+                            select(JobRow).where(JobRow.job_id == job_id).with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if job is None:
+                        raise ValueError(f"Job {job_id} not found")
+                    if job.state == JobState.SUBMITTING.value:
                         raise ValueError(
-                            "Unapproved sensitive screening answers cannot be auto-submitted: "
-                            + ", ".join(sorted(unapproved))
+                            f"Job {job_id} already has an active or unreconciled SUBMITTING attempt"
                         )
-                if self._settings.PLAYWRIGHT_RPC_MODE == "serverless":
-                    governor = BudgetGovernor(self._settings)
-                    est_cost = 60.0 * self._settings.PLAYWRIGHT_SERVERLESS_COST_PER_SECOND_USD
-                    try:
-                        await governor.check_playwright_serverless_allowed(
-                            session, estimated_cost_usd=est_cost
+                    if getattr(job, "approved_at", None) is None:
+                        raise ValueError(f"Job {job_id} has no committed operator approval")
+                    if getattr(job, "channel", None) != "playwright_ats":
+                        raise ValueError(
+                            f"Job {job_id} channel {getattr(job, 'channel', None)!r} is not authorized for playwright_ats"
                         )
-                    except BudgetExceededError as exc:
-                        logger.warning(
-                            "playwright_serverless_budget_throttled",
-                            job_id=str(job_id),
-                            scope=exc.scope,
-                            spent_usd=round(exc.spent_usd, 4),
-                            limit_usd=exc.limit_usd,
-                            stage="ats_rpc_submit",
+                    if job.state not in {
+                        JobState.VERIFIED.value,
+                        JobState.RETRY.value,
+                        JobState.CAPTCHA_PAUSED.value,
+                    }:
+                        raise ValueError(
+                            f"Job {job_id} state {job.state!r} is not authorized for ATS submission"
                         )
-                        defer_until = datetime.now(UTC) + timedelta(hours=1)
-                        updated = await transition_job_state(
+                    if str(target_url) != str(job.canonical_url):
+                        raise ValueError(
+                            f"Job {job_id} target_url does not match committed canonical_url"
+                        )
+                    committed_pdf = getattr(job, "pdf_path", None)
+                    if not isinstance(committed_pdf, str) or not committed_pdf.strip():
+                        raise ValueError(f"Job {job_id} has no committed pdf_path")
+                    if pdf_path != committed_pdf:
+                        raise ValueError(f"Job {job_id} pdf_path does not match committed pdf_path")
+                    if not bool(getattr(job, "approve_sensitive_fields", False)):
+                        approved_list = []
+                    override = getattr(job, "screening_answers_override", None)
+                    if isinstance(override, Mapping):
+                        # Per-job override takes precedence over base facts answers.
+                        for key, val in override.items():
+                            effective_answers[str(key)] = str(val)
+                    if auto_submit:
+                        unapproved = [
+                            key
+                            for key in effective_answers
+                            if is_sensitive_field(key)
+                            and not is_sensitive_field_approved(key, approved_list)
+                        ]
+                        if unapproved:
+                            raise ValueError(
+                                "Unapproved sensitive screening answers cannot be auto-submitted: "
+                                + ", ".join(sorted(unapproved))
+                            )
+                    now = datetime.now(UTC)
+                    job_user_id: UUID | None = getattr(job, "user_id", None)
+                    if is_serverless and job_user_id is not None:
+                        daily_cap = await _resolve_tenant_daily_playwright_limit(
+                            session, job_user_id, self._settings
+                        )
+                        daily_used = await count_daily_playwright_attempts_pg(
+                            session, user_id=job_user_id, now=now
+                        )
+                        if daily_cap <= 0 or daily_used >= daily_cap:
+                            defer_until = _next_utc_midnight(now)
+                            logger.warning(
+                                "playwright_rate_limited",
+                                job_id=str(job_id),
+                                reason="daily_cap_exceeded",
+                                daily_used=daily_used,
+                                daily_cap=daily_cap,
+                                retry_after=defer_until.isoformat(),
+                                stage="ats_rpc_submit",
+                            )
+                            if job.state == JobState.RETRY.value:
+                                job.next_retry_at = defer_until
+                                job.lease_owner = None
+                                job.lease_expires_at = None
+                                job.updated_at = now
+                                final_state = JobState.RETRY
+                            else:
+                                updated = await transition_job_state(
+                                    session,
+                                    job_id,
+                                    JobState.RETRY,
+                                    stage="playwright_daily_cap_deferred",
+                                    next_retry_at=defer_until,
+                                    clear_lease=True,
+                                )
+                                final_state = JobState(updated.state)
+                            return AtsSubmissionOutcome(
+                                job_id=job_id,
+                                rpc_status="RATE_LIMITED",
+                                job_state=final_state,
+                            )
+
+                        burst_ok, burst_retry_after = await check_playwright_burst_limit_pg(
                             session,
-                            job_id,
-                            JobState.RETRY,
-                            stage="playwright_serverless_budget_throttled",
-                            next_retry_at=defer_until,
-                            clear_lease=True,
+                            user_id=job_user_id,
+                            max_submits=self._settings.PLAYWRIGHT_BURST_MAX_SUBMITS,
+                            window_seconds=self._settings.PLAYWRIGHT_BURST_WINDOW_SECONDS,
+                            now=now,
                         )
-                        return AtsSubmissionOutcome(
+                        if not burst_ok:
+                            defer_until = burst_retry_after or (
+                                now
+                                + timedelta(seconds=self._settings.PLAYWRIGHT_BURST_WINDOW_SECONDS)
+                            )
+                            logger.warning(
+                                "playwright_rate_limited",
+                                job_id=str(job_id),
+                                reason="burst_cap_exceeded",
+                                max_submits=self._settings.PLAYWRIGHT_BURST_MAX_SUBMITS,
+                                window_seconds=self._settings.PLAYWRIGHT_BURST_WINDOW_SECONDS,
+                                retry_after=defer_until.isoformat(),
+                                stage="ats_rpc_submit",
+                            )
+                            if job.state == JobState.RETRY.value:
+                                job.next_retry_at = defer_until
+                                job.lease_owner = None
+                                job.lease_expires_at = None
+                                job.updated_at = now
+                                final_state = JobState.RETRY
+                            else:
+                                updated = await transition_job_state(
+                                    session,
+                                    job_id,
+                                    JobState.RETRY,
+                                    stage="playwright_burst_cap_deferred",
+                                    next_retry_at=defer_until,
+                                    clear_lease=True,
+                                )
+                                final_state = JobState(updated.state)
+                            return AtsSubmissionOutcome(
+                                job_id=job_id,
+                                rpc_status="RATE_LIMITED",
+                                job_state=final_state,
+                            )
+
+                    if is_serverless:
+                        est_cost = 60.0 * self._settings.PLAYWRIGHT_SERVERLESS_COST_PER_SECOND_USD
+                        try:
+                            reserved_spend_id = await governor.reserve_playwright_serverless(
+                                session,
+                                estimated_cost_usd=est_cost,
+                                job_id=job_id,
+                                user_id=job_user_id,
+                                now=now,
+                            )
+                        except BudgetExceededError as exc:
+                            logger.warning(
+                                "playwright_serverless_budget_throttled",
+                                job_id=str(job_id),
+                                scope=exc.scope,
+                                spent_usd=round(exc.spent_usd, 4),
+                                limit_usd=exc.limit_usd,
+                                stage="ats_rpc_submit",
+                            )
+                            defer_until = now + timedelta(hours=1)
+                            if job.state == JobState.RETRY.value:
+                                job.next_retry_at = defer_until
+                                job.lease_owner = None
+                                job.lease_expires_at = None
+                                job.updated_at = now
+                                final_state = JobState.RETRY
+                            else:
+                                updated = await transition_job_state(
+                                    session,
+                                    job_id,
+                                    JobState.RETRY,
+                                    stage="playwright_serverless_budget_throttled",
+                                    next_retry_at=defer_until,
+                                    clear_lease=True,
+                                )
+                                final_state = JobState(updated.state)
+                            return AtsSubmissionOutcome(
+                                job_id=job_id,
+                                rpc_status="BUDGET_THROTTLED",
+                                job_state=final_state,
+                            )
+                    lease_expires = now + timedelta(seconds=max(60, int(self._timeout) + 30))
+                    job.lease_owner = attempt_lease_owner
+                    job.lease_expires_at = lease_expires
+                    await transition_job_state(
+                        session,
+                        job_id,
+                        JobState.SUBMITTING,
+                        stage="ats_rpc_pre_dispatch",
+                        clear_lease=False,
+                        channel="playwright_ats",
+                    )
+                submitting_committed = True
+            except BaseException:
+                if reserved_spend_id is not None and not submitting_committed:
+                    async with session_factory() as rel_session:
+                        await governor.settle_reservation(
+                            rel_session,
+                            spend_id=reserved_spend_id,
+                            status="released",
+                            stage="playwright_submit",
+                            model_or_provider="playwright_serverless",
                             job_id=job_id,
-                            rpc_status="BUDGET_THROTTLED",
-                            job_state=JobState(updated.state),
+                            route="serverless",
+                            service="playwright_serverless",
                         )
-                now = datetime.now(UTC)
-                lease_expires = now + timedelta(seconds=max(60, int(self._timeout) + 30))
-                job.lease_owner = attempt_lease_owner
-                job.lease_expires_at = lease_expires
-                await transition_job_state(
-                    session,
-                    job_id,
-                    JobState.SUBMITTING,
-                    stage="ats_rpc_pre_dispatch",
-                    clear_lease=False,
-                    channel="playwright_ats",
-                )
+                raise
 
             # 2. Dispatch RPC; NEVER retry /rpc/submit — route any error/timeout to SUBMIT_UNKNOWN.
-            is_serverless = self._settings.PLAYWRIGHT_RPC_MODE == "serverless"
             submit_payload: dict[str, Any] = {
                 "job_id": str(job_id),
                 "ats_platform": ats_platform,
@@ -636,6 +790,23 @@ class AtsRpcClient:
                 resp.raise_for_status()
                 rpc_result = PlaywrightSubmitRpcResponse.model_validate(resp.json())
             except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+                elapsed_est = (
+                    max(0.0, time.monotonic() - rpc_started)
+                    * self._settings.PLAYWRIGHT_SERVERLESS_COST_PER_SECOND_USD
+                )
+                if is_serverless and reserved_spend_id is not None:
+                    async with session_factory() as rec_session:
+                        await governor.settle_reservation(
+                            rec_session,
+                            spend_id=reserved_spend_id,
+                            status="needs_reconciliation",
+                            stage="playwright_submit",
+                            model_or_provider="playwright_serverless",
+                            actual_cost_usd=elapsed_est,
+                            job_id=job_id,
+                            route="serverless",
+                            service="playwright_serverless",
+                        )
                 return await self._mark_submit_unknown(
                     session_factory,
                     job_id=job_id,
@@ -643,6 +814,23 @@ class AtsRpcClient:
                     attempt_lease_owner=attempt_lease_owner,
                 )
             except asyncio.CancelledError:
+                elapsed_est = (
+                    max(0.0, time.monotonic() - rpc_started)
+                    * self._settings.PLAYWRIGHT_SERVERLESS_COST_PER_SECOND_USD
+                )
+                if is_serverless and reserved_spend_id is not None:
+                    async with session_factory() as rec_session:
+                        await governor.settle_reservation(
+                            rec_session,
+                            spend_id=reserved_spend_id,
+                            status="needs_reconciliation",
+                            stage="playwright_submit",
+                            model_or_provider="playwright_serverless",
+                            actual_cost_usd=elapsed_est,
+                            job_id=job_id,
+                            route="serverless",
+                            service="playwright_serverless",
+                        )
                 await self._mark_submit_unknown(
                     session_factory,
                     job_id=job_id,
@@ -664,16 +852,31 @@ class AtsRpcClient:
             ledger_written = False
             async with session_factory() as session, session.begin():
                 if is_serverless:
-                    await BudgetGovernor(self._settings).record_spend(
-                        session,
-                        service="playwright_serverless",
-                        stage="playwright_submit",
-                        model_or_provider="playwright_serverless",
-                        cost_usd=rpc_elapsed_s
-                        * self._settings.PLAYWRIGHT_SERVERLESS_COST_PER_SECOND_USD,
-                        job_id=job_id,
-                        route="serverless",
+                    actual_cost = (
+                        rpc_elapsed_s * self._settings.PLAYWRIGHT_SERVERLESS_COST_PER_SECOND_USD
                     )
+                    if reserved_spend_id is not None:
+                        await governor.settle_reservation(
+                            session,
+                            spend_id=reserved_spend_id,
+                            status="settled",
+                            stage="playwright_submit",
+                            model_or_provider="playwright_serverless",
+                            actual_cost_usd=actual_cost,
+                            job_id=job_id,
+                            route="serverless",
+                            service="playwright_serverless",
+                        )
+                    else:
+                        await governor.record_spend(
+                            session,
+                            service="playwright_serverless",
+                            stage="playwright_submit",
+                            model_or_provider="playwright_serverless",
+                            cost_usd=actual_cost,
+                            job_id=job_id,
+                            route="serverless",
+                        )
                 job = (
                     await session.execute(
                         select(JobRow).where(JobRow.job_id == job_id).with_for_update()

@@ -619,6 +619,11 @@ class PipelineRunner:
             settings=self._settings,
             llm_router=self._router,
         )
+        # Single shared semaphore bounding concurrent Playwright submit RPCs to match
+        # Fly max_machines_running (serverless) or 1 (local). For Stage 2+ multi-worker
+        # scaling, replace with a Postgres count of state='SUBMITTING' AND channel='playwright_ats'
+        # (or a distributed Redis semaphore).
+        self._playwright_semaphore = asyncio.Semaphore(self._settings.PLAYWRIGHT_MAX_CONCURRENCY)
 
     async def process_job(self, job: JobRow) -> None:
         """Advance a single claimed `JobRow` through the pipeline until a HITL/terminal state."""
@@ -714,16 +719,17 @@ class PipelineRunner:
                     if target_url != db_job.canonical_url:
                         db_job.canonical_url = target_url
 
-                await self._ats_client.submit_application(
-                    self._sf,
-                    job_id=job_id,
-                    ats_platform="generic_form",
-                    target_url=target_url,
-                    pdf_path=job.pdf_path,
-                    screening_answers=mapping.answers,
-                    auto_submit=False,  # ADR-010: hard-enforced handoff-only
-                    approved_sensitive_fields=approved_sensitive,
-                )
+                async with self._playwright_semaphore:
+                    await self._ats_client.submit_application(
+                        self._sf,
+                        job_id=job_id,
+                        ats_platform="generic_form",
+                        target_url=target_url,
+                        pdf_path=job.pdf_path,
+                        screening_answers=mapping.answers,
+                        auto_submit=False,  # ADR-010: hard-enforced handoff-only
+                        approved_sensitive_fields=approved_sensitive,
+                    )
                 return
 
             if ats_platform is not None:
@@ -742,16 +748,17 @@ class PipelineRunner:
                     phone=contact_phone,
                     include_sensitive=bool(getattr(job, "approve_sensitive_fields", False)),
                 )
-                await self._ats_client.submit_application(
-                    self._sf,
-                    job_id=job_id,
-                    ats_platform=ats_platform,
-                    target_url=job.canonical_url,
-                    pdf_path=job.pdf_path,
-                    screening_answers=screening_answers,
-                    auto_submit=self._settings.AUTO_SUBMIT,
-                    approved_sensitive_fields=approved_sensitive,
-                )
+                async with self._playwright_semaphore:
+                    await self._ats_client.submit_application(
+                        self._sf,
+                        job_id=job_id,
+                        ats_platform=ats_platform,
+                        target_url=job.canonical_url,
+                        pdf_path=job.pdf_path,
+                        screening_answers=screening_answers,
+                        auto_submit=self._settings.AUTO_SUBMIT,
+                        approved_sensitive_fields=approved_sensitive,
+                    )
             return
 
         try:
@@ -1138,7 +1145,7 @@ async def run_worker(
         ],
         handler=runner.process_job,
         lease_seconds=180,
-        batch_size=5,
+        batch_size=max(5, cfg.PLAYWRIGHT_MAX_CONCURRENCY),
         fallback_poll_seconds=10.0,
     )
 
