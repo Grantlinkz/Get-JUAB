@@ -91,6 +91,7 @@ services:
       - juab_core_egress
 
   juab-playwright:
+    profiles: ["local-playwright"]
     build:
       context: ./playwright_runner
       dockerfile: Dockerfile
