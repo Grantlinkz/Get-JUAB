@@ -9,6 +9,7 @@ const ALLOWED_TENANT_PREFIXES = [
   "v1/leads",
   "v1/resumes",
   "v1/me",
+  "v1/api-keys",
   "v1/billing",
   "v1/observability/summary",
 ];
