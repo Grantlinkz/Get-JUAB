@@ -40,6 +40,24 @@ This document is the authoritative specification for all FastAPI operational/adm
 | `POST` | `/v1/leads/resolve-no-channel` | Trigger an on-demand `ChannelResolver` sweep over `NO_CHANNEL` leads (single `job_id` or bounded batch) | Tailscale Admin |
 | `POST` | `/v1/ingest/telegram` | Ingest a Telegram Bot API `Update` payload into `tier_c` discovery (fail-closed allowlist) | Tailscale Admin |
 | `POST` | `/v1/webhooks/resend` | Signed Resend delivery/bounce/complaint webhook handler (`401` on bad signature, `422` on invalid payload envelope) | Signed Webhook |
+| `GET` | `/v1/me` | Return authenticated tenant profile, region, model choices, plan, and active quotas (`MeProfileResponse`) | `ClerkBearerAuth` |
+| `POST` | `/v1/me/onboarding` | Complete post-signup country, IANA timezone, working hours, and niche-board onboarding | `ClerkBearerAuth` |
+| `PATCH` | `/v1/me` | Update tenant preferences (ADR-002 cross-family, benchmarked model allowlist, admin-only `local` mode, locked `auto_submit`) | `ClerkBearerAuth` |
+| `GET` | `/v1/me/facts` | Return tenant-scoped `candidate_facts` (decrypting sensitive fields in memory only) | `ClerkBearerAuth` |
+| `PUT` | `/v1/me/facts` | Persist tenant-scoped `candidate_facts` (AES-256-GCM encrypted sensitive payload) | `ClerkBearerAuth` |
+| `GET` | `/v1/me/archetypes` | List tenant-scoped target role archetypes (pinned `text-embedding-3-small` 1536-dim) | `ClerkBearerAuth` |
+| `PUT` | `/v1/me/archetypes` | Replace tenant target role archetypes | `ClerkBearerAuth` |
+| `GET` | `/v1/api-keys` | List masked write-only BYOK LLM key metadata (`openai`, `anthropic`, `gemini` only) | `ClerkBearerAuth` |
+| `PUT` | `/v1/api-keys/{provider}` | Encrypt and upsert BYOK LLM key (write-only; forbids custom `base_url`) | `ClerkBearerAuth` |
+| `POST` | `/v1/api-keys/{provider}/verify` | Rate-limited (`5/min`) fixed-endpoint key verification; scrubs secret from errors | `ClerkBearerAuth` |
+| `DELETE` | `/v1/api-keys/{provider}` | Delete tenant BYOK LLM key from `user_api_keys` | `ClerkBearerAuth` |
+| `GET` | `/v1/billing/plans` | Resolve eligible PPP tier, currency, gateway, and quotas via 3-signal verification | `ClerkBearerAuth` |
+| `POST` | `/v1/billing/checkout` | Server-resolved checkout session (`Idempotency-Key` required, rate-limited `10/min`) | `ClerkBearerAuth` |
+| `GET` | `/v1/billing/subscription` | Return normalized active subscription and remaining quotas | `ClerkBearerAuth` |
+| `POST` | `/v1/webhooks/clerk` | Svix HMAC-SHA256 verified, idempotent Clerk webhook (`user.created`/`updated`/`deleted`) | Signed Webhook |
+| `POST` | `/v1/webhooks/paddle` | `Paddle-Signature` verified, idempotent Paddle MoR webhook | Signed Webhook |
+| `POST` | `/v1/webhooks/paystack` | `x-paystack-signature` (HMAC-SHA512) verified, idempotent Paystack webhook | Signed Webhook |
+| `POST` | `/v1/webhooks/flutterwave` | `verif-hash` verified, idempotent Flutterwave webhook | Signed Webhook |
 | `GET` | `/v1/observability/summary` | Pipeline funnel, unit economics (`<= $50/mo`, daily spend), NLI/geo quality, and connector health (`ObservabilitySummary`) | Tailscale Admin |
 
 ---
