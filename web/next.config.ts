@@ -30,6 +30,7 @@ loadRootEnv();
 
 const nextConfig: NextConfig = {
   output: "standalone",
+  outputFileTracingRoot: path.resolve(process.cwd()),
 };
 
 export default nextConfig;
