@@ -2,7 +2,7 @@
 
 - **Remaining Runtime Cutover Assumptions**:
   - Production env sets `PLAYWRIGHT_RPC_MODE=serverless`, `PLAYWRIGHT_MAX_CONCURRENCY=5`, and `JUAB_HANDOFF_BASE_URL` (defaults remain `local` / `1`).
-  - Fly.io deploy runs `fly scale count 5 --max-per-region 5` (cannot be declared in `playwright_runner/fly.toml`).
+  - Fly.io deploy runs `fly scale count 5 --max-per-region 5`.
 
 ---
 
@@ -42,9 +42,9 @@ Advance through each stage only when real usage crosses its **upgrade trigger**.
 - Single-transaction PostgreSQL queue (`FOR UPDATE SKIP LOCKED` + `lease_expires_at` + reaper).
 
 **What to tune as you grow from 50 → 500 users:**
-- Since `juab-playwright` is already behind `profiles: ["local-playwright"]`, raise `juab-db` `mem_limit` from `768m` (e.g., to `1536m` for higher `shared_buffers` / HNSW index cache) and `juab-worker` `mem_limit` from `768m` (e.g., to `1024m`). Move artifacts off inline base64 to S3/R2 if worker peak RSS spikes under `PLAYWRIGHT_MAX_CONCURRENCY=5` alongside WeasyPrint.
+- `juab-db` (`1536m`) and `juab-worker` (`1024m`) are already sized in `docker-compose.yml` (with `local-playwright` disabled by default). Move artifacts off inline base64 to S3/R2 if worker peak RSS spikes under `PLAYWRIGHT_MAX_CONCURRENCY=5` alongside WeasyPrint.
 - Prefer Fly private networking (WireGuard / 6pn / Tailscale) alongside HMAC-SHA256 RPC auth (`PLAYWRIGHT_RPC_SECRET`).
-- Raise `PLAYWRIGHT_SERVERLESS_MONTHLY_CAP_USD` from `$5.00/mo` proportionally with paid MRR (keeping browser compute a small fraction of plan revenue).
+- Raise the platform-wide `PLAYWRIGHT_SERVERLESS_MONTHLY_CAP_USD` proportionally at **≤ 5% of paid MRR** (`$5/mo` for 1–50 paid users, `$15–$25/mo` for 50–200, `$40–$60/mo` for 200–500; values `> $50` require `AUTH_MODE=clerk`).
 - Monitor `cold_start_suspected` latency, `SUBMIT_UNKNOWN` rate, `needs_reconciliation` spend entries, and queue wait times.
 
 **Upgrade trigger to Stage 2:**
