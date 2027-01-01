@@ -152,13 +152,7 @@ async def check_url_freshness(
 ) -> FreshnessResult:
     """Verify whether a job URL is live, redirecting cleanly, expired, or bot-blocked."""
     render_platform = _infer_render_platform(url)
-    if render_platform is not None and render_client is not None:
-        return await _verify_via_render_client(
-            canonicalize_url(url),
-            render_client=render_client,
-            ats_platform=render_platform,
-        )
-
+    # Try public HTTP freshness check first so live pages do not require an application session.
     try:
         if client is not None:
             resp = await client.get(url, follow_redirects=True, timeout=timeout_seconds)
@@ -166,11 +160,28 @@ async def check_url_freshness(
             async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=True) as local:
                 resp = await local.get(url)
     except httpx.HTTPError:
+        if render_platform is not None and render_client is not None:
+            return await _verify_via_render_client(
+                canonicalize_url(url),
+                render_client=render_client,
+                ats_platform=render_platform,
+            )
         return FreshnessResult(
             status="FAILED",
             final_url=canonicalize_url(url),
             http_status=None,
             next_state=JobState.RETRY,
+        )
+
+    if (
+        render_platform is not None
+        and render_client is not None
+        and resp.status_code in {403, 429, 503}
+    ):
+        return await _verify_via_render_client(
+            canonicalize_url(url),
+            render_client=render_client,
+            ats_platform=render_platform,
         )
 
     final_url = canonicalize_url(str(resp.url))

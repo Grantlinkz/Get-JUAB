@@ -93,6 +93,9 @@ VALID_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
         {
             JobState.AWAITING_APPROVAL,
             JobState.NO_CHANNEL,
+            JobState.DUPLICATE_APPLIED,
+            JobState.CAPTCHA_PAUSED,
+            JobState.PAUSED_QUESTION,
             JobState.SUBMITTING,
             JobState.SENDING,
             JobState.EXPIRED,
@@ -114,6 +117,7 @@ VALID_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
     JobState.NO_CHANNEL: frozenset(
         {
             JobState.AWAITING_APPROVAL,
+            JobState.DUPLICATE_APPLIED,
             JobState.SUBMITTED,
             JobState.CONFIRMED,
             JobState.EXPIRED,
@@ -187,6 +191,8 @@ VALID_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
             JobState.VERIFIED,
             JobState.AWAITING_APPROVAL,
             JobState.NO_CHANNEL,
+            JobState.CAPTCHA_PAUSED,
+            JobState.PAUSED_QUESTION,
             JobState.SUBMITTING,
             JobState.SENDING,
             JobState.SUBMIT_UNKNOWN,

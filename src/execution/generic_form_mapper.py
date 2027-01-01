@@ -91,24 +91,28 @@ def _deterministic_match(field: ExtractedFormField, lookup: dict[str, str]) -> s
             continue
         if cand in lookup:
             return lookup[cand]
-    combined = " ".join(c for c in candidates if c)
-    if "first" in combined and "name" in combined:
+    tokens = set(combined.split("_"))
+    if "first" in tokens and "name" in tokens:
         return lookup.get("first_name")
-    if "last" in combined and "name" in combined:
+    if "last" in tokens and "name" in tokens:
         return lookup.get("last_name")
-    if ("full" in combined and "name" in combined) or combined == "name":
+    if ("full" in tokens and "name" in tokens) or combined == "name":
         return lookup.get("full_name")
-    if "email" in combined:
+    if "email" in tokens:
         return lookup.get("email")
-    if "phone" in combined or "mobile" in combined or "tel" in combined:
+    if tokens & {"phone", "telephone", "mobile", "tel"}:
         return lookup.get("phone")
-    if "linkedin" in combined:
+    if "linkedin" in tokens:
         return lookup.get("linkedin_url")
-    if "github" in combined:
+    if "github" in tokens:
         return lookup.get("github_url")
-    if "location" in combined or "city" in combined or "country" in combined:
+    if "city" in tokens and "location" not in tokens:
+        return lookup.get("city")
+    if "country" in tokens and "location" not in tokens:
+        return lookup.get("country")
+    if "location" in tokens:
         return lookup.get("location")
-    if "timezone" in combined:
+    if "timezone" in tokens:
         return lookup.get("timezone")
     return None
 
@@ -145,13 +149,13 @@ class GenericFormMapper:
         for field in fields:
             if field.is_file_upload:
                 continue
-            if field.field_key in answers and str(answers[field.field_key]).strip():
-                continue
-            if not include_sensitive and (
-                is_sensitive_field(field.field_key) or is_sensitive_field(field.label)
-            ):
+            is_sensitive = is_sensitive_field(field.field_key) or is_sensitive_field(field.label)
+            if not include_sensitive and is_sensitive:
+                answers.pop(field.field_key, None)
                 if field.required:
                     unmatched_required.append(field)
+                continue
+            if field.field_key in answers and str(answers[field.field_key]).strip():
                 continue
             matched = _deterministic_match(field, lookup)
             if matched is not None and matched.strip():
@@ -159,8 +163,14 @@ class GenericFormMapper:
             elif field.required:
                 unmatched_required.append(field)
 
+        llm_candidates = [
+            field
+            for field in unmatched_required
+            if include_sensitive
+            or not (is_sensitive_field(field.field_key) or is_sensitive_field(field.label))
+        ]
         if (
-            unmatched_required
+            llm_candidates
             and self._settings.GENERIC_FORM_LLM_MAPPING
             and self._llm_router is not None
         ):
@@ -168,13 +178,19 @@ class GenericFormMapper:
                 session,
                 job_id=job_id,
                 trace_id=trace_id,
-                fields=unmatched_required,
+                fields=llm_candidates,
                 facts=facts,
                 resume=resume,
                 include_sensitive=include_sensitive,
             )
             still_missing: list[ExtractedFormField] = []
             for field in unmatched_required:
+                is_sensitive = is_sensitive_field(field.field_key) or is_sensitive_field(
+                    field.label
+                )
+                if not include_sensitive and is_sensitive:
+                    still_missing.append(field)
+                    continue
                 val = llm_mapped.get(field.field_key)
                 if val is not None and str(val).strip():
                     answers[field.field_key] = str(val).strip()

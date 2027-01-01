@@ -484,20 +484,29 @@ class PoliteBoardCrawler:
                 raise httpx.HTTPError(f"Blocked unsafe URL: {url}")
             parsed = urlparse(url.strip())
             hostname = (parsed.hostname or "").strip()
-            target_ip = resolved_ips[0]
-            ip_host = f"[{target_ip}]" if ":" in target_ip else target_ip
-            pinned_netloc = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
-            pinned_url = parsed._replace(netloc=pinned_netloc).geturl()
             pinned_headers = {**headers, "Host": parsed.netloc}
             extensions: dict[str, Any] = (
                 {"sni_hostname": hostname} if parsed.scheme.lower() == "https" else {}
             )
+            last_error: httpx.HTTPError | None = None
+            resp = None
             async with httpx.AsyncClient(timeout=self._timeout, follow_redirects=False) as client:
-                resp = await client.get(
-                    pinned_url,
-                    headers=pinned_headers,
-                    extensions=extensions,
-                )
+                for target_ip in resolved_ips:
+                    ip_host = f"[{target_ip}]" if ":" in target_ip else target_ip
+                    pinned_netloc = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
+                    pinned_url = parsed._replace(netloc=pinned_netloc).geturl()
+                    try:
+                        resp = await client.get(
+                            pinned_url,
+                            headers=pinned_headers,
+                            extensions=extensions,
+                        )
+                        break
+                    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                        last_error = exc
+            if resp is None:
+                assert last_error is not None
+                raise last_error
         location = (
             resp.headers.get("location") if resp.status_code in {301, 302, 303, 307, 308} else None
         )

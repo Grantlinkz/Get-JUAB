@@ -988,6 +988,9 @@ class PipelineRunner:
                             row.ats_platform = resolved.ats_platform
                             if resolved.resolved_url:
                                 row.canonical_url = resolved.resolved_url
+                                row.employer_entity = extract_employer_entity(
+                                    row.company_name, resolved.resolved_url
+                                )
                         elif resolved.channel == "resend_email" and resolved.recipient_email:
                             channel = "resend_email"
                             row.recipient_email = resolved.recipient_email

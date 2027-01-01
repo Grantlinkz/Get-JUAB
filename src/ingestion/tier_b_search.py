@@ -158,6 +158,7 @@ class TierBSearchClient:
                 spent_usd=round(exc.spent_usd, 4),
                 stage="tier_b_search",
             )
+            self._last_search_status: str = "throttled"
             return ([], False)
 
         headers = {
@@ -192,6 +193,7 @@ class TierBSearchClient:
                 error=type(exc).__name__,
                 stage="tier_b_search",
             )
+            self._last_search_status = "http_error"
             return ([], False)
 
         organic_results = body.get("organic", []) if isinstance(body, dict) else []
@@ -232,6 +234,7 @@ class TierBSearchClient:
             )
         )
         await session.execute(stmt)
+        self._last_search_status = "ok"
         return (clean_results, False)
 
     async def search_dork(
@@ -251,12 +254,17 @@ class TierBSearchClient:
         )
         jobs = parse_serper_results(organic, trace_id=trace_id)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
-        status_label: Literal["ok", "empty", "cache_hit"] = (
-            "cache_hit" if cache_hit else ("ok" if jobs else "empty")
-        )
         self._health.record_fetch(
             "serper_dork",
-            status=status_label,
+            status=(
+                "cache_hit"
+                if cache_hit
+                else (
+                    getattr(self, "_last_search_status", "ok")  # type: ignore[arg-type]
+                    if getattr(self, "_last_search_status", "ok") in {"throttled", "http_error"}
+                    else ("ok" if jobs else "empty")
+                )
+            ),
             yielded=len(jobs),
             unique_yielded=len(jobs),
             latency_ms=elapsed_ms,

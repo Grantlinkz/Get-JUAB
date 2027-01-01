@@ -609,8 +609,14 @@ class AtsRpcClient:
                     job_state=final_state,
                 )
 
-        # 1. Commit SUBMITTING + lease BEFORE external RPC dispatch (crash-recoverability invariant).
+        # 0. In serverless mode, encode & validate PDF BEFORE transitioning to SUBMITTING.
         is_serverless = self._settings.PLAYWRIGHT_RPC_MODE == "serverless"
+        pdf_b64: str | None = None
+        pdf_sha256: str | None = None
+        if is_serverless:
+            pdf_b64, pdf_sha256 = self._encode_pdf_inline(pdf_path)
+
+        # 1. Commit SUBMITTING + lease BEFORE external RPC dispatch (crash-recoverability invariant).
         governor = BudgetGovernor(self._settings)
         reserved_spend_id: UUID | None = None
         outcome_recorded = False
@@ -834,7 +840,7 @@ class AtsRpcClient:
                 "approved_sensitive_fields": approved_list,
             }
             if is_serverless:
-                pdf_b64, pdf_sha256 = self._encode_pdf_inline(pdf_path)
+                assert pdf_b64 is not None and pdf_sha256 is not None
                 submit_payload["pdf_bytes_b64"] = pdf_b64
                 submit_payload["pdf_sha256"] = pdf_sha256
                 submit_payload["return_screenshot_inline"] = True
@@ -907,11 +913,20 @@ class AtsRpcClient:
             rpc_elapsed_s = max(0.0, time.monotonic() - rpc_started)
             screenshot_path_out = rpc_result.confirmation_screenshot_path
             if is_serverless and rpc_result.confirmation_screenshot_b64:
-                persisted = self._persist_inline_screenshot(
-                    job_id, rpc_result.confirmation_screenshot_b64
-                )
-                if persisted is not None:
-                    screenshot_path_out = persisted
+                try:
+                    persisted = self._persist_inline_screenshot(
+                        job_id, rpc_result.confirmation_screenshot_b64
+                    )
+                    if persisted is not None:
+                        screenshot_path_out = persisted
+                except OSError as exc:
+                    logger.warning(
+                        "inline_screenshot_persist_failed",
+                        job_id=str(job_id),
+                        error_type=type(exc).__name__,
+                        stage="ats_rpc_submit",
+                    )
+                    screenshot_path_out = None
 
             # 3. Map RPC status -> JobState in PostgreSQL.
             ledger_written = False
@@ -1094,6 +1109,9 @@ class AtsRpcClient:
                             final_state = JobState.NO_CHANNEL
                         else:
                             resolved_canonical = canonicalize_url(raw_redirect)
+                            target_employer_entity = extract_employer_entity(
+                                job.company_name, resolved_canonical
+                            )
                             dedup_res = await ThreeLayerDeduplicator(
                                 settings=self._settings
                             ).evaluate(
@@ -1103,9 +1121,7 @@ class AtsRpcClient:
                                     canonical_url=resolved_canonical,
                                     ats_req_id=job.ats_req_id,
                                     content_hash=job.content_hash,
-                                    employer_entity=extract_employer_entity(
-                                        job.company_name, resolved_canonical
-                                    ),
+                                    employer_entity=target_employer_entity,
                                     normalized_role_title=job.normalized_role_title,
                                     recipient_email=job.recipient_email,
                                 ),
@@ -1123,6 +1139,7 @@ class AtsRpcClient:
                                 matched_platform = infer_ats_platform(resolved_canonical)
                                 if matched_platform is not None:
                                     job.canonical_url = resolved_canonical
+                                    job.employer_entity = target_employer_entity
                                     job.ats_platform = matched_platform
                                     job.approved_at = None
                                     await transition_job_state(
@@ -1137,6 +1154,7 @@ class AtsRpcClient:
                                 else:
                                     job.channel = None
                                     job.canonical_url = resolved_canonical
+                                    job.employer_entity = target_employer_entity
                                     job.reconcile_notes = f"offsite_redirect: {resolved_canonical}"
                                     await transition_job_state(
                                         session,
@@ -1148,6 +1166,7 @@ class AtsRpcClient:
                                     )
                                     final_state = JobState.NO_CHANNEL
                     else:
+                        job.channel = None
                         await transition_job_state(
                             session,
                             job_id,

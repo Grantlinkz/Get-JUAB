@@ -236,7 +236,10 @@ class ChannelResolver:
         *,
         stage: str,
     ) -> ChannelResolutionResult | None:
-        platform = infer_ats_platform(raw_url)
+        try:
+            platform = infer_ats_platform(raw_url)
+        except ValueError:
+            return None
         if platform not in _DEDICATED_ATS_PLATFORMS:
             return None
         if not self._url_validator(raw_url):
