@@ -55,13 +55,14 @@ docker compose --profile local-playwright up -d --build
 ```
 
 ### 2b. Deploy Serverless `juab-playwright` on Fly.io (Option B)
-Fly.io's `fly.toml` does not support a declarative `max_machines_running` field, so enforce the 5-machine ceiling explicitly during deploy:
+Fly.io's `fly.toml` does not support a declarative `max_machines_running` field, so set required secrets before the first deploy and enforce the 5-machine ceiling explicitly during deploy:
 ```bash
 cd playwright_runner
+fly secrets set JUAB_HANDOFF_BASE_URL=https://<your-juab-web-host> PLAYWRIGHT_RPC_SECRET=<strong-shared-secret>
 fly deploy
 fly scale count 5 --max-per-region 5
 ```
-Set `JUAB_HANDOFF_BASE_URL` and `PLAYWRIGHT_RPC_SECRET` via `fly secrets set` (never pass DB DSNs, LLM keys, Clerk keys, or `BYOK_MASTER_KEY`). In `juab-core` / `juab-worker`, set `PLAYWRIGHT_RPC_MODE=serverless`, `PLAYWRIGHT_MAX_CONCURRENCY=5`, and `JUAB_HANDOFF_BASE_URL`.
+Never pass DB DSNs, LLM keys, Clerk keys, or `BYOK_MASTER_KEY` to the runner. In `juab-core` and `juab-worker`, set `PLAYWRIGHT_RPC_MODE=serverless`, `PLAYWRIGHT_RPC_URL=https://<your-fly-app>.fly.dev`, the matching `PLAYWRIGHT_RPC_SECRET=<strong-shared-secret>`, `PLAYWRIGHT_MAX_CONCURRENCY=5`, and `JUAB_HANDOFF_BASE_URL`.
 
 ### 3. Local Python Development
 Requires Python `>= 3.12` (see [`pyproject.toml`](pyproject.toml)):

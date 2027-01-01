@@ -118,13 +118,13 @@ export default function LeadDetailPage() {
   };
   const auditMap = new Map(audits.map((a) => [a.source_bullet_id, a]));
 
-  const runAction = async (fn: () => Promise<void>, successText: string) => {
+  const runAction = async (fn: () => Promise<string | void>, successText: string) => {
     setSubmitting(true);
     setError(null);
     setStatusMessage(null);
     try {
-      await fn();
-      setStatusMessage(successText);
+      const msg = await fn();
+      setStatusMessage(msg ?? successText);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Action failed");
@@ -391,9 +391,13 @@ export default function LeadDetailPage() {
                   void runAction(
                     async () => {
                       const res = await resolveNoChannelLeads({ job_id: jobId });
-                      if (res.resolved_ats === 0 && res.resolved_email === 0) {
-                        throw new Error("No channel found on re-check");
+                      if (res.resolved_ats > 0 || res.resolved_email > 0) {
+                        return "Channel resolved and moved to AWAITING_APPROVAL";
                       }
+                      if (res.checked > 0 && res.still_no_channel === 0) {
+                        return "Lead resolved as duplicate and moved to DUPLICATE_APPLIED";
+                      }
+                      throw new Error("No channel found on re-check");
                     },
                     "Channel resolved and moved to AWAITING_APPROVAL",
                   )

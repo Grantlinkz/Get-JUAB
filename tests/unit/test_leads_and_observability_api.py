@@ -14,8 +14,9 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.auth import AuthenticatedTenant, get_current_tenant
 from src.core.config import Settings
-from src.core.db import AppliedLedgerRow, JobRow, TailoringAuditRow
+from src.core.db import LEGACY_TENANT_UUID, AppliedLedgerRow, JobRow, TailoringAuditRow
 from src.core.schemas.domain import JobState
 from src.main import create_app
 from src.queue.state_machine import transition_job_state
@@ -101,7 +102,18 @@ class _FakeSession:
                 return _FakeResult(
                     rows=[SimpleNamespace(total=total, nli_rejected=nli_rej, fallbacks=fallbacks)]
                 )
-            return _FakeResult(rows=audits)
+            params = stmt.compile().params
+            filtered_audits = list(audits)
+            for key, val in params.items():
+                if key.startswith("user_id"):
+                    filtered_audits = [
+                        a
+                        for a in filtered_audits
+                        if (getattr(a, "user_id", None) or LEGACY_TENANT_UUID) == val
+                    ]
+                elif key.startswith("job_id"):
+                    filtered_audits = [a for a in filtered_audits if a.job_id == val]
+            return _FakeResult(rows=filtered_audits)
 
         if "FROM spend_ledger" in sql_str:
             if "service IN" in sql_str:
@@ -136,6 +148,8 @@ class _FakeSession:
         for key, val in params.items():
             if key.startswith("job_id"):
                 jobs = [j for j in jobs if j.job_id == val]
+            elif key.startswith("user_id"):
+                jobs = [j for j in jobs if j.user_id == val]
             elif key.startswith("state"):
                 jobs = [j for j in jobs if j.state == val]
             elif key.startswith("channel"):
@@ -150,10 +164,12 @@ def _make_job(
     state: JobState = JobState.AWAITING_APPROVAL,
     channel: str | None = "playwright_ats",
     archetype: str | None = "backend_platform",
+    user_id: Any = LEGACY_TENANT_UUID,
 ) -> JobRow:
     now = datetime.now(UTC)
     return JobRow(
         job_id=uuid4(),
+        user_id=user_id,
         source_tier="tier_a",
         connector="greenhouse",
         canonical_url="https://boards.greenhouse.io/acme/jobs/123",
@@ -199,6 +215,20 @@ def _build_test_app(store: dict[str, Any], tmp_path: Path) -> tuple[FastAPI, _Fa
     facts_copy = tmp_path / "candidate_facts.json"
     facts_copy.write_text(facts_src, encoding="utf-8")
     app.state.candidate_facts_path = facts_copy
+
+    async def _default_tenant() -> AuthenticatedTenant:
+        return AuthenticatedTenant(
+            user_id=LEGACY_TENANT_UUID,
+            clerk_user_id="test_user",
+            email="test@example.com",
+            country="NG",
+            timezone="Africa/Lagos",
+            working_hours="09:00-18:00",
+            onboarding_completed=True,
+            plan="managed",
+        )
+
+    app.dependency_overrides[get_current_tenant] = _default_tenant
     return app, renderer
 
 
@@ -380,13 +410,15 @@ async def test_reject_geo_channel_screening_and_reconcile_endpoints(tmp_path: Pa
         assert store["applied_ledger"][0].job_id == unknown_job.job_id
 
         # Observability summary requires auth in clerk mode
-        unauth_obs = await client.get("/v1/observability/summary")
+        saved_override = app.dependency_overrides.pop(get_current_tenant, None)
+        try:
+            unauth_obs = await client.get("/v1/observability/summary")
+        finally:
+            if saved_override is not None:
+                app.dependency_overrides[get_current_tenant] = saved_override
         assert unauth_obs.status_code == 401
 
         # Observability summary with explicit tenant context and /metrics
-        from src.core.auth import AuthenticatedTenant, get_current_tenant
-        from src.core.db import LEGACY_TENANT_UUID
-
         async def _fake_tenant() -> AuthenticatedTenant:
             return AuthenticatedTenant(
                 user_id=LEGACY_TENANT_UUID,
@@ -394,6 +426,8 @@ async def test_reject_geo_channel_screening_and_reconcile_endpoints(tmp_path: Pa
                 email="test@example.com",
                 country="NG",
                 timezone="Africa/Lagos",
+                working_hours="09:00-18:00",
+                onboarding_completed=True,
                 plan="managed",
             )
 
@@ -424,6 +458,58 @@ async def test_state_machine_writes_applied_ledger_on_direct_confirmed() -> None
     assert job.state == JobState.CONFIRMED.value
     assert len(store["applied_ledger"]) == 1
     assert store["applied_ledger"][0].job_id == job.job_id
+
+
+@pytest.mark.asyncio
+async def test_two_tenant_lead_isolation(tmp_path: Path) -> None:
+    tenant_a = uuid4()
+    tenant_b = uuid4()
+    job_a = _make_job(state=JobState.AWAITING_APPROVAL, channel="playwright_ats", user_id=tenant_a)
+    pdf_file = tmp_path / "artifacts" / "a.pdf"
+    pdf_file.parent.mkdir(parents=True, exist_ok=True)
+    pdf_file.write_bytes(b"%PDF-1.4\n%tenant-a\n")
+    job_a.pdf_path = "a.pdf"
+    store: dict[str, Any] = {
+        "jobs": [job_a],
+        "audits": [],
+        "applied_ledger": [],
+        "daily_spend": 0.0,
+        "monthly_spend": 0.0,
+    }
+    app, _ = _build_test_app(store, tmp_path)
+
+    async def _as_tenant_b() -> AuthenticatedTenant:
+        return AuthenticatedTenant(
+            user_id=tenant_b,
+            clerk_user_id="user_b",
+            email="b@example.com",
+            country="NG",
+            timezone="Africa/Lagos",
+            working_hours="09:00-18:00",
+            onboarding_completed=True,
+            plan="managed",
+        )
+
+    app.dependency_overrides[get_current_tenant] = _as_tenant_b
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        assert (await client.get("/v1/leads")).json()["total"] == 0
+        assert (await client.get(f"/v1/leads/{job_a.job_id}/diff")).status_code == 404
+        assert (await client.get(f"/v1/leads/{job_a.job_id}/pdf")).status_code == 404
+        assert (
+            await client.post(
+                f"/v1/leads/{job_a.job_id}/approve",
+                json={"approve_sensitive_fields": False},
+            )
+        ).status_code == 404
+        assert (
+            await client.post(
+                f"/v1/leads/{job_a.job_id}/reject",
+                json={"reason": "cross-tenant attempt"},
+            )
+        ).status_code == 404
+        assert job_a.state == JobState.AWAITING_APPROVAL.value
 
 
 @pytest.mark.asyncio

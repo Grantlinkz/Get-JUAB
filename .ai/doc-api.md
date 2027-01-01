@@ -114,6 +114,11 @@ Called exclusively by `juab-core` over the internal Docker bridge (never exposed
   - `NO_CHANNEL`: Entered when neither an ATS playbook nor a recruiter email is found; exits via `POST /v1/leads/{job_id}/channel` $\rightarrow$ `AWAITING_APPROVAL`, `POST /v1/leads/{job_id}/reconcile` (`SUBMITTED` / `CONFIRMED`, recording `channel="manual_external"` in `applied_ledger`), or expires to `EXPIRED` after 7 days.
   - `RETRY`: Entered on transient network/LLM/SMTP errors with exponential backoff (`next_retry_at`); max `3` attempts before transitioning to `FAILED`.
   - `EXPIRED`: Entered when live-URL freshness fails (`404`/closed posting) or `GEO_REVIEW` / `AWAITING_APPROVAL` / `NO_CHANNEL` TTL (`7d`) lapses.
+- **Tenant Isolation & Security Contracts**:
+  - All `/v1/leads*` and `/v1/resumes*` endpoints require `ClerkBearerAuth` (`get_current_tenant`) and scope reads/writes to `user_id == tenant.user_id`.
+  - `user_ats_sessions` RLS (`0018_user_ats_sessions.py`) enforces `user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid` in both `USING` and `WITH CHECK` (matching `0016_postgres_rls_policies.py`).
+  - `email_outbox` rows record `user_id = job.user_id`, and `bounce_suppression` lookups are scoped by `(user_id, recipient_email)`.
+  - Playwright reservation daily/burst attempt checks execute inside the `pg_advisory_xact_lock(748201)` boundary in `BudgetGovernor.reserve_playwright_serverless`, and the outer `jobs` lock uses `FOR NO KEY UPDATE` (`with_for_update(key_share=True)`).
 
 ---
 

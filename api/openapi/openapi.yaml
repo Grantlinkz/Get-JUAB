@@ -588,6 +588,8 @@ paths:
     get:
       summary: List non-archived resume profiles
       operationId: listResumes
+      security:
+        - ClerkBearerAuth: []
       responses:
         "200":
           description: List of active/unarchived resume profiles (max 5)
@@ -598,6 +600,8 @@ paths:
     post:
       summary: Upload and parse a new resume profile
       operationId: createResume
+      security:
+        - ClerkBearerAuth: []
       requestBody:
         required: true
         content:
@@ -642,6 +646,8 @@ paths:
     get:
       summary: Get resume profile details
       operationId: getResumeDetail
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/ProfileIdParam"
       responses:
@@ -656,6 +662,8 @@ paths:
     put:
       summary: Replace resume profile file in-place
       operationId: replaceResume
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/ProfileIdParam"
       requestBody:
@@ -694,6 +702,8 @@ paths:
     patch:
       summary: Update resume profile metadata, keywords, confirmation, or bullets
       operationId: updateResume
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/ProfileIdParam"
       requestBody:
@@ -714,6 +724,8 @@ paths:
     delete:
       summary: Archive or delete a resume profile
       operationId: deleteResume
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/ProfileIdParam"
       responses:
@@ -730,6 +742,8 @@ paths:
     post:
       summary: Regenerate or update entailed keywords for a resume profile
       operationId: regenerateResumeKeywords
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/ProfileIdParam"
       requestBody:
@@ -1757,7 +1771,7 @@ components:
           default: networkidle
         ats_platform:
           type: ["string", "null"]
-          enum: [greenhouse, lever, ashby, wellfound, indeed, trulyremotework, trulyremote, myjobmag, jobberman, null]
+          enum: [greenhouse, lever, ashby, workable, wellfound, indeed, trulyremotework, trulyremote, myjobmag, jobberman, generic_form, null]
           default: null
         storage_state_b64:
           type: ["string", "null"]

@@ -87,7 +87,9 @@ def test_ephemeral_session_file_cleanup() -> None:
     assert not path.exists()
 
 
-def test_rpc_submit_accepts_inline_storage_state_and_redacts_logs(tmp_path: Path) -> None:
+def test_rpc_submit_accepts_inline_storage_state_and_redacts_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     class _FakePage:
         url = "https://wellfound.com/jobs/123"
 
@@ -101,8 +103,19 @@ def test_rpc_submit_accepts_inline_storage_state_and_redacts_logs(tmp_path: Path
         async def new_page(self) -> _FakePage:
             return _FakePage()
 
-    async def _fake_factory() -> _FakeContext:
-        return _FakeContext()
+    captured_state_paths: list[Path] = []
+    captured_modes: list[int] = []
+
+    async def _spy_default_context(
+        _app: Any, *, storage_state_path: Path | None = None
+    ) -> tuple[None, None, _FakeContext]:
+        assert storage_state_path is not None
+        captured_state_paths.append(storage_state_path)
+        mode = storage_state_path.stat().st_mode & 0o777
+        captured_modes.append(mode)
+        return None, None, _FakeContext()
+
+    monkeypatch.setattr(srv, "_default_browser_context", _spy_default_context)
 
     async def _fake_playbook(*_args: Any, **_kwargs: Any) -> Any:
         from playwright_runner.playbooks.base import PlaybookResult
@@ -110,7 +123,7 @@ def test_rpc_submit_accepts_inline_storage_state_and_redacts_logs(tmp_path: Path
         return PlaybookResult(status="READY_TO_SUBMIT")
 
     app = create_playwright_app(
-        browser_context_factory=_fake_factory,
+        browser_context_factory=None,
         dns_resolver=lambda _h: ["93.184.216.34"],
         artifacts_dir=tmp_path,
         rpc_secret="test-secret",
@@ -145,6 +158,9 @@ def test_rpc_submit_accepts_inline_storage_state_and_redacts_logs(tmp_path: Path
         )
         assert resp.status_code == 200
         assert resp.json()["status"] == "READY_TO_SUBMIT"
+        assert len(captured_state_paths) == 1
+        assert captured_modes[0] == 0o600 or os.name == "nt"
+        assert not captured_state_paths[0].exists()
     finally:
         srv.run_wellfound_playbook = orig
 

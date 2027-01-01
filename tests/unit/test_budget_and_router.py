@@ -44,7 +44,7 @@ def test_adr002_cross_family_model_validation() -> None:
 
 @pytest.mark.asyncio
 async def test_budget_governor_soft_hard_and_per_app_caps() -> None:
-    settings = Settings(_env_file=None)
+    settings = Settings(AUTH_MODE="single_tenant", _env_file=None)
     gov = BudgetGovernor(settings)
 
     # Daily variable >= 1.10 triggers tier_b_throttled, < 1.60 allows cloud calls
@@ -60,11 +60,24 @@ async def test_budget_governor_soft_hard_and_per_app_caps() -> None:
         await gov.check_cloud_call_allowed(session_daily_hard)
     assert exc_daily.value.scope == "daily_hard"
 
-    # Monthly total >= 49.00 raises BudgetExceededError(scope="monthly_hard")
+    # Monthly total >= 49.00 in single_tenant mode raises BudgetExceededError(scope="monthly_hard")
     session_monthly_hard = _mock_session_with_scalars([0.50, 49.00])
     with pytest.raises(BudgetExceededError) as exc_monthly:
         await gov.check_cloud_call_allowed(session_monthly_hard)
     assert exc_monthly.value.scope == "monthly_hard"
+
+    # Clerk mode uses PLATFORM_MONTHLY_BUDGET_CAP_USD (default $50.00)
+    clerk_gov = BudgetGovernor(
+        Settings(AUTH_MODE="clerk", PLATFORM_MONTHLY_BUDGET_CAP_USD=50.0, _env_file=None)
+    )
+    clerk_below_cap = _mock_session_with_scalars([0.50, 49.00])
+    clerk_status = await clerk_gov.check_cloud_call_allowed(clerk_below_cap)
+    assert clerk_status.monthly_hard_exceeded is False
+
+    clerk_at_cap = _mock_session_with_scalars([0.50, 50.00])
+    with pytest.raises(BudgetExceededError) as exc_clerk_monthly:
+        await clerk_gov.check_cloud_call_allowed(clerk_at_cap)
+    assert exc_clerk_monthly.value.scope == "monthly_hard"
 
     # Per-app tailoring cap >= 0.10 raises BudgetExceededError(scope="per_app")
     session_app = _mock_session_with_scalars([0.10])

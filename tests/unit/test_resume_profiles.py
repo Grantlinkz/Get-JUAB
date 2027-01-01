@@ -244,6 +244,23 @@ def _make_app(store: dict[str, Any], tmp_path: Path, *, parse_dict: dict[str, An
     master_path = tmp_path / "master_resume.json"
     master_path.write_text(json.dumps(_sample_resume_dict()), encoding="utf-8")
     app.state.master_resume_path = master_path
+
+    from src.core.auth import AuthenticatedTenant, get_current_tenant
+    from src.core.db import LEGACY_TENANT_UUID
+
+    async def _fake_tenant() -> AuthenticatedTenant:
+        return AuthenticatedTenant(
+            user_id=LEGACY_TENANT_UUID,
+            clerk_user_id="test_user",
+            email="test@example.com",
+            country="NG",
+            timezone="Africa/Lagos",
+            working_hours="09:00-18:00",
+            onboarding_completed=True,
+            plan="managed",
+        )
+
+    app.dependency_overrides[get_current_tenant] = _fake_tenant
     return app
 
 

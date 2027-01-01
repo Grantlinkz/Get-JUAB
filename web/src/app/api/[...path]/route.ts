@@ -5,6 +5,22 @@ const DEFAULT_INTERNAL_API =
   process.env.NODE_ENV === "production" ? "http://juab-core:8000" : "http://127.0.0.1:8000";
 
 const PUBLIC_API_PATHS = new Set(["healthz", "ready"]);
+const ALLOWED_TENANT_PREFIXES = [
+  "v1/leads",
+  "v1/resumes",
+  "v1/me",
+  "v1/billing",
+  "v1/observability/summary",
+];
+
+function isAllowedProxyPath(joined: string): boolean {
+  if (PUBLIC_API_PATHS.has(joined)) {
+    return true;
+  }
+  return ALLOWED_TENANT_PREFIXES.some(
+    (prefix) => joined === prefix || joined.startsWith(`${prefix}/`),
+  );
+}
 
 function resolveUpstreamUrl(pathSegments: string[], search: string): string {
   const base = (process.env.INTERNAL_API_BASE_URL || DEFAULT_INTERNAL_API).replace(/\/+$/, "");
@@ -18,6 +34,12 @@ async function proxyRequest(
 ): Promise<NextResponse> {
   const { path } = await context.params;
   const joined = path.join("/");
+  if (!isAllowedProxyPath(joined)) {
+    return NextResponse.json(
+      { error_code: "http_404", message: "Route not exposed via public proxy" },
+      { status: 404 },
+    );
+  }
   const isPublic = PUBLIC_API_PATHS.has(joined);
   const authMode = process.env.NEXT_PUBLIC_AUTH_MODE || "clerk";
 

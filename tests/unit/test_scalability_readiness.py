@@ -108,7 +108,11 @@ class _FakeLedgerStore:
         self.lock_acquired_count = 0
 
 
-def _make_fake_ledger_session_factory(store: _FakeLedgerStore) -> Any:
+def _make_fake_ledger_session_factory(
+    store: _FakeLedgerStore,
+    *,
+    on_spend_read: Any | None = None,
+) -> Any:
     """Monkeypatch target for `BudgetGovernor._new_ledger_session`."""
 
     class _FakeScalar:
@@ -164,6 +168,8 @@ def _make_fake_ledger_session_factory(store: _FakeLedgerStore) -> Any:
             if "service = :service_1" in sql or "playwright_serverless" in str(
                 getattr(stmt.compile(), "params", {})
             ):
+                if on_spend_read is not None:
+                    await on_spend_read()
                 pw_total = sum(
                     r.cost_usd for r in non_released if r.service == "playwright_serverless"
                 )
@@ -218,6 +224,95 @@ async def test_concurrent_reservations_respect_serverless_cap(
     for sid in succeeded:
         assert store.rows[sid].user_id in user_ids
         assert store.rows[sid].status == "reserved"
+
+
+@pytest.mark.asyncio
+async def test_reservation_ordering_prevents_overcommit_under_barrier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Read-before-lock overcommits (>2); production lock-before-read admits strictly 2."""
+    settings = Settings(
+        _env_file=None,
+        AUTH_MODE="clerk",
+        PLAYWRIGHT_SERVERLESS_MONTHLY_CAP_USD=0.005,
+        PLATFORM_MONTHLY_BUDGET_CAP_USD=100.0,
+    )
+    gov = BudgetGovernor(settings)
+
+    # 1. Naive read-before-lock with a barrier lets all 5 callers observe $0 and overcommit.
+    naive_store = _FakeLedgerStore()
+    ready = 0
+    release_barrier = asyncio.Event()
+
+    async def _barrier() -> None:
+        nonlocal ready
+        ready += 1
+        if ready >= 5:
+            release_barrier.set()
+        await asyncio.wait_for(release_barrier.wait(), timeout=2.0)
+
+    monkeypatch.setattr(
+        BudgetGovernor,
+        "_new_ledger_session",
+        staticmethod(
+            lambda _s: _make_fake_ledger_session_factory(naive_store, on_spend_read=_barrier)()
+        ),
+    )
+
+    async def _naive_reserve(uid: UUID) -> UUID:
+        s = BudgetGovernor._new_ledger_session(SimpleNamespace())  # type: ignore[arg-type]
+        assert s is not None
+        async with s, s.begin():
+            await gov.check_playwright_serverless_allowed(s, estimated_cost_usd=0.002)
+            sid = uuid4()
+            s.add(
+                SpendLedgerRow(
+                    spend_id=sid,
+                    user_id=uid,
+                    service="playwright_serverless",
+                    stage="playwright_submit",
+                    model_or_provider="playwright_serverless",
+                    cost_usd=0.002,
+                    status="reserved",
+                )
+            )
+            return sid
+
+    naive_results = await asyncio.gather(*[_naive_reserve(uuid4()) for _ in range(5)])
+    assert len(naive_results) == 5  # Overcommit reproduced!
+
+    # 2. Production ordering acquires advisory lock BEFORE spend read -> strictly 2 admitted.
+    prod_store = _FakeLedgerStore()
+    reads_inside_lock = 0
+
+    async def _yield_hook() -> None:
+        nonlocal reads_inside_lock
+        assert prod_store.lock.locked(), "spend read must happen while advisory lock is held"
+        reads_inside_lock += 1
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(
+        BudgetGovernor,
+        "_new_ledger_session",
+        staticmethod(
+            lambda _s: _make_fake_ledger_session_factory(prod_store, on_spend_read=_yield_hook)()
+        ),
+    )
+
+    async def _prod_reserve(uid: UUID) -> UUID | None:
+        try:
+            return await gov.reserve_playwright_serverless(
+                SimpleNamespace(),  # type: ignore[arg-type]
+                estimated_cost_usd=0.002,
+                job_id=uuid4(),
+                user_id=uid,
+            )
+        except BudgetExceededError:
+            return None
+
+    prod_results = await asyncio.gather(*[_prod_reserve(uuid4()) for _ in range(5)])
+    assert len([r for r in prod_results if r is not None]) == 2
+    assert reads_inside_lock >= 5
 
 
 @pytest.mark.asyncio
