@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -10,6 +12,7 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -193,13 +196,65 @@ class RenderResponse(StrictRpcModel):
     html_sanitized: str | None = None
 
 
+_MAX_PDF_BYTES = 10 * 1024 * 1024
+_MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024
+_CORRELATION_ID_RE = re.compile(r"^[A-Za-z0-9\-_.:]{1,128}$")
+
+
+def _extract_correlation_fields(request: Request) -> dict[str, str]:
+    """Extract sanitized `trace_id` and `job_id` correlation headers for JSON logs."""
+    fields: dict[str, str] = {}
+    for header_name, field_name in (
+        ("X-Juab-Trace-Id", "trace_id"),
+        ("X-Juab-Job-Id", "job_id"),
+    ):
+        raw = request.headers.get(header_name, "").strip()
+        if raw and _CORRELATION_ID_RE.fullmatch(raw):
+            fields[field_name] = raw
+    return fields
+
+
+def _decode_inline_pdf(pdf_bytes_b64: str, pdf_sha256: str | None) -> bytes:
+    """Decode base64 PDF payload, enforce size limit, and verify optional SHA-256 digest."""
+    try:
+        raw = base64.b64decode(pdf_bytes_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Invalid base64 PDF payload") from exc
+    if not raw:
+        raise ValueError("Empty PDF payload")
+    if len(raw) > _MAX_PDF_BYTES:
+        raise ValueError("PDF payload exceeds maximum allowed size")
+    if pdf_sha256 is not None and pdf_sha256.strip():
+        actual = hashlib.sha256(raw).hexdigest().lower()
+        expected = pdf_sha256.strip().lower()
+        if not hmac.compare_digest(actual, expected):
+            raise ValueError("PDF SHA-256 checksum mismatch")
+    return raw
+
+
+def _encode_inline_screenshot(path: Path) -> str | None:
+    """Read a screenshot file and return bounded base64 PNG string, or None."""
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if not raw or len(raw) > _MAX_SCREENSHOT_BYTES:
+        return None
+    return base64.b64encode(raw).decode("ascii")
+
+
 class SubmitRequest(StrictRpcModel):
     """`POST /rpc/submit` request payload."""
 
     job_id: UUID
     ats_platform: AtsPlatform
     target_url: AnyHttpUrl
-    pdf_path: str = Field(min_length=1)
+    pdf_path: str | None = Field(default=None, min_length=1)
+    pdf_bytes_b64: str | None = None
+    pdf_sha256: str | None = None
+    return_screenshot_inline: bool = False
     screening_answers: dict[str, str] = Field(default_factory=dict)
     auto_submit: bool = False
     approved_sensitive_fields: list[str] = Field(default_factory=list)
@@ -221,6 +276,7 @@ class SubmitResponse(StrictRpcModel):
     missing_question: str | None = None
     handoff_url: str | None = None
     confirmation_screenshot_path: str | None = None
+    confirmation_screenshot_b64: str | None = None
     confirmation_id: str | None = None
     redirect_url: str | None = None
 
@@ -338,9 +394,19 @@ def resolve_artifact_path(raw_path: str, *, artifacts_dir: Path | None = None) -
     return resolved
 
 
-def _build_handoff_url(job_id: UUID) -> str:
-    base = os.environ.get("JUAB_HANDOFF_BASE_URL", "http://100.64.0.20:3000").rstrip("/")
-    return f"{base}/leads/{job_id}/handoff"
+def _build_handoff_url(job_id: UUID) -> str | None:
+    raw_base = os.environ.get("JUAB_HANDOFF_BASE_URL", "").strip()
+    mode = os.environ.get("PLAYWRIGHT_RPC_MODE", "local").strip().lower()
+    if not raw_base:
+        if mode == "serverless":
+            _log_event(
+                logging.WARNING,
+                "handoff_base_url_missing_in_serverless_mode",
+                job_id=str(job_id),
+            )
+            return None
+        raw_base = "http://100.64.0.20:3000"
+    return f"{raw_base.rstrip('/')}/leads/{job_id}/handoff"
 
 
 async def _close_browser_resources(
@@ -529,12 +595,13 @@ def create_playwright_app(
             expected_path="/rpc/render",
             secret=str(getattr(app.state, "rpc_secret", "") or ""),
         )
+        corr = _extract_correlation_fields(request)
         target = str(payload.url)
         allowed, reason = await async_validate_target_url(
             target, dns_resolver=app.state.dns_resolver
         )
         if not allowed:
-            _log_event(logging.WARNING, "render_ssrf_blocked", reason=reason)
+            _log_event(logging.WARNING, "render_ssrf_blocked", reason=reason, **corr)
             return RenderResponse(status="SSRF_BLOCKED")
 
         storage_state_path: Path | None = None
@@ -651,12 +718,13 @@ def create_playwright_app(
             expected_path="/rpc/extract-form",
             secret=str(getattr(app.state, "rpc_secret", "") or ""),
         )
+        corr = _extract_correlation_fields(request)
         target = str(payload.target_url)
         allowed, reason = await async_validate_target_url(
             target, dns_resolver=app.state.dns_resolver
         )
         if not allowed:
-            _log_event(logging.WARNING, "extract_form_ssrf_blocked", reason=reason)
+            _log_event(logging.WARNING, "extract_form_ssrf_blocked", reason=reason, **corr)
             return ExtractFormResponse(status="SSRF_BLOCKED")
 
         sem: asyncio.Semaphore = app.state.browser_semaphore
@@ -713,11 +781,13 @@ def create_playwright_app(
             expected_path="/rpc/submit",
             secret=str(getattr(app.state, "rpc_secret", "") or ""),
         )
+        corr = _extract_correlation_fields(request)
+        corr.setdefault("job_id", str(payload.job_id))
         if payload.ats_platform == "generic_form" and payload.auto_submit:
             _log_event(
                 logging.WARNING,
                 "generic_form_auto_submit_rejected",
-                job_id=str(payload.job_id),
+                **corr,
             )
             return SubmitResponse(status="FAILED")
         if payload.auto_submit:
@@ -730,8 +800,8 @@ def create_playwright_app(
                 _log_event(
                     logging.WARNING,
                     "submit_unapproved_sensitive_field",
-                    job_id=str(payload.job_id),
                     unapproved_count=len(unapproved),
+                    **corr,
                 )
                 return SubmitResponse(status="FAILED")
 
@@ -743,24 +813,42 @@ def create_playwright_app(
             _log_event(
                 logging.WARNING,
                 "submit_ssrf_blocked",
-                job_id=str(payload.job_id),
                 reason=reason,
+                **corr,
             )
             return SubmitResponse(status="FAILED")
 
+        inline_mode = payload.pdf_bytes_b64 is not None
+        want_inline_screenshot = payload.return_screenshot_inline or inline_mode
+        tmp_dir: tempfile.TemporaryDirectory[str] | None = None
         try:
-            pdf_resolved = resolve_artifact_path(
-                payload.pdf_path, artifacts_dir=app.state.artifacts_dir
-            )
-            screenshot_resolved = resolve_artifact_path(
-                f"confirmations/{payload.job_id}.png", artifacts_dir=app.state.artifacts_dir
-            )
-        except ValueError:
+            if inline_mode:
+                assert payload.pdf_bytes_b64 is not None
+                pdf_bytes = _decode_inline_pdf(payload.pdf_bytes_b64, payload.pdf_sha256)
+                tmp_dir = tempfile.TemporaryDirectory(prefix="juab_submit_")
+                tmp_root = Path(tmp_dir.name)
+                pdf_resolved = tmp_root / "resume.pdf"
+                pdf_resolved.write_bytes(pdf_bytes)
+                screenshot_resolved = tmp_root / f"{payload.job_id}.png"
+            elif payload.pdf_path:
+                pdf_resolved = resolve_artifact_path(
+                    payload.pdf_path, artifacts_dir=app.state.artifacts_dir
+                )
+                screenshot_resolved = resolve_artifact_path(
+                    f"confirmations/{payload.job_id}.png", artifacts_dir=app.state.artifacts_dir
+                )
+            else:
+                _log_event(logging.WARNING, "submit_missing_pdf", **corr)
+                return SubmitResponse(status="FAILED")
+        except ValueError as exc:
             _log_event(
                 logging.WARNING,
-                "submit_artifact_path_rejected",
-                job_id=str(payload.job_id),
+                "submit_artifact_rejected",
+                reason=str(exc),
+                **corr,
             )
+            if tmp_dir is not None:
+                tmp_dir.cleanup()
             return SubmitResponse(status="FAILED")
 
         storage_state_path: Path | None = None
@@ -773,10 +861,12 @@ def create_playwright_app(
                 _log_event(
                     logging.WARNING,
                     "auth_session_expired",
-                    job_id=str(payload.job_id),
                     ats_platform=payload.ats_platform,
                     stage="rpc_submit",
+                    **corr,
                 )
+                if tmp_dir is not None:
+                    tmp_dir.cleanup()
                 return SubmitResponse(
                     status="CAPTCHA_PAUSED",
                     handoff_url=_build_handoff_url(payload.job_id),
@@ -837,19 +927,27 @@ def create_playwright_app(
                     if result.status in {"READY_TO_SUBMIT", "CAPTCHA_PAUSED"}
                     else None
                 )
+                screenshot_b64: str | None = None
+                screenshot_path_out: str | None = result.confirmation_screenshot_path
+                if want_inline_screenshot:
+                    screenshot_b64 = _encode_inline_screenshot(screenshot_resolved)
+                    if inline_mode:
+                        screenshot_path_out = None
                 _log_event(
                     logging.INFO,
                     "submit_playbook_completed",
-                    job_id=str(payload.job_id),
                     ats_platform=payload.ats_platform,
                     status=result.status,
                     auto_submit=payload.auto_submit,
+                    inline_pdf=inline_mode,
+                    **corr,
                 )
                 return SubmitResponse(
                     status=result.status,
                     missing_question=result.missing_question,
                     handoff_url=handoff_url,
-                    confirmation_screenshot_path=result.confirmation_screenshot_path,
+                    confirmation_screenshot_path=screenshot_path_out,
+                    confirmation_screenshot_b64=screenshot_b64,
                     confirmation_id=result.confirmation_id,
                     redirect_url=result.redirect_url,
                 )
@@ -857,12 +955,14 @@ def create_playwright_app(
                 _log_event(
                     logging.WARNING,
                     "submit_playbook_failed",
-                    job_id=str(payload.job_id),
                     error=type(exc).__name__,
+                    **corr,
                 )
                 return SubmitResponse(status="FAILED")
             finally:
                 await _close_browser_resources(context, browser, pw, stage="rpc_submit")
+                if tmp_dir is not None:
+                    tmp_dir.cleanup()
 
     return app
 

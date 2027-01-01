@@ -22,7 +22,7 @@ DENIED_HOSTS: frozenset[str] = frozenset(
     }
 )
 
-DENIED_SUFFIXES: tuple[str, ...] = (".internal", ".local", ".localhost")
+DENIED_SUFFIXES: tuple[str, ...] = (".internal", ".local", ".localhost", ".flycast")
 
 _BLOCKED_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
     ipaddress.ip_network("0.0.0.0/8"),
