@@ -200,7 +200,11 @@ async def test_readonly_render_retries_once_on_503_cold_start() -> None:
 
 def test_plan_daily_caps_and_burst_limiter() -> None:
     """Verify Option B v1.2+ daily caps (`0`/`8`/`15`/`20`) and default settings."""
-    settings = Settings(_env_file=None, AUTH_MODE="single_tenant")
+    settings = Settings(
+        _env_file=None,
+        AUTH_MODE="single_tenant",
+        PLAYWRIGHT_RPC_MODE="serverless",
+    )
     assert settings.PLAYWRIGHT_RPC_TIMEOUT_SECONDS == 90
     assert settings.PLAYWRIGHT_SERVERLESS_MONTHLY_CAP_USD == 5.00
     assert playwright_daily_cap_for_plan("free", settings) == 0
