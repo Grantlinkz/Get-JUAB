@@ -9,7 +9,18 @@ const isPublicRoute = createRouteMatcher([
 
 const protectedClerkMiddleware = clerkMiddleware(async (auth, request) => {
   if (!isPublicRoute(request)) {
-    await auth.protect();
+    const { userId } = await auth();
+    if (!userId) {
+      if (request.nextUrl.pathname.startsWith("/api/")) {
+        return NextResponse.json(
+          { error_code: "http_401", message: "Authentication required" },
+          { status: 401 },
+        );
+      }
+      const signInUrl = new URL("/sign-in", request.url);
+      signInUrl.searchParams.set("redirect_url", request.url);
+      return NextResponse.redirect(signInUrl);
+    }
   }
 });
 
