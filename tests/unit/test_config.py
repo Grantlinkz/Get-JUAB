@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from src.core.config import Settings, extract_model_family
+from src.core.config import WEB_ONLY_ENV_KEYS, Settings, extract_model_family
 
 
 def test_settings_calibrated_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -37,7 +37,7 @@ def test_settings_rejects_soft_cap_above_hard_cap() -> None:
 
 
 def test_env_example_keys_are_all_declared_in_settings() -> None:
-    """Every variable in .env.example must be declared on Settings."""
+    """Every variable in .env.example must be declared on Settings or exempted as web-only."""
     env_example = Path(".env.example").read_text(encoding="utf-8")
     keys: set[str] = set()
     for line in env_example.splitlines():
@@ -48,7 +48,7 @@ def test_env_example_keys_are_all_declared_in_settings() -> None:
         keys.add(key)
 
     declared_fields = set(Settings.model_fields.keys())
-    missing = keys - declared_fields
+    missing = keys - declared_fields - WEB_ONLY_ENV_KEYS
     assert not missing, f".env.example keys missing from Settings: {sorted(missing)}"
 
 

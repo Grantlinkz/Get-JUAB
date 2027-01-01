@@ -15,13 +15,29 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
+# Frontend-only (`juab-web`) environment variables permitted in a shared root `.env` file.
+WEB_ONLY_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "NEXT_PUBLIC_API_BASE_URL",
+        "NEXT_PUBLIC_AUTH_MODE",
+        "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY",
+        "CLERK_SECRET_KEY",
+        "NEXT_PUBLIC_CLERK_SIGN_IN_URL",
+        "NEXT_PUBLIC_CLERK_SIGN_UP_URL",
+        "NEXT_PUBLIC_CLERK_AFTER_SIGN_IN_URL",
+        "NEXT_PUBLIC_CLERK_AFTER_SIGN_UP_URL",
+        "INTERNAL_API_BASE_URL",
+    }
+)
+
 
 class _StrictDotEnvSettingsSource(DotEnvSettingsSource):
     """Dotenv source that rejects unknown keys while leaving process env vars ignored."""
 
     def __call__(self) -> dict[str, Any]:
         declared = set(self.settings_cls.model_fields.keys())
-        unknown = sorted(key for key in self.env_vars if key not in declared)
+        allowed = declared | WEB_ONLY_ENV_KEYS
+        unknown = sorted(key for key in self.env_vars if key not in allowed)
         if unknown:
             raise ValueError(f"Unknown keys in dotenv file: {', '.join(unknown)}")
         return super().__call__()
