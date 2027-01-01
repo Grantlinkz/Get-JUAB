@@ -111,13 +111,15 @@ class BudgetGovernor:
             func.sum(case((SpendLedgerRow.service == "vps_fixed", 1), else_=0)),
             0,
         )
-        monthly_stmt = select(
-            func.coalesce(func.sum(SpendLedgerRow.cost_usd), 0.0)
-            + case(
+        # Apply VPS fixed-cost fallback only on the unscoped platform query, never per tenant.
+        if user_id is None:
+            monthly_expr = func.coalesce(func.sum(SpendLedgerRow.cost_usd), 0.0) + case(
                 (vps_count == 0, self._settings.BUDGET_VPS_FIXED_MONTHLY_USD),
                 else_=0.0,
             )
-        ).where(
+        else:
+            monthly_expr = func.coalesce(func.sum(SpendLedgerRow.cost_usd), 0.0)
+        monthly_stmt = select(monthly_expr).where(
             SpendLedgerRow.recorded_at >= month_start,
             SpendLedgerRow.status != "released",
         )
@@ -255,6 +257,7 @@ class BudgetGovernor:
         model_or_provider: str,
         actual_cost_usd: float | None = None,
         job_id: UUID | None = None,
+        user_id: UUID | None = None,
         route: str = "cloud",
         service: Literal[
             "llm_cloud", "llm_local", "serper", "resend", "vps_fixed", "playwright_serverless"
@@ -271,6 +274,7 @@ class BudgetGovernor:
                     model_or_provider=model_or_provider,
                     cost_usd=actual_cost_usd,
                     job_id=job_id,
+                    user_id=user_id,
                     route=route,
                 )
             return
@@ -457,21 +461,25 @@ class BudgetGovernor:
         model_or_provider: str,
         cost_usd: float,
         job_id: UUID | None = None,
+        user_id: UUID | None = None,
         route: str | None = None,
         recorded_at: datetime | None = None,
     ) -> SpendLedgerRow:
         """Persist a `spend_ledger` entry independently of the caller's job transaction."""
         actual_cost = 0.0 if service == "llm_local" else max(0.0, float(cost_usd))
-        row = SpendLedgerRow(
-            spend_id=uuid4(),
-            job_id=job_id,
-            service=service,
-            stage=stage,
-            model_or_provider=model_or_provider,
-            cost_usd=actual_cost,
-            status="settled",
-            recorded_at=recorded_at or datetime.now(UTC),
-        )
+        row_kwargs: dict[str, object] = {
+            "spend_id": uuid4(),
+            "job_id": job_id,
+            "service": service,
+            "stage": stage,
+            "model_or_provider": model_or_provider,
+            "cost_usd": actual_cost,
+            "status": "settled",
+            "recorded_at": recorded_at or datetime.now(UTC),
+        }
+        if user_id is not None:
+            row_kwargs["user_id"] = user_id
+        row = SpendLedgerRow(**row_kwargs)
         ledger_session = self._new_ledger_session(session)
         if ledger_session is not None:
             async with ledger_session, ledger_session.begin():

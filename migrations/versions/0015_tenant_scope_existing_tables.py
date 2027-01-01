@@ -13,7 +13,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0015_tenant_scope_existing_tables"
+revision: str = "0015_tenant_scope_tables"
 down_revision: str | Sequence[str] | None = "0014_clerk_multitenancy_and_byok"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
@@ -115,6 +115,50 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_constraint("uq_bounce_suppression_user_email", "bounce_suppression", type_="unique")
+    # Preserve tenant-specific bounce rows before deduplicating back to global UNIQUE(recipient_email).
+    op.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bounce_suppression_downgrade_archive (
+            suppression_id UUID PRIMARY KEY,
+            user_id UUID NOT NULL,
+            recipient_email VARCHAR(320) NOT NULL,
+            reason TEXT NOT NULL,
+            bounce_type VARCHAR(64) NOT NULL,
+            source_job_id UUID,
+            suppressed_at TIMESTAMPTZ NOT NULL,
+            archived_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        """
+    )
+    op.execute(
+        """
+        WITH ranked AS (
+            SELECT
+                suppression_id, user_id, recipient_email, reason, bounce_type,
+                source_job_id, suppressed_at,
+                ROW_NUMBER() OVER (
+                    PARTITION BY recipient_email
+                    ORDER BY suppressed_at ASC, suppression_id ASC
+                ) AS rn
+            FROM bounce_suppression
+        ),
+        moved AS (
+            INSERT INTO bounce_suppression_downgrade_archive (
+                suppression_id, user_id, recipient_email, reason, bounce_type,
+                source_job_id, suppressed_at
+            )
+            SELECT
+                suppression_id, user_id, recipient_email, reason, bounce_type,
+                source_job_id, suppressed_at
+            FROM ranked
+            WHERE rn > 1
+            ON CONFLICT (suppression_id) DO NOTHING
+            RETURNING suppression_id
+        )
+        DELETE FROM bounce_suppression
+        WHERE suppression_id IN (SELECT suppression_id FROM moved)
+        """
+    )
     op.create_unique_constraint(
         "bounce_suppression_recipient_email_key",
         "bounce_suppression",

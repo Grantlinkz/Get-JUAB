@@ -92,10 +92,79 @@ def create_app(
                 previous_handlers[sig] = signal.getsignal(sig)
                 loop.add_signal_handler(sig, _handle_shutdown_signal, sig)
 
+        fx_task: asyncio.Task[None] | None = None
+        if cfg.ENVIRONMENT != "test" and (
+            cfg.OPERATOR_ALERT_EMAIL.strip() or (cfg.TELEGRAM_BOT_TOKEN and cfg.TELEGRAM_CHAT_ID)
+        ):
+
+            async def _monthly_fx_drift_loop() -> None:
+                import httpx
+
+                from src.billing.fx_drift import run_monthly_fx_drift_check
+
+                last_checked_month: tuple[int, int] | None = None
+                while not app.state.draining:
+                    now = datetime.now(UTC)
+                    month_key = (now.year, now.month)
+                    if month_key != last_checked_month:
+
+                        async def _send_telegram(msg: str) -> None:
+                            if not (cfg.TELEGRAM_BOT_TOKEN and cfg.TELEGRAM_CHAT_ID):
+                                return
+                            async with httpx.AsyncClient(timeout=10.0) as client:
+                                resp = await client.post(
+                                    f"https://api.telegram.org/bot{cfg.TELEGRAM_BOT_TOKEN}/sendMessage",
+                                    json={
+                                        "chat_id": cfg.TELEGRAM_CHAT_ID,
+                                        "text": msg,
+                                    },
+                                )
+                                resp.raise_for_status()
+
+                        async def _send_email(subject: str, body: str) -> None:
+                            if not (cfg.RESEND_API_KEY and cfg.OPERATOR_ALERT_EMAIL.strip()):
+                                return
+                            async with httpx.AsyncClient(timeout=10.0) as client:
+                                resp = await client.post(
+                                    "https://api.resend.com/emails",
+                                    headers={"Authorization": f"Bearer {cfg.RESEND_API_KEY}"},
+                                    json={
+                                        "from": cfg.RESEND_FROM_EMAIL,
+                                        "to": [cfg.OPERATOR_ALERT_EMAIL.strip()],
+                                        "subject": subject,
+                                        "text": body,
+                                    },
+                                )
+                                resp.raise_for_status()
+
+                        try:
+                            async with app.state.session_factory() as session:
+                                await run_monthly_fx_drift_check(
+                                    session,
+                                    cfg,
+                                    send_telegram=_send_telegram,
+                                    send_email=_send_email,
+                                )
+                            last_checked_month = month_key
+                        except Exception as exc:
+                            logger.warning(
+                                "monthly_fx_drift_check_failed",
+                                error_type=type(exc).__name__,
+                                stage="fx_drift",
+                            )
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.sleep(3600)
+
+            fx_task = loop.create_task(_monthly_fx_drift_loop())
+
         try:
             yield
         finally:
             app.state.draining = True
+            if fx_task is not None and not fx_task.done():
+                fx_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await fx_task
             if drain_task is not None and not drain_task.done():
                 await drain_task
             else:

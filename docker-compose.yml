@@ -78,11 +78,17 @@ services:
     build:
       context: ./web
       dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: http://${TAILSCALE_BIND_HOST:-127.0.0.1}:8000
+        NEXT_PUBLIC_AUTH_MODE: ${NEXT_PUBLIC_AUTH_MODE:-clerk}
+        NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY:-}
     container_name: juab-web
     restart: unless-stopped
     mem_limit: 384m
     environment:
       NEXT_PUBLIC_API_BASE_URL: http://${TAILSCALE_BIND_HOST:-127.0.0.1}:8000
+      NEXT_PUBLIC_AUTH_MODE: ${NEXT_PUBLIC_AUTH_MODE:-clerk}
+      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-}
       INTERNAL_API_BASE_URL: http://juab-core:8000
     depends_on:
       - juab-core
@@ -93,6 +99,9 @@ services:
       - juab_core_egress
 
   juab-playwright:
+    # Disabled by default for serverless mode. When PLAYWRIGHT_RPC_MODE=local and
+    # PLAYWRIGHT_RPC_URL=http://juab-playwright:8100, start with:
+    #   COMPOSE_PROFILES=local-playwright docker compose up -d --build
     profiles: ["local-playwright"]
     build:
       context: ./playwright_runner

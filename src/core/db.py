@@ -1001,6 +1001,18 @@ def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSessi
     return async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
 
 
+async def set_tenant_rls_context(session: AsyncSession, user_id: UUID) -> None:
+    """Bind `app.current_user_id` transaction-locally for PostgreSQL RLS enforcement.
+
+    Must be called inside an active transaction on a connection using a non-BYPASSRLS role
+    for request-scoped queries. Background workers keep their separate BYPASSRLS role.
+    """
+    await session.execute(
+        text("SELECT set_config('app.current_user_id', :uid, true)"),
+        {"uid": str(user_id)},
+    )
+
+
 async def check_postgres_health(session_factory: async_sessionmaker[AsyncSession]) -> bool:
     """Execute `SELECT 1` to verify PostgreSQL connectivity."""
     try:

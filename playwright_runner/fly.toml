@@ -1,6 +1,8 @@
 # Fly.io Machines reference configuration for serverless `juab-playwright` (Option B).
 # Scale-to-zero, 1 concurrent request per machine matching asyncio.Semaphore(1) in server.py.
-# Hard cap of 5 machines should be enforced via Fly scaling (`fly scale count --max-per-region 5`).
+# Provision a pool of 5 machines in fra with `fly scale count 5 --region fra --max-per-region 5`.
+# Note: this provisions the pool up front rather than enforcing a persistent autoscaling ceiling,
+# and `auto_start_machines = true` only starts existing stopped Machines in that pool.
 # Ensure NO proxy auto-retry/replay occurs on POST /rpc/submit (Fly only replays idempotent methods
 # by default; never add fly-replay headers on /rpc/submit).
 

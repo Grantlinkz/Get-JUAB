@@ -129,11 +129,7 @@ def format_desired_salary(sal: DesiredSalaryRange) -> str:
         and sal.ngn_annual_max is not None
     ):
         return f"{sal.ngn_annual_min}-{sal.ngn_annual_max} NGN"
-    if (
-        sal.local_currency
-        and sal.local_annual_min is not None
-        and sal.local_annual_max is not None
-    ):
+    if sal.local_currency and sal.local_annual_min is not None and sal.local_annual_max is not None:
         return f"{sal.local_currency} {sal.local_annual_min}-{sal.local_annual_max}"
     return f"USD {sal.usd_annual_min}-{sal.usd_annual_max}"
 

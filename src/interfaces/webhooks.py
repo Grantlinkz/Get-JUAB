@@ -17,7 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.db import BounceSuppressionRow, EmailOutboxRow, JobRow
+from src.core.db import LEGACY_TENANT_UUID, BounceSuppressionRow, EmailOutboxRow, JobRow
 from src.core.logging import get_logger
 from src.core.schemas.domain import JobState
 from src.queue.state_machine import reconcile_accepted_outbox_job, transition_job_state
@@ -212,18 +212,29 @@ async def process_resend_webhook_event(
         reason = str(bounce_info.get("message") or event_type)
         bounce_type = str(bounce_info.get("type") or event_type)
 
+        owner_user_id = (
+            outbox.user_id
+            if outbox is not None
+            else (job.user_id if job is not None else LEGACY_TENANT_UUID)
+        )
         for recipient in recipients:
             stmt = (
                 pg_insert(BounceSuppressionRow)
                 .values(
                     suppression_id=uuid4(),
+                    user_id=owner_user_id,
                     recipient_email=recipient,
                     reason=reason,
                     bounce_type=bounce_type,
                     source_job_id=outbox.job_id if outbox is not None else None,
                     suppressed_at=now,
                 )
-                .on_conflict_do_nothing(index_elements=[BounceSuppressionRow.recipient_email])
+                .on_conflict_do_nothing(
+                    index_elements=[
+                        BounceSuppressionRow.user_id,
+                        BounceSuppressionRow.recipient_email,
+                    ]
+                )
             )
             await session.execute(stmt)
 

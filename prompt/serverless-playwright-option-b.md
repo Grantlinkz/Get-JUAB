@@ -8,7 +8,7 @@
 
 ## 0. Runtime Modes (`serverless` Prod vs. `local` Dev/CI/Rollback)
 
-The original `v1.1` baseline in [`tasks/Get JUAB Implementation Plan.pdf`](../tasks/Get%20JUAB%20Implementation%20Plan.pdf) (pp. 1–2, 6–8) assumed single-tenant Docker isolation on a 4 GB VPS. For **`v1.2` multi-tenant production**, `Option B` (`serverless`) replaces the pinned `1.5 GB` VPS container; **`local` is retained strictly for dev, CI, and cutover rollback**.
+The original `v1.1` baseline in [`.ai/project-overview.md`](../.ai/project-overview.md) (reflecting `tasks/Get JUAB Implementation Plan.pdf`, pp. 1–2, 6–8, kept outside git) assumed single-tenant Docker isolation on a 4 GB VPS. For **`v1.2` multi-tenant production**, `Option B` (`serverless`) replaces the pinned `1.5 GB` VPS container; **`local` is retained strictly for dev, CI, and cutover rollback**.
 
 | Mode | `PLAYWRIGHT_RPC_MODE` | Daily Cap | Concurrency | Purpose |
 | :--- | :--- | :--- | :--- | :--- |

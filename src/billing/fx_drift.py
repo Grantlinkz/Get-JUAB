@@ -78,10 +78,15 @@ async def fetch_usd_fx_rates(api_url: str, *, timeout: float = 10.0) -> dict[str
         body = resp.json()
     rates = body.get("rates") if isinstance(body, dict) else None
     if not isinstance(rates, dict):
-        return {}
-    return {
-        str(k).upper(): float(v) for k, v in rates.items() if isinstance(v, (int, float)) and v > 0
+        raise ValueError("Invalid FX rates response: missing rates object")
+    parsed = {
+        str(k).upper(): float(v)
+        for k, v in rates.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
     }
+    if not parsed:
+        raise ValueError("Invalid FX rates response: no positive numeric rates found")
+    return parsed
 
 
 async def run_monthly_fx_drift_check(
@@ -105,6 +110,7 @@ async def run_monthly_fx_drift_check(
     )
 
     alerts: list[FxDriftAlert] = []
+    delivery_errors: list[str] = []
     for row in rows:
         cur = str(row.currency).strip().upper()
         rate = fx_rates.get(cur)
@@ -133,7 +139,34 @@ async def run_monthly_fx_drift_check(
             stage="fx_drift",
         )
         if send_telegram is not None:
-            await send_telegram(message)
+            try:
+                await send_telegram(message)
+            except Exception as exc:
+                logger.error(
+                    "fx_drift_telegram_failed",
+                    currency=alert.currency,
+                    plan=alert.plan,
+                    error_type=type(exc).__name__,
+                    stage="fx_drift",
+                )
+                delivery_errors.append(
+                    f"telegram:{alert.currency}:{alert.plan}:{type(exc).__name__}"
+                )
         if send_email is not None and settings.OPERATOR_ALERT_EMAIL.strip():
-            await send_email(f"[Get JUAB] FX Drift Alert: {alert.currency} {alert.plan}", message)
+            try:
+                await send_email(
+                    f"[Get JUAB] FX Drift Alert: {alert.currency} {alert.plan}",
+                    message,
+                )
+            except Exception as exc:
+                logger.error(
+                    "fx_drift_email_failed",
+                    currency=alert.currency,
+                    plan=alert.plan,
+                    error_type=type(exc).__name__,
+                    stage="fx_drift",
+                )
+                delivery_errors.append(f"email:{alert.currency}:{alert.plan}:{type(exc).__name__}")
+    if delivery_errors:
+        raise RuntimeError(f"FX drift alert delivery failed: {', '.join(delivery_errors)}")
     return alerts

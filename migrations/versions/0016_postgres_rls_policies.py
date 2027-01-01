@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from alembic import op
 
 revision: str = "0016_postgres_rls_policies"
-down_revision: str | Sequence[str] | None = "0015_tenant_scope_existing_tables"
+down_revision: str | Sequence[str] | None = "0015_tenant_scope_tables"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -46,12 +46,10 @@ def upgrade() -> None:
             f"""
             CREATE POLICY {policy_name} ON {table}
             USING (
-                current_setting('app.current_user_id', true) IS NULL
-                OR user_id = current_setting('app.current_user_id', true)::uuid
+                user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
             )
             WITH CHECK (
-                current_setting('app.current_user_id', true) IS NULL
-                OR user_id = current_setting('app.current_user_id', true)::uuid
+                user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
             )
             """
         )

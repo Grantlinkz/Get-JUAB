@@ -32,9 +32,7 @@ def test_ppp_tier_resolution_and_nice_rounding() -> None:
 
 def test_three_signal_ppp_verification() -> None:
     # Genuine Nigerian signup with matching IP + local bank rail
-    ok = verify_ppp_eligibility(
-        onboarding_country="NG", ip_country="NG", billing_country="NG"
-    )
+    ok = verify_ppp_eligibility(onboarding_country="NG", ip_country="NG", billing_country="NG")
     assert ok.ppp_tier == "tier_3"
     assert ok.multiplier == 0.40
     assert ok.currency == "NGN"

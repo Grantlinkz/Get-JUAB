@@ -128,9 +128,7 @@ def resolve_candidate_geo_profile(
         min_overlap_hours=min_overlap,
         work_authorization_by_country={country: "local_resident"},
         visa_sponsorship_required=bool(user_visa_req) if user_visa_req is not None else True,
-        preferred_regions=(
-            f"Remote ({timezone} overlap >= {min_overlap:.1f}h)",
-        ),
+        preferred_regions=(f"Remote ({timezone} overlap >= {min_overlap:.1f}h)",),
         remote_preferred=True,
         open_to_relocation_with_sponsorship=True,
     )

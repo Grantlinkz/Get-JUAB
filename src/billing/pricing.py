@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Literal
 
 from src.core.config import Settings
@@ -138,7 +138,6 @@ def verify_ppp_eligibility(
 ) -> VerifiedPPPDecision:
     """Enforce 3-signal PPP eligibility; mismatch falls back cleanly to standard USD."""
     declared_tier = get_ppp_tier(onboarding_country)
-    ip_tier = get_ppp_tier(ip_country) if ip_country else None
     billing_tier = get_ppp_tier(billing_country) if billing_country else None
 
     if declared_tier == "tier_1":
@@ -162,8 +161,9 @@ def verify_ppp_eligibility(
             reason="billing_country_mismatch",
         )
 
-    # Reject obvious Tier 1 VPN/travel mismatch.
-    if ip_tier == "tier_1" and billing_tier is None:
+    # Reject obvious known Tier 1 IP / VPN mismatch even when billing_country matches.
+    norm_ip = ip_country.strip().upper() if ip_country else ""
+    if norm_ip and COUNTRY_PPP_TIER.get(norm_ip) == "tier_1":
         return VerifiedPPPDecision(
             ppp_tier="tier_1",
             multiplier=PPP_MULTIPLIERS["tier_1"],
@@ -192,10 +192,16 @@ def compute_managed_monthly_app_quota(
     all_in_cost_per_app_usd: float = 0.15,
 ) -> int:
     """Scale `Managed` monthly app quota dynamically to preserve USD unit-economics margin."""
-    if all_in_cost_per_app_usd <= 0:
+    cost_per_app = Decimal(str(all_in_cost_per_app_usd))
+    if cost_per_app <= 0:
         raise ValueError("all_in_cost_per_app_usd must be positive")
-    net_budget = max(0.0, amount_paid_usd_equiv - payment_fees_usd - infra_floor_usd)
-    return math.floor(net_budget / all_in_cost_per_app_usd)
+    net_budget = max(
+        Decimal("0"),
+        Decimal(str(amount_paid_usd_equiv))
+        - Decimal(str(payment_fees_usd))
+        - Decimal(str(infra_floor_usd)),
+    )
+    return int(net_budget // cost_per_app)
 
 
 def compute_daily_playwright_limit(
