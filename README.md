@@ -27,10 +27,11 @@ Defined in [`docker-compose.yml`](docker-compose.yml):
 
 | Service | Runtime | Memory Limit | Responsibility |
 | :--- | :--- | :--- | :--- |
-| `juab-db` | PostgreSQL 16 + `pgvector` | `768 MB` | State store, lease queue, `applied_ledger`, `email_outbox`, `spend_ledger`, WAL archiving |
-| `juab-core` | Python 3.12+ (`FastAPI` + `AsyncIO`) | `768 MB` | REST API, queue workers/reaper, ingestion, geo-gate, tailoring/NLI, WeasyPrint, Resend/IMAP |
+| `juab-db` | PostgreSQL 16 + `pgvector` | `1536 MB` | State store, lease queue, `applied_ledger`, `email_outbox`, `spend_ledger`, WAL archiving |
+| `juab-core` | Python 3.12+ (`FastAPI` + `AsyncIO`) | `768 MB` | REST API, webhooks, observability, and `<= 30s` `SIGTERM` graceful drain |
+| `juab-worker` | Python 3.12+ (`AsyncIO` worker) | `1024 MB` | Queue workers/reaper, ingestion, geo-gate, tailoring/NLI, WeasyPrint, ATS/email execution |
 | `juab-web` | `Next.js` | `384 MB` | Tailscale-bound per-bullet diff, sensitive-field approval, reconciliation & observability UI |
-| `juab-playwright` | Isolated Chromium (`Playwright`) | `1536 MB` | Egress-only container (`cap_drop: ALL`, `no-new-privileges:true`) for ATS playbooks & SPA rendering |
+| `juab-playwright` *(profile: `local-playwright`)* | Isolated Chromium (`Playwright`) | `1536 MB` | Local-only egress-isolated container (`cap_drop: ALL`, `no-new-privileges:true`) for ATS playbooks & SPA rendering; disabled by default when using serverless Playwright (Fly.io) |
 
 Optional workstation `Ollama` (`qwen2.5:14b`) connects over Tailscale for low-cost triage/sanitization with automatic `> 3s` failover to cloud-mini models.
 
@@ -46,8 +47,21 @@ cp .env.example .env
 
 ### 2. Run with Docker Compose
 ```bash
+# Default (serverless Playwright mode; omits local 1.5 GB Chromium container)
 docker compose up -d --build
+
+# Optional: include local isolated juab-playwright container for dev/fallback
+docker compose --profile local-playwright up -d --build
 ```
+
+### 2b. Deploy Serverless `juab-playwright` on Fly.io (Option B)
+Fly.io's `fly.toml` does not support a declarative `max_machines_running` field, so enforce the 5-machine ceiling explicitly during deploy:
+```bash
+cd playwright_runner
+fly deploy
+fly scale count 5 --max-per-region 5
+```
+Set `JUAB_HANDOFF_BASE_URL` and `PLAYWRIGHT_RPC_SECRET` via `fly secrets set` (never pass DB DSNs, LLM keys, Clerk keys, or `BYOK_MASTER_KEY`). In `juab-core` / `juab-worker`, set `PLAYWRIGHT_RPC_MODE=serverless`, `PLAYWRIGHT_MAX_CONCURRENCY=5`, and `JUAB_HANDOFF_BASE_URL`.
 
 ### 3. Local Python Development
 Requires Python `>= 3.12` (see [`pyproject.toml`](pyproject.toml)):
@@ -115,6 +129,7 @@ get-juab/
 ## Documentation
 
 - **System Architecture**: [`architecture.md`](architecture.md) and [`.ai/architecture.md`](.ai/architecture.md)
+- **Scalability Guide**: [`scalability.md`](scalability.md)
 - **API & Schema Contract**: [`.ai/doc-api.md`](.ai/doc-api.md) and [`api/openapi/openapi.yaml`](api/openapi/openapi.yaml)
 - **Operational Runbooks**: [`docs/runbooks.md`](docs/runbooks.md)
 - **Requirements & Scope**: [`docs/requirements.md`](docs/requirements.md) and [`.ai/project-overview.md`](.ai/project-overview.md)

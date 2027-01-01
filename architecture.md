@@ -44,10 +44,11 @@ Defined in [`docker-compose.yml`](docker-compose.yml):
 
 | Container | Stack | Memory Cap | Network Exposure | Role |
 | :--- | :--- | :--- | :--- | :--- |
-| **`juab-db`** | PostgreSQL 16 + `pgvector` | `768 MB` | `juab_internal` (internal only) | Single source of truth for jobs, leases, `applied_ledger`, `email_outbox`, `spend_ledger`, embeddings, and continuous WAL archiving. |
-| **`juab-core`** | Python 3.12+ (`FastAPI` + `AsyncIO`) | `768 MB` | `juab_internal`, `juab_playwright_bridge`, `juab_core_egress`, Tailscale-bound `:8000` | Modular monolith running REST API, queue workers/reaper, ingestion, geo-gate, tailoring/NLI, WeasyPrint (`Semaphore(1)`), and Resend/IMAP execution. |
+| **`juab-db`** | PostgreSQL 16 + `pgvector` | `1536 MB` | `juab_internal` (internal only) | Single source of truth for jobs, leases, `applied_ledger`, `email_outbox`, `spend_ledger`, `user_ats_sessions` (AES-256-GCM), embeddings, and continuous WAL archiving. |
+| **`juab-core`** | Python 3.12+ (`FastAPI` + `AsyncIO`) | `768 MB` | `juab_internal`, `juab_playwright_bridge`, `juab_core_egress`, Tailscale-bound `:8000` | Modular monolith serving REST API, webhooks, observability, and `<= 30s` `SIGTERM` drain handler. |
+| **`juab-worker`** | Python 3.12+ (`AsyncIO` worker) | `1024 MB` | `juab_internal`, `juab_playwright_bridge`, `juab_core_egress` | Queue workers/reaper, ingestion, geo-gate, tailoring/NLI, WeasyPrint (`Semaphore(1)`), Playwright RPC (`Semaphore(PLAYWRIGHT_MAX_CONCURRENCY)`), and Resend/IMAP execution. |
 | **`juab-web`** | `Next.js` | `384 MB` | `juab_internal`, Tailscale-bound `:3000` | Per-bullet diff review, sensitive screening-question approval, `SUBMIT_UNKNOWN` reconciliation, and observability dashboard. |
-| **`juab-playwright`** | Isolated Chromium (`Playwright`) | `1536 MB` | `juab_playwright_bridge` + `juab_egress_only` (`:8100`) | Hardened browser runtime (`cap_drop: ALL`, `no-new-privileges:true`) blocked from reaching `juab-core`, `juab-db`, localhost, RFC 1918, and cloud metadata IPs. Runs ATS playbooks (`Semaphore(1)`) and Tier B SPA rendering. |
+| **`juab-playwright`** *(profile: `local-playwright`)* | Isolated Chromium (`Playwright`) | `1536 MB` (local) / Fly.io `2048 MB` | `juab_playwright_bridge` + `juab_egress_only` (`:8100`) | Hardened zero-secret browser runtime (`cap_drop: ALL`, `no-new-privileges:true`) blocked from reaching `juab-core`, `juab-db`, localhost, `.flycast`, RFC 1918, and cloud metadata IPs. Runs ATS playbooks (`Semaphore(1)`), Tier B SPA rendering, and ephemeral inline `storage_state_b64` sessions (`0600` temp file deleted in `finally:`). |
 
 - **Workstation Ollama**: `qwen2.5:14b` reachable over Tailscale for low-cost triage/sanitization, with automatic `> 3s` timeout failover to cloud-mini models via `LiteLLM`.
 
@@ -91,6 +92,7 @@ Defined in [`docker-compose.yml`](docker-compose.yml):
 ## Authoritative References
 
 - [`.ai/architecture.md`](.ai/architecture.md) — Detailed architectural specification & component contracts
+- [`scalability.md`](scalability.md) — Staged capacity guide and upgrade triggers (`1` → `500,000+` users)
 - [`.ai/doc-api.md`](.ai/doc-api.md) & [`api/openapi/openapi.yaml`](api/openapi/openapi.yaml) — REST, RPC, and state/outbox contracts
 - [`.ai/security.md`](.ai/security.md) — Threat model, SSRF controls, and logging redaction rules
 - [`docs/runbooks.md`](docs/runbooks.md) — Operational and incident-recovery procedures
