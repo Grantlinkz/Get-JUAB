@@ -152,6 +152,11 @@ jobs:
           # and get-juab does not invoke ImageMath on untrusted TIFFs. Remove once pillow>=13.1.0 ships.
           pip-audit --ignore-vuln CVE-2026-137940
 
+      - name: Web UI Dependency Vulnerability Audit (npm audit)
+        if: hashFiles('web/package-lock.json') != ''
+        working-directory: web
+        run: npm audit --omit=dev --audit-level=high
+
   openapi-and-doc-api-sync:
     name: OpenAPI 3.1 & Doc API Contract Sync
     runs-on: ubuntu-latest
@@ -270,3 +275,46 @@ jobs:
       - name: Build isolated playwright_runner image
         if: hashFiles('playwright_runner/Dockerfile') != ''
         run: docker build -t juab-playwright:ci ./playwright_runner
+
+      - name: Scan playwright_runner image with Trivy
+        if: hashFiles('playwright_runner/Dockerfile') != ''
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          image-ref: juab-playwright:ci
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+  container-image-scan:
+    name: Container Image Scan (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: juab-core
+            context: .
+            dockerfile: Dockerfile.core
+            image: juab-core:ci
+          - name: juab-web
+            context: ./web
+            dockerfile: web/Dockerfile
+            image: juab-web:ci
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build ${{ matrix.name }} image
+        if: hashFiles(matrix.dockerfile) != ''
+        run: docker build -f "${{ matrix.dockerfile }}" -t "${{ matrix.image }}" "${{ matrix.context }}"
+
+      - name: Scan ${{ matrix.name }} image with Trivy
+        if: hashFiles(matrix.dockerfile) != ''
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          image-ref: ${{ matrix.image }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
