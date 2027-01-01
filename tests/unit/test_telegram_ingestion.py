@@ -250,7 +250,7 @@ async def test_no_channel_manual_reconcile_writes_manual_external_ledger() -> No
     )
     session.jobs[job_id] = job
 
-    cfg = Settings(ENVIRONMENT="test")
+    cfg = Settings(ENVIRONMENT="test", AUTH_MODE="single_tenant")
     app = create_app(settings=cfg, session_factory=_FakeSessionFactory(session))  # type: ignore[arg-type]
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),

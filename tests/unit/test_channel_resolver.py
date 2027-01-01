@@ -237,7 +237,7 @@ async def test_sweep_no_channel_backlog_and_api_endpoint() -> None:
 
     # API endpoint test
     job2 = _make_job(desc="Email jobs@acme.example.com", state=JobState.NO_CHANNEL)
-    app = create_app(settings=Settings(ENVIRONMENT="test"))
+    app = create_app(settings=Settings(ENVIRONMENT="test", AUTH_MODE="single_tenant"))
     app.state.session_factory = lambda: _FakeSession(jobs=[job2])
     app.state.channel_resolver = resolver
 
@@ -258,7 +258,7 @@ async def test_lead_diff_includes_manual_apply_kit_for_no_channel() -> None:
     )
     job.reconcile_notes = "offsite_redirect: https://acme.example.com/careers/apply"
     job.screening_answers_override = {"why_acme": "Distributed systems fit"}
-    app = create_app(settings=Settings(ENVIRONMENT="test"))
+    app = create_app(settings=Settings(ENVIRONMENT="test", AUTH_MODE="single_tenant"))
     app.state.session_factory = lambda: _FakeSession(jobs=[job])
 
     async with httpx.AsyncClient(
