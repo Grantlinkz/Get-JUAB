@@ -131,6 +131,42 @@ class Settings(BaseSettings):
     GENERIC_FORM_ENABLED: bool = False
     GENERIC_FORM_LLM_MAPPING: bool = True
 
+    # --- Clerk Auth, Multi-Tenancy & BYOK Vault (v1.2a / ADR-011) ---
+    AUTH_MODE: Literal["single_tenant", "clerk"] = "clerk"
+    CLERK_ISSUER: str = ""
+    CLERK_JWKS_URL: str = ""
+    CLERK_AUTHORIZED_PARTIES: str = ""
+    CLERK_WEBHOOK_SECRET: str = ""
+    BYOK_MASTER_KEY: str = ""
+    BYOK_PREVIOUS_MASTER_KEYS: str = ""
+    BYOK_KEY_VERSION: int = Field(default=1, ge=1)
+    ALLOW_PLATFORM_KEY_FALLBACK: bool = False
+    PLATFORM_MONTHLY_BUDGET_CAP_USD: float = Field(default=50.0, gt=0.0)
+    BYOK_ALLOWED_PROVIDERS: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=("openai", "anthropic", "gemini")
+    )
+    DEFAULT_LEGACY_TENANT_ID: str = "00000000-0000-0000-0000-000000000001"
+    PLAYWRIGHT_MAX_CONCURRENCY: int = Field(default=1, ge=1, le=20)
+    PLAYWRIGHT_RPC_MODE: Literal["local", "serverless"] = "local"
+    INTERNAL_ADMIN_BIND_HOST: str = "127.0.0.1"
+    INTERNAL_ADMIN_PORT: int = Field(default=8001, ge=1, le=65535)
+
+    # --- Billing, PPP & FX Drift Alerts (v1.2b / ADR-012) ---
+    FREE_TIER_ANNUAL_APP_QUOTA: int = Field(default=15, ge=0)
+    MANAGED_PAYMENT_FEES_USD: float = Field(default=0.40, ge=0.0)
+    MANAGED_INFRA_FLOOR_USD: float = Field(default=1.60, ge=0.0)
+    MANAGED_ALL_IN_COST_PER_APP_USD: float = Field(default=0.15, gt=0.0)
+    PADDLE_API_KEY: str = ""
+    PADDLE_WEBHOOK_SECRET: str = ""
+    PADDLE_ENV: Literal["sandbox", "production"] = "sandbox"
+    PAYSTACK_SECRET_KEY: str = ""
+    FLUTTERWAVE_SECRET_KEY: str = ""
+    FLUTTERWAVE_VERIF_HASH: str = ""
+    OPERATOR_ALERT_EMAIL: str = ""
+    FX_RATES_API_URL: str = "https://open.er-api.com/v6/latest/USD"
+    FX_DRIFT_THRESHOLD: float = Field(default=0.15, gt=0.0, lt=1.0)
+    ADMIN_CLERK_USER_IDS: str = ""
+
     @classmethod
     def settings_customise_sources(
         cls,
@@ -292,3 +328,18 @@ def extract_model_family(model_id: str) -> str:
 def get_settings() -> Settings:
     """Return cached application settings singleton."""
     return Settings()
+
+
+def validate_startup_config(settings: Settings) -> None:
+    """Fail fast at boot when `AUTH_MODE == 'clerk'` has missing/invalid secrets."""
+    if settings.AUTH_MODE != "clerk":
+        return
+    if not settings.CLERK_ISSUER.strip():
+        raise ValueError("CLERK_ISSUER must be set when AUTH_MODE='clerk'")
+    from src.core.crypto import build_keyring
+
+    build_keyring(
+        settings.BYOK_MASTER_KEY,
+        settings.BYOK_PREVIOUS_MASTER_KEYS,
+        current_version=settings.BYOK_KEY_VERSION,
+    )
