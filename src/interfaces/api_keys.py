@@ -120,12 +120,16 @@ async def list_api_keys(
     sf: async_sessionmaker[AsyncSession] = request.app.state.session_factory
     async with sf() as session:
         rows = (
-            await session.execute(
-                select(UserApiKeyRow)
-                .where(UserApiKeyRow.user_id == tenant.user_id)
-                .order_by(UserApiKeyRow.provider)
+            (
+                await session.execute(
+                    select(UserApiKeyRow)
+                    .where(UserApiKeyRow.user_id == tenant.user_id)
+                    .order_by(UserApiKeyRow.provider)
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         return [_to_metadata(row) for row in rows]
 
 
@@ -262,13 +266,16 @@ async def delete_api_key(
     sf: async_sessionmaker[AsyncSession] = request.app.state.session_factory
     async with sf() as session:
         result = await session.execute(
-            delete(UserApiKeyRow).where(
+            delete(UserApiKeyRow)
+            .where(
                 UserApiKeyRow.user_id == tenant.user_id,
                 UserApiKeyRow.provider == normalized,
             )
+            .returning(UserApiKeyRow.key_id)
         )
+        deleted_id = result.scalar_one_or_none()
         await session.commit()
-    if not result.rowcount:
+    if deleted_id is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"No API key configured for provider '{normalized}'",

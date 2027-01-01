@@ -284,7 +284,9 @@ async def complete_onboarding(
         user.timezone = payload.timezone
         user.working_hours = payload.working_hours
         user.min_timezone_overlap_hours = payload.min_timezone_overlap_hours
-        user.enabled_niche_boards = [b.strip().lower() for b in payload.enabled_niche_boards if b.strip()]
+        user.enabled_niche_boards = [
+            b.strip().lower() for b in payload.enabled_niche_boards if b.strip()
+        ]
         user.visa_sponsorship_required = payload.visa_sponsorship_required
         user.auto_submit = False
         user.onboarding_completed_at = datetime.now(UTC)
@@ -323,8 +325,16 @@ async def update_me(
     sf: async_sessionmaker[AsyncSession] = request.app.state.session_factory
     async with sf() as session:
         user, sub = await _load_user_and_sub(session, tenant.user_id)
-        eff_tailor = payload.tailor_model if payload.tailor_model is not None else (user.tailor_model or cfg.TAILOR_MODEL)
-        eff_judge = payload.nli_judge_model if payload.nli_judge_model is not None else (user.nli_judge_model or cfg.NLI_JUDGE_MODEL)
+        eff_tailor = (
+            payload.tailor_model
+            if payload.tailor_model is not None
+            else (user.tailor_model or cfg.TAILOR_MODEL)
+        )
+        eff_judge = (
+            payload.nli_judge_model
+            if payload.nli_judge_model is not None
+            else (user.nli_judge_model or cfg.NLI_JUDGE_MODEL)
+        )
         if extract_model_family(eff_tailor) == extract_model_family(eff_judge):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -333,7 +343,9 @@ async def update_me(
 
         if payload.country is not None:
             user.country = payload.country
-            user.preferred_currency = _COUNTRY_CURRENCY_MAP.get(payload.country, user.preferred_currency)
+            user.preferred_currency = _COUNTRY_CURRENCY_MAP.get(
+                payload.country, user.preferred_currency
+            )
         if payload.timezone is not None:
             user.timezone = payload.timezone
         if payload.working_hours is not None:
@@ -341,7 +353,9 @@ async def update_me(
         if payload.min_timezone_overlap_hours is not None:
             user.min_timezone_overlap_hours = payload.min_timezone_overlap_hours
         if payload.enabled_niche_boards is not None:
-            user.enabled_niche_boards = [b.strip().lower() for b in payload.enabled_niche_boards if b.strip()]
+            user.enabled_niche_boards = [
+                b.strip().lower() for b in payload.enabled_niche_boards if b.strip()
+            ]
         if payload.visa_sponsorship_required is not None:
             user.visa_sponsorship_required = payload.visa_sponsorship_required
         if payload.llm_route_mode is not None:
@@ -461,10 +475,14 @@ async def get_my_archetypes(
     sf: async_sessionmaker[AsyncSession] = request.app.state.session_factory
     async with sf() as session:
         rows = (
-            await session.execute(
-                select(ArchetypeRow).where(ArchetypeRow.user_id == tenant.user_id)
+            (
+                await session.execute(
+                    select(ArchetypeRow).where(ArchetypeRow.user_id == tenant.user_id)
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         return [
             ArchetypeItem(
                 archetype_id=row.archetype_id,

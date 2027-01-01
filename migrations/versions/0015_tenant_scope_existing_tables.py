@@ -103,7 +103,9 @@ def upgrade() -> None:
     )
 
     # Replace global UNIQUE(recipient_email) on bounce_suppression with UNIQUE(user_id, recipient_email)
-    op.drop_constraint("bounce_suppression_recipient_email_key", "bounce_suppression", type_="unique")
+    op.drop_constraint(
+        "bounce_suppression_recipient_email_key", "bounce_suppression", type_="unique"
+    )
     op.create_unique_constraint(
         "uq_bounce_suppression_user_email",
         "bounce_suppression",
@@ -134,6 +136,7 @@ def downgrade() -> None:
         op.drop_column(table, "user_id")
 
     op.execute(
-        sa.text("DELETE FROM users WHERE user_id = :uid AND clerk_user_id = 'legacy_single_tenant'")
-        .bindparams(uid=_LEGACY_TENANT_ID)
+        sa.text(
+            "DELETE FROM users WHERE user_id = :uid AND clerk_user_id = 'legacy_single_tenant'"
+        ).bindparams(uid=_LEGACY_TENANT_ID)
     )

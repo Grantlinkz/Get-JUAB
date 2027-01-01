@@ -60,9 +60,9 @@ def verify_svix_signature(
         return False
 
     signed_content = f"{svix_id}.{svix_timestamp}.".encode() + payload
-    expected = base64.b64encode(hmac.new(key_bytes, signed_content, hashlib.sha256).digest()).decode(
-        "ascii"
-    )
+    expected = base64.b64encode(
+        hmac.new(key_bytes, signed_content, hashlib.sha256).digest()
+    ).decode("ascii")
     for part in svix_signature.split(" "):
         if "," not in part:
             continue
@@ -83,7 +83,7 @@ def _extract_primary_email(data: dict[str, Any]) -> str:
                     return addr.strip().lower()
         for entry in addresses:
             if isinstance(entry, dict) and isinstance(entry.get("email_address"), str):
-                return entry["email_address"].strip().lower()
+                return str(entry["email_address"]).strip().lower()
     return "unknown@clerk.invalid"
 
 
@@ -145,7 +145,9 @@ async def handle_clerk_webhook(
                 event_id=svix_id,
                 event_type=event_type[:80],
             )
-            .on_conflict_do_nothing(index_elements=[BillingWebhookEventRow.gateway, BillingWebhookEventRow.event_id])
+            .on_conflict_do_nothing(
+                index_elements=[BillingWebhookEventRow.gateway, BillingWebhookEventRow.event_id]
+            )
             .returning(BillingWebhookEventRow.event_pk)
         )
         if dedup_res.scalar_one_or_none() is None:

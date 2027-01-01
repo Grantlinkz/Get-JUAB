@@ -769,7 +769,204 @@ paths:
               schema:
                 $ref: "#/components/schemas/ObservabilitySummary"
 
+  /v1/me:
+    get:
+      summary: Get authenticated tenant profile
+      operationId: getMe
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Tenant profile and active quotas
+    patch:
+      summary: Update tenant preferences and models
+      operationId: updateMe
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Updated tenant profile
+
+  /v1/me/onboarding:
+    post:
+      summary: Complete country, timezone, and working-hours onboarding
+      operationId: completeOnboarding
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Onboarding completed
+
+  /v1/me/facts:
+    get:
+      summary: Get tenant-scoped candidate_facts
+      operationId: getMyFacts
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Tenant screening facts
+    put:
+      summary: Update tenant-scoped candidate_facts (sensitive fields encrypted)
+      operationId: putMyFacts
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Updated screening facts
+
+  /v1/me/archetypes:
+    get:
+      summary: List tenant target role archetypes
+      operationId: getMyArchetypes
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Archetype list
+    put:
+      summary: Replace tenant target role archetypes
+      operationId: putMyArchetypes
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Updated archetype list
+
+  /v1/api-keys:
+    get:
+      summary: List masked write-only BYOK LLM key metadata
+      operationId: listApiKeys
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Masked BYOK key metadata list
+
+  /v1/api-keys/{provider}:
+    put:
+      summary: Encrypt and store a BYOK LLM API key (openai, anthropic, gemini only)
+      operationId: upsertApiKey
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [openai, anthropic, gemini]
+      responses:
+        "200":
+          description: Masked key metadata (write-only)
+    delete:
+      summary: Delete a BYOK LLM API key
+      operationId: deleteApiKey
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [openai, anthropic, gemini]
+      responses:
+        "204":
+          description: Key deleted
+
+  /v1/api-keys/{provider}/verify:
+    post:
+      summary: Rate-limited fixed-endpoint BYOK key verification
+      operationId: verifyApiKey
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [openai, anthropic, gemini]
+      responses:
+        "200":
+          description: Updated validation status metadata
+
+  /v1/billing/plans:
+    get:
+      summary: Resolve eligible PPP tier, currency, gateway, and quotas
+      operationId: listBillingPlans
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Available plan options
+
+  /v1/billing/checkout:
+    post:
+      summary: Create server-resolved checkout session (Idempotency-Key required)
+      operationId: createCheckout
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Checkout session descriptor
+
+  /v1/billing/subscription:
+    get:
+      summary: Get active subscription and remaining quotas
+      operationId: getMySubscription
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Subscription status
+
+  /v1/webhooks/clerk:
+    post:
+      summary: Svix HMAC-SHA256 verified Clerk webhook
+      operationId: handleClerkWebhook
+      responses:
+        "200":
+          description: Event processed or duplicate ignored
+
+  /v1/webhooks/paddle:
+    post:
+      summary: Paddle MoR webhook
+      operationId: handlePaddleWebhook
+      responses:
+        "200":
+          description: Event processed or duplicate ignored
+
+  /v1/webhooks/paystack:
+    post:
+      summary: Paystack HMAC-SHA512 webhook
+      operationId: handlePaystackWebhook
+      responses:
+        "200":
+          description: Event processed or duplicate ignored
+
+  /v1/webhooks/flutterwave:
+    post:
+      summary: Flutterwave verif-hash webhook
+      operationId: handleFlutterwaveWebhook
+      responses:
+        "200":
+          description: Event processed or duplicate ignored
+
 components:
+  securitySchemes:
+    ClerkBearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Clerk RS256 session JWT verified against CLERK_JWKS_URL
   parameters:
     JobIdParam:
       name: job_id

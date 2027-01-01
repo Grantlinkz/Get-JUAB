@@ -80,9 +80,7 @@ async def fetch_usd_fx_rates(api_url: str, *, timeout: float = 10.0) -> dict[str
     if not isinstance(rates, dict):
         return {}
     return {
-        str(k).upper(): float(v)
-        for k, v in rates.items()
-        if isinstance(v, (int, float)) and v > 0
+        str(k).upper(): float(v) for k, v in rates.items() if isinstance(v, (int, float)) and v > 0
     }
 
 
@@ -97,8 +95,14 @@ async def run_monthly_fx_drift_check(
     """Inspect active `pricing_matrix` rows and alert operator via BOTH Telegram and email."""
     fx_rates = rates if rates is not None else await fetch_usd_fx_rates(settings.FX_RATES_API_URL)
     rows = (
-        await session.execute(select(PricingMatrixRow).where(PricingMatrixRow.is_active.is_(True)))
-    ).scalars().all()
+        (
+            await session.execute(
+                select(PricingMatrixRow).where(PricingMatrixRow.is_active.is_(True))
+            )
+        )
+        .scalars()
+        .all()
+    )
 
     alerts: list[FxDriftAlert] = []
     for row in rows:

@@ -1,7 +1,10 @@
+import { auth } from "@clerk/nextjs/server";
 import { NextRequest, NextResponse } from "next/server";
 
 const DEFAULT_INTERNAL_API =
   process.env.NODE_ENV === "production" ? "http://juab-core:8000" : "http://127.0.0.1:8000";
+
+const PUBLIC_API_PATHS = new Set(["healthz", "ready"]);
 
 function resolveUpstreamUrl(pathSegments: string[], search: string): string {
   const base = (process.env.INTERNAL_API_BASE_URL || DEFAULT_INTERNAL_API).replace(/\/+$/, "");
@@ -14,9 +17,25 @@ async function proxyRequest(
   context: { params: Promise<{ path: string[] }> },
 ): Promise<NextResponse> {
   const { path } = await context.params;
-  const upstreamUrl = resolveUpstreamUrl(path, request.nextUrl.search);
+  const joined = path.join("/");
+  const isPublic = PUBLIC_API_PATHS.has(joined);
+  const authMode = process.env.NEXT_PUBLIC_AUTH_MODE || "clerk";
 
   const headers = new Headers();
+  if (!isPublic && authMode !== "single_tenant") {
+    const { getToken } = await auth();
+    const token = await getToken();
+    if (!token) {
+      return NextResponse.json(
+        { error_code: "http_401", message: "Authentication required" },
+        { status: 401 },
+      );
+    }
+    headers.set("authorization", `Bearer ${token}`);
+  }
+
+  const upstreamUrl = resolveUpstreamUrl(path, request.nextUrl.search);
+
   const contentType = request.headers.get("content-type");
   if (contentType) {
     headers.set("content-type", contentType);
@@ -24,6 +43,10 @@ async function proxyRequest(
   const traceId = request.headers.get("x-trace-id");
   if (traceId) {
     headers.set("x-trace-id", traceId);
+  }
+  const idempotencyKey = request.headers.get("idempotency-key");
+  if (idempotencyKey) {
+    headers.set("idempotency-key", idempotencyKey);
   }
 
   const hasBody = request.method !== "GET" && request.method !== "HEAD";

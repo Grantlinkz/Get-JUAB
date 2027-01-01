@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
@@ -129,14 +129,18 @@ async def list_billing_plans(
     sf: async_sessionmaker[AsyncSession] = request.app.state.session_factory
     async with sf() as session:
         rows = (
-            await session.execute(
-                select(PricingMatrixRow).where(
-                    PricingMatrixRow.is_active.is_(True),
-                    PricingMatrixRow.ppp_tier == decision.ppp_tier,
-                    PricingMatrixRow.currency == decision.currency,
+            (
+                await session.execute(
+                    select(PricingMatrixRow).where(
+                        PricingMatrixRow.is_active.is_(True),
+                        PricingMatrixRow.ppp_tier == decision.ppp_tier,
+                        PricingMatrixRow.currency == decision.currency,
+                    )
                 )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         by_plan = {r.plan: r for r in rows}
 
     for plan_name in ("flexible", "managed"):
@@ -199,7 +203,9 @@ async def create_checkout(
     )
     base_usd = BASE_PRICES_USD[payload.plan]
     amount_local = round(base_usd * decision.multiplier, 2)
-    checkout_id = hashlib.sha256(f"{tenant.user_id}:{idempotency_key}:{payload.plan}".encode()).hexdigest()[:24]
+    checkout_id = hashlib.sha256(
+        f"{tenant.user_id}:{idempotency_key}:{payload.plan}".encode()
+    ).hexdigest()[:24]
     return CheckoutResponse(
         checkout_id=f"chk_{checkout_id}",
         plan=payload.plan,
@@ -351,8 +357,10 @@ async def handle_paddle_webhook(
     payload = json.loads(body.decode("utf-8"))
     event_id = str(payload.get("event_id") or "")
     event_type = str(payload.get("event_type") or "")
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-    custom = data.get("custom_data") if isinstance(data.get("custom_data"), dict) else {}
+    raw_data = payload.get("data")
+    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+    raw_custom = data.get("custom_data")
+    custom: dict[str, Any] = raw_custom if isinstance(raw_custom, dict) else {}
     user_id = UUID(custom["user_id"]) if custom.get("user_id") else None
 
     sf: async_sessionmaker[AsyncSession] = request.app.state.session_factory
@@ -362,7 +370,11 @@ async def handle_paddle_webhook(
         ):
             await session.rollback()
             return {"status": "duplicate_ignored"}
-        if event_type in ("subscription.activated", "subscription.updated", "subscription.canceled"):
+        if event_type in (
+            "subscription.activated",
+            "subscription.updated",
+            "subscription.canceled",
+        ):
             sub_status = "canceled" if event_type == "subscription.canceled" else "active"
             await _upsert_subscription_and_user_plan(
                 session,
@@ -396,9 +408,11 @@ async def handle_paystack_webhook(
         )
     payload = json.loads(body.decode("utf-8"))
     event_type = str(payload.get("event") or "")
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    raw_data = payload.get("data")
+    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
     event_id = str(data.get("id") or data.get("reference") or "")
-    meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    raw_meta = data.get("metadata")
+    meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
     user_id = UUID(meta["user_id"]) if meta.get("user_id") else None
 
     sf: async_sessionmaker[AsyncSession] = request.app.state.session_factory
@@ -414,7 +428,9 @@ async def handle_paystack_webhook(
             await _upsert_subscription_and_user_plan(
                 session,
                 gateway="paystack",
-                gateway_subscription_id=str(data.get("subscription_code") or data.get("reference") or event_id),
+                gateway_subscription_id=str(
+                    data.get("subscription_code") or data.get("reference") or event_id
+                ),
                 user_id=user_id,
                 plan=str(meta.get("plan") or "flexible"),
                 sub_status=sub_status,
@@ -435,7 +451,9 @@ async def handle_flutterwave_webhook(
     """`verif-hash` verified, idempotent Flutterwave webhook handler."""
     cfg: Settings = getattr(request.app.state, "settings", settings)
     verif_hash = request.headers.get("verif-hash", "")
-    if not (cfg.FLUTTERWAVE_VERIF_HASH and hmac.compare_digest(verif_hash, cfg.FLUTTERWAVE_VERIF_HASH)):
+    if not (
+        cfg.FLUTTERWAVE_VERIF_HASH and hmac.compare_digest(verif_hash, cfg.FLUTTERWAVE_VERIF_HASH)
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid Flutterwave verif-hash",

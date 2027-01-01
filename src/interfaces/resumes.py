@@ -8,10 +8,12 @@ from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from pydantic import Field
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from src.core.auth import AuthenticatedTenant, get_current_tenant
 
 from src.core.config import Settings, get_settings
 from src.core.db import AppliedLedgerRow, JobRow, ResumeProfileRow
@@ -180,7 +182,11 @@ async def list_resumes(request: Request) -> ResumesListResponse:
 
 
 @router.get("/{profile_id}", response_model=ResumeProfileDetail)
-async def get_resume_detail(request: Request, profile_id: UUID) -> ResumeProfileDetail:
+async def get_resume_detail(
+    request: Request,
+    profile_id: UUID,
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
+) -> ResumeProfileDetail:
     """Return full parsed `MasterResume` and validation warnings for a profile."""
     sf = _get_session_factory(request)
     facts_path: Path | None = getattr(request.app.state, "candidate_facts_path", None)
@@ -189,6 +195,7 @@ async def get_resume_detail(request: Request, profile_id: UUID) -> ResumeProfile
             await session.execute(
                 select(ResumeProfileRow).where(
                     ResumeProfileRow.profile_id == profile_id,
+                    ResumeProfileRow.user_id == tenant.user_id,
                     ResumeProfileRow.archived_at.is_(None),
                 )
             )
