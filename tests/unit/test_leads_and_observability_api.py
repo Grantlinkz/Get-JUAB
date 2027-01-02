@@ -16,7 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.auth import AuthenticatedTenant, get_current_tenant
 from src.core.config import Settings
-from src.core.db import LEGACY_TENANT_UUID, AppliedLedgerRow, JobRow, TailoringAuditRow
+from src.core.db import (
+    LEGACY_TENANT_UUID,
+    AppliedLedgerRow,
+    CandidateFactsRow,
+    JobRow,
+    TailoringAuditRow,
+)
 from src.core.schemas.domain import JobState
 from src.main import create_app
 from src.queue.state_machine import transition_job_state
@@ -77,6 +83,8 @@ class _FakeSession:
         self.added.append(obj)
         if isinstance(obj, AppliedLedgerRow):
             self.store["applied_ledger"].append(obj)
+        elif isinstance(obj, CandidateFactsRow):
+            self.store.setdefault("candidate_facts", {})[obj.user_id] = obj
 
     async def flush(self) -> None:
         return None
@@ -86,6 +94,15 @@ class _FakeSession:
         jobs: list[JobRow] = self.store["jobs"]
         audits: list[TailoringAuditRow] = self.store["audits"]
         ledger: list[AppliedLedgerRow] = self.store["applied_ledger"]
+
+        if "FROM candidate_facts" in sql_str:
+            facts_map: dict[Any, CandidateFactsRow] = self.store.setdefault("candidate_facts", {})
+            params = stmt.compile().params
+            for key, val in params.items():
+                if key.startswith("user_id"):
+                    row = facts_map.get(val)
+                    return _FakeResult(rows=[row] if row is not None else [])
+            return _FakeResult(rows=list(facts_map.values()))
 
         if "FROM applied_ledger" in sql_str:
             return _FakeResult(rows=ledger)
@@ -384,16 +401,19 @@ async def test_reject_geo_channel_screening_and_reconcile_endpoints(tmp_path: Pa
         assert paused_job.screening_answers_override == {"years_rust": "2"}
         facts_data = json.loads(app.state.candidate_facts_path.read_text(encoding="utf-8"))
         assert "years_rust" not in facts_data.get("custom_screening_answers", {})
+        assert store.get("candidate_facts", {}) == {}
 
-        # Screening answer with persist_to_facts=True updates candidate_facts.json atomically
+        # Screening answer with persist_to_facts=True updates tenant-scoped CandidateFactsRow
         paused_job.state = JobState.PAUSED_QUESTION.value
         res_screen_persist = await client.post(
             f"/v1/leads/{paused_job.job_id}/screening-answer",
             json={"question_key": "years_go", "answer": "4", "persist_to_facts": True},
         )
         assert res_screen_persist.status_code == 200
+        facts_row = store["candidate_facts"][LEGACY_TENANT_UUID]
+        assert facts_row.low_stakes_facts["custom_screening_answers"]["years_go"] == "4"
         facts_data_after = json.loads(app.state.candidate_facts_path.read_text(encoding="utf-8"))
-        assert facts_data_after["custom_screening_answers"]["years_go"] == "4"
+        assert "years_go" not in facts_data_after.get("custom_screening_answers", {})
 
         # Reconcile SUBMIT_UNKNOWN -> CONFIRMED writes applied_ledger
         res_rec = await client.post(
@@ -611,7 +631,7 @@ async def test_screening_answer_defaults_job_only_and_enforces_missing_question(
         facts_data = json.loads(app.state.candidate_facts_path.read_text(encoding="utf-8"))
         assert "custom_work_auth" not in facts_data.get("custom_screening_answers", {})
 
-        # Explicit persist_to_facts=True also records per-job override in PostgreSQL.
+        # Explicit persist_to_facts=True also records tenant-scoped CandidateFactsRow atomically.
         paused_job.state = JobState.PAUSED_QUESTION.value
         paused_job.missing_question = "years_python"
         ok_persist = await client.post(
@@ -624,37 +644,25 @@ async def test_screening_answer_defaults_job_only_and_enforces_missing_question(
         )
         assert ok_persist.status_code == 200
         assert paused_job.screening_answers_override["years_python"] == "7"
+        facts_row = store["candidate_facts"][LEGACY_TENANT_UUID]
+        assert facts_row.low_stakes_facts["custom_screening_answers"]["years_python"] == "7"
         facts_after = json.loads(app.state.candidate_facts_path.read_text(encoding="utf-8"))
-        assert facts_after["custom_screening_answers"]["years_python"] == "7"
+        assert "years_python" not in facts_after.get("custom_screening_answers", {})
 
-        # Exact whitespace in missing_question is preserved, and facts failure is recoverable via retry.
+        # Exact whitespace in missing_question is preserved.
         paused_job.state = JobState.PAUSED_QUESTION.value
         paused_job.missing_question = " spaced_key "
-        app.state.candidate_facts_path = tmp_path / "missing_facts.json"
-        partial = await client.post(
+        spaced_ok = await client.post(
             f"/v1/leads/{paused_job.job_id}/screening-answer",
             json={"question_key": " spaced_key ", "answer": "yes", "persist_to_facts": True},
         )
-        assert partial.status_code == 500
+        assert spaced_ok.status_code == 200
         assert paused_job.state == JobState.AWAITING_APPROVAL.value
         assert paused_job.screening_answers_override[" spaced_key "] == "yes"
-
-        # Retry facts persistence after fixing candidate_facts.json path.
-        recovered_facts = tmp_path / "recovered_facts.json"
-        recovered_facts.write_text(
-            Path("seed/candidate_facts.json").read_text(encoding="utf-8"),
-            encoding="utf-8",
-        )
-        app.state.candidate_facts_path = recovered_facts
-        retry_ok = await client.post(
-            f"/v1/leads/{paused_job.job_id}/screening-answer",
-            json={"question_key": " spaced_key ", "answer": "yes", "persist_to_facts": True},
-        )
-        assert retry_ok.status_code == 200
         assert (
-            json.loads(recovered_facts.read_text(encoding="utf-8"))["custom_screening_answers"][
-                " spaced_key "
-            ]
+            store["candidate_facts"][LEGACY_TENANT_UUID].low_stakes_facts[
+                "custom_screening_answers"
+            ][" spaced_key "]
             == "yes"
         )
 

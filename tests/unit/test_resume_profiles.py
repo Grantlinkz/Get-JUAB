@@ -229,7 +229,13 @@ def _sample_resume_dict(
     }
 
 
-def _make_app(store: dict[str, Any], tmp_path: Path, *, parse_dict: dict[str, Any] | None = None):
+def _make_app(
+    store: dict[str, Any],
+    tmp_path: Path,
+    *,
+    parse_dict: dict[str, Any] | None = None,
+    tenant_id: UUID | None = None,
+):
     settings = Settings(ENVIRONMENT="test", DATABASE_URL="postgresql+asyncpg://u:p@localhost/db")
 
     def _sf() -> _FakeSession:
@@ -248,9 +254,11 @@ def _make_app(store: dict[str, Any], tmp_path: Path, *, parse_dict: dict[str, An
     from src.core.auth import AuthenticatedTenant, get_current_tenant
     from src.core.db import LEGACY_TENANT_UUID
 
+    resolved_tenant_id = tenant_id if tenant_id is not None else LEGACY_TENANT_UUID
+
     async def _fake_tenant() -> AuthenticatedTenant:
         return AuthenticatedTenant(
-            user_id=LEGACY_TENANT_UUID,
+            user_id=resolved_tenant_id,
             clerk_user_id="test_user",
             email="test@example.com",
             country="NG",
@@ -498,3 +506,22 @@ async def test_recent_role_bullet_guard_and_daily_parse_quota(tmp_path: Path) ->
             data={"name": "SWE 2"},
         )
         assert quota_resp.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_create_resume_assigns_authenticated_nonlegacy_tenant(tmp_path: Path) -> None:
+    nonlegacy_tenant_id = UUID("00000000-0000-0000-0000-000000000042")
+    store: dict[str, Any] = {"profiles": [], "jobs": [], "audits": [], "parse_spend_count": 0}
+    app = _make_app(store, tmp_path, tenant_id=nonlegacy_tenant_id)
+    resume_bytes = json.dumps(_sample_resume_dict()).encode("utf-8")
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/v1/resumes",
+            files={"file": ("tenant.json", resume_bytes, "application/json")},
+            data={"name": "Tenant Profile"},
+        )
+        assert resp.status_code == 201, resp.text
+        assert len(store["profiles"]) == 1
+        assert store["profiles"][0].user_id == nonlegacy_tenant_id
