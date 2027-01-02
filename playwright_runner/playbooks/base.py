@@ -4,6 +4,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import urlparse
+
+AtsPlatform = Literal[
+    "greenhouse",
+    "lever",
+    "ashby",
+    "workable",
+    "wellfound",
+    "indeed",
+    "trulyremotework",
+    "trulyremote",
+    "myjobmag",
+    "jobberman",
+    "generic_form",
+]
 
 PlaybookStatus = Literal[
     "SUBMITTED",
@@ -12,6 +27,7 @@ PlaybookStatus = Literal[
     "PAUSED_QUESTION",
     "CAPTCHA_PAUSED",
     "BOT_BLOCKED",
+    "NO_CHANNEL",
     "FAILED",
 ]
 
@@ -30,13 +46,28 @@ _CAPTCHA_MARKERS: tuple[str, ...] = (
     "challenges.cloudflare.com/turnstile",
     'data-captcha="true"',
 )
+_LOGIN_WALL_URL_MARKERS: tuple[str, ...] = (
+    "/login",
+    "/signin",
+    "/sign-in",
+    "secure.indeed.com/auth",
+    "/account/login",
+)
+_LOGIN_WALL_HTML_MARKERS: tuple[str, ...] = (
+    "sign in to apply",
+    "log in to apply",
+    "sign in to continue",
+    "please sign in",
+    "create an account to apply",
+    'data-login-wall="true"',
+)
 
 
 @dataclass(frozen=True, slots=True)
 class AtsPlaybookConfig:
     """Deterministic DOM selector configuration for an ATS platform."""
 
-    platform: Literal["greenhouse", "lever", "ashby"]
+    platform: AtsPlatform
     form_selector: str
     resume_input_selector: str
     submit_button_selector: str
@@ -52,6 +83,7 @@ class PlaybookResult:
     missing_question: str | None = None
     confirmation_id: str | None = None
     confirmation_screenshot_path: str | None = None
+    redirect_url: str | None = None
 
 
 def _escape_css_attr(value: str) -> str:
@@ -72,47 +104,53 @@ def detect_captcha(html_text: str) -> bool:
     return any(marker in lowered for marker in _CAPTCHA_MARKERS)
 
 
-async def execute_ats_playbook(
+def detect_login_wall(url: str, html_text: str) -> bool:
+    """Return True if URL or HTML indicates an expired session / login wall."""
+    lowered_url = url.lower()
+    if any(marker in lowered_url for marker in _LOGIN_WALL_URL_MARKERS):
+        return True
+    lowered_html = html_text.lower()
+    return any(marker in lowered_html for marker in _LOGIN_WALL_HTML_MARKERS)
+
+
+def is_offsite_host(url: str, *, allowed_domains: tuple[str, ...]) -> bool:
+    """Return True if `url` points to a non-empty host outside `allowed_domains` and test mocks."""
+    host = urlparse(url).netloc.lower().split(":")[0]
+    if not host or host == "mock-ats.example.com":
+        return False
+    return not any(host == dom or host.endswith(f".{dom}") for dom in allowed_domains)
+
+
+async def detect_external_apply_href(
     page: Any,
-    config: AtsPlaybookConfig,
     *,
-    pdf_path: str,
+    external_link_selector: str,
+    allowed_domains: tuple[str, ...],
+) -> str | None:
+    """Return an off-site apply URL or `mailto:` target if present on the page."""
+    el = await page.query_selector(external_link_selector)
+    if el is None:
+        return None
+    href = str(await el.get_attribute("href") or "").strip()
+    if not href:
+        return None
+    if href.lower().startswith("mailto:"):
+        return href
+    if is_offsite_host(href, allowed_domains=allowed_domains):
+        return href
+    return None
+
+
+async def fill_custom_screening_answers(
+    page: Any,
+    form_selector: str,
     screening_answers: dict[str, str],
-    auto_submit: bool = False,
-    screenshot_path: str | None = None,
-    http_status: int | None = None,
-) -> PlaybookResult:
-    """Execute deterministic pre-checks, PDF upload, field filling, and optional submit."""
-    html_text = await page.content()
-    if detect_bot_block(html_text, http_status=http_status):
-        return PlaybookResult(status="BOT_BLOCKED")
-
-    if detect_captcha(html_text):
-        return PlaybookResult(status="CAPTCHA_PAUSED")
-
-    # Pre-submit existence check: verify the application form is present.
-    form_el = await page.query_selector(config.form_selector)
-    if form_el is None:
-        return PlaybookResult(status="FAILED")
-
-    # Attach tailored resume PDF.
-    resume_input = await page.query_selector(config.resume_input_selector)
-    if resume_input is not None:
-        await resume_input.set_input_files(pdf_path)
-
-    # Fill known fields & screening answers.
-    normalized_answers = {k.strip().lower(): v for k, v in screening_answers.items()}
-    for key, selector in config.field_selectors.items():
-        answer = normalized_answers.get(key.lower())
-        if answer is None:
-            continue
-        el = await page.query_selector(selector)
-        if el is not None:
-            await el.fill(str(answer))
-
-    # Fill any custom screening inputs matched by name/id/data-question-key or verified field signature.
+    *,
+    skip_keys: frozenset[str] = frozenset(),
+) -> None:
+    """Fill custom screening inputs matched by name/id/data-question-key or verified field signature."""
     for key, val in screening_answers.items():
-        if key.lower() in config.field_selectors:
+        if key.lower() in skip_keys:
             continue
         if key.startswith("__juab_field_"):
             rest = key.removeprefix("__juab_field_")
@@ -161,7 +199,7 @@ async def execute_ats_playbook(
                         target.dispatchEvent(new Event('input', { bubbles: true }));
                         target.dispatchEvent(new Event('change', { bubbles: true }));
                     }""",
-                    [config.form_selector, int(idx_part), sig_part, str(val)],
+                    [form_selector, int(idx_part), sig_part, str(val)],
                 )
             continue
         if key == "unknown_question":
@@ -182,7 +220,7 @@ async def execute_ats_playbook(
                         }
                     }
                 }""",
-                [config.form_selector, str(val)],
+                [form_selector, str(val)],
             )
             continue
         escaped_key = _escape_css_attr(key)
@@ -193,7 +231,9 @@ async def execute_ats_playbook(
         if el is not None:
             await el.fill(str(val))
 
-    # Detect missing required screening questions via DOM inspection.
+
+async def detect_missing_required_question(page: Any, form_selector: str) -> str | None:
+    """Return the first unfilled required field key or verified field signature."""
     missing_question: str | None = await page.evaluate(
         """(formSel) => {
             const form = document.querySelector(formSel);
@@ -222,8 +262,57 @@ async def execute_ats_playbook(
             }
             return null;
         }""",
-        config.form_selector,
+        form_selector,
     )
+    return str(missing_question) if missing_question else None
+
+
+async def execute_ats_playbook(
+    page: Any,
+    config: AtsPlaybookConfig,
+    *,
+    pdf_path: str,
+    screening_answers: dict[str, str],
+    auto_submit: bool = False,
+    screenshot_path: str | None = None,
+    http_status: int | None = None,
+) -> PlaybookResult:
+    """Execute deterministic pre-checks, PDF upload, field filling, and optional submit."""
+    html_text = await page.content()
+    if detect_bot_block(html_text, http_status=http_status):
+        return PlaybookResult(status="BOT_BLOCKED")
+
+    if detect_captcha(html_text):
+        return PlaybookResult(status="CAPTCHA_PAUSED")
+
+    # Pre-submit existence check: verify the application form is present.
+    form_el = await page.query_selector(config.form_selector)
+    if form_el is None:
+        return PlaybookResult(status="FAILED")
+
+    # Attach tailored resume PDF.
+    resume_input = await page.query_selector(config.resume_input_selector)
+    if resume_input is not None:
+        await resume_input.set_input_files(pdf_path)
+
+    # Fill known fields & screening answers.
+    normalized_answers = {k.strip().lower(): v for k, v in screening_answers.items()}
+    for key, selector in config.field_selectors.items():
+        answer = normalized_answers.get(key.lower())
+        if answer is None:
+            continue
+        el = await page.query_selector(selector)
+        if el is not None:
+            await el.fill(str(answer))
+
+    await fill_custom_screening_answers(
+        page,
+        config.form_selector,
+        screening_answers,
+        skip_keys=frozenset(k.lower() for k in config.field_selectors),
+    )
+
+    missing_question = await detect_missing_required_question(page, config.form_selector)
     if missing_question:
         return PlaybookResult(status="PAUSED_QUESTION", missing_question=str(missing_question))
 

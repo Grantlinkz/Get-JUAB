@@ -11,10 +11,10 @@ from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from src.core.db import BounceSuppressionRow, EmailOutboxRow, JobRow
+from src.core.db import LEGACY_TENANT_UUID, BounceSuppressionRow, EmailOutboxRow, JobRow
 from src.core.logging import get_logger
 from src.core.schemas.domain import JobState
 from src.queue.reaper import ImapReconciler
@@ -264,9 +264,18 @@ class ResendOutbox:
 
             suppressed = (
                 await session.execute(
-                    select(BounceSuppressionRow.suppression_id).where(
-                        BounceSuppressionRow.recipient_email == normalized_recipient
+                    select(BounceSuppressionRow.suppression_id)
+                    .where(
+                        BounceSuppressionRow.recipient_email == normalized_recipient,
+                        or_(
+                            BounceSuppressionRow.user_id == job.user_id,
+                            and_(
+                                BounceSuppressionRow.user_id == LEGACY_TENANT_UUID,
+                                BounceSuppressionRow.source_job_id.is_(None),
+                            ),
+                        ),
                     )
+                    .limit(1)
                 )
             ).scalar_one_or_none()
             if suppressed is not None:
@@ -287,6 +296,7 @@ class ResendOutbox:
             if existing_outbox is None:
                 outbox = EmailOutboxRow(
                     outbox_id=uuid4(),
+                    user_id=job.user_id,
                     job_id=job_id,
                     idempotency_key=idempotency_key,
                     message_id=message_id,

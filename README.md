@@ -27,10 +27,11 @@ Defined in [`docker-compose.yml`](docker-compose.yml):
 
 | Service | Runtime | Memory Limit | Responsibility |
 | :--- | :--- | :--- | :--- |
-| `juab-db` | PostgreSQL 16 + `pgvector` | `768 MB` | State store, lease queue, `applied_ledger`, `email_outbox`, `spend_ledger`, WAL archiving |
-| `juab-core` | Python 3.12+ (`FastAPI` + `AsyncIO`) | `768 MB` | REST API, queue workers/reaper, ingestion, geo-gate, tailoring/NLI, WeasyPrint, Resend/IMAP |
+| `juab-db` | PostgreSQL 16 + `pgvector` | `1536 MB` | State store, lease queue, `applied_ledger`, `email_outbox`, `spend_ledger`, WAL archiving |
+| `juab-core` | Python 3.12+ (`FastAPI` + `AsyncIO`) | `768 MB` | REST API, webhooks, observability, and `<= 30s` `SIGTERM` graceful drain |
+| `juab-worker` | Python 3.12+ (`AsyncIO` worker) | `1024 MB` | Queue workers/reaper, ingestion, geo-gate, tailoring/NLI, WeasyPrint, ATS/email execution |
 | `juab-web` | `Next.js` | `384 MB` | Tailscale-bound per-bullet diff, sensitive-field approval, reconciliation & observability UI |
-| `juab-playwright` | Isolated Chromium (`Playwright`) | `1536 MB` | Egress-only container (`cap_drop: ALL`, `no-new-privileges:true`) for ATS playbooks & SPA rendering |
+| `juab-playwright` *(profile: `local-playwright`)* | Isolated Chromium (`Playwright`) | `1536 MB` | Local-only egress-isolated container (`cap_drop: ALL`, `no-new-privileges:true`) for ATS playbooks & SPA rendering; disabled by default when using serverless Playwright (Fly.io) |
 
 Optional workstation `Ollama` (`qwen2.5:14b`) connects over Tailscale for low-cost triage/sanitization with automatic `> 3s` failover to cloud-mini models.
 
@@ -46,7 +47,27 @@ cp .env.example .env
 
 ### 2. Run with Docker Compose
 ```bash
+# Default (serverless Playwright mode; omits local 1.5 GB Chromium container)
 docker compose up -d --build
+
+# Optional: include local isolated juab-playwright container for dev/fallback.
+# When falling back from Fly.io, set PLAYWRIGHT_RPC_MODE=local and
+# PLAYWRIGHT_RPC_URL=http://juab-playwright:8100 in .env first, then start/recreate
+# the services so juab-core and juab-worker pick up the updated URL:
+docker compose --profile local-playwright up -d --build --force-recreate juab-playwright juab-core juab-worker
+```
+
+### 2b. Deploy Serverless `juab-playwright` on Fly.io (Option B)
+Fly.io's `fly.toml` does not support a declarative `max_machines_running` field, so set required secrets before the first deploy and enforce the 5-machine ceiling explicitly during deploy:
+```bash
+cd playwright_runner
+fly secrets set JUAB_HANDOFF_BASE_URL=https://<your-juab-web-host> PLAYWRIGHT_RPC_SECRET=<strong-shared-secret>
+fly deploy
+fly scale count 5 --max-per-region 5
+```
+Never pass DB DSNs, LLM keys, Clerk keys, or `BYOK_MASTER_KEY` to the runner. Configure these in `.env` for `juab-core` and `juab-worker` **before** running `docker compose up`: `PLAYWRIGHT_RPC_MODE=serverless`, `PLAYWRIGHT_RPC_URL=https://<your-fly-app>.fly.dev`, the matching `PLAYWRIGHT_RPC_SECRET=<strong-shared-secret>`, `PLAYWRIGHT_MAX_CONCURRENCY=5`, and `JUAB_HANDOFF_BASE_URL`. If you edit `.env` after Compose has already started, recreate both services so `juab-worker` picks up the new RPC URL instead of retaining its cached value:
+```bash
+docker compose up -d --force-recreate juab-core juab-worker
 ```
 
 ### 3. Local Python Development
@@ -62,6 +83,12 @@ alembic upgrade head
 # Start the FastAPI API server (API-only; queue workers are invoked separately)
 uvicorn src.main:app --host 127.0.0.1 --port 8000
 ```
+
+### 4. Temporary Gmail SMTP Email Adapter (Requires Worker Integration)
+`GmailSmtpOutbox` and `create_email_outbox` in [`src/execution/smtp_outbox.py`](src/execution/smtp_outbox.py) provide an adapter for Gmail SMTP (`EMAIL_TRANSPORT=gmail_smtp`) that shares `ResendOutbox` state & IMAP reconciliation contracts. Note that the worker `SENDING` execution loop and IMAP reconciliation wiring must be connected to `create_email_outbox` before this toggle dispatches email in production; until then, `GmailSmtpOutbox` is callable programmatically via `create_email_outbox(...)`:
+1. Set `EMAIL_TRANSPORT=gmail_smtp` in `.env` when integrating `create_email_outbox`.
+2. Configure `IMAP_HOST=imap.gmail.com`, `IMAP_PORT=993`, `IMAP_USER=<you>@gmail.com`, and `IMAP_PASSWORD=<16-char Google App Password>` (or set `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM_EMAIL` separately).
+3. To select Resend instead, set `EMAIL_TRANSPORT=resend`.
 
 ---
 
@@ -94,7 +121,7 @@ get-juab/
 │   ├── ingestion/                # Tier A ATS/crawlers, email ingestion, Tier B cached search, freshness
 │   ├── intelligence/             # 3-layer dedup, prefilter, geo-gate, sanitizer, tailor, Dual Gatekeeper
 │   ├── synthesis/                # WeasyPrint HTML/CSS template & page-budget trimming loop
-│   ├── execution/                # Resend outbox, IMAP listener, ATS RPC client, screening guard
+│   ├── execution/                # Resend outbox, temporary Gmail SMTP outbox, IMAP listener, ATS RPC client, screening guard
 │   ├── interfaces/               # FastAPI REST endpoints, webhooks, observability, Telegram bot
 │   ├── queue/                    # 21-state machine, employer normalizer, lease worker & reaper
 │   └── main.py                   # FastAPI entrypoint with 30s SIGTERM graceful drain
@@ -109,6 +136,7 @@ get-juab/
 ## Documentation
 
 - **System Architecture**: [`architecture.md`](architecture.md) and [`.ai/architecture.md`](.ai/architecture.md)
+- **Scalability Guide**: [`scalability.md`](scalability.md)
 - **API & Schema Contract**: [`.ai/doc-api.md`](.ai/doc-api.md) and [`api/openapi/openapi.yaml`](api/openapi/openapi.yaml)
 - **Operational Runbooks**: [`docs/runbooks.md`](docs/runbooks.md)
 - **Requirements & Scope**: [`docs/requirements.md`](docs/requirements.md) and [`.ai/project-overview.md`](.ai/project-overview.md)

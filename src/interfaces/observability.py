@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import statistics
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from src.core.auth import AuthenticatedTenant, get_current_tenant
 from src.core.budget import BudgetGovernor
 from src.core.config import Settings
 from src.core.db import JobRow, TailoringAuditRow
@@ -17,26 +18,36 @@ from src.core.schemas.domain import JobState, ObservabilitySummary
 router = APIRouter(prefix="/v1/observability", tags=["observability"])
 
 
-async def compute_funnel_counts(session: AsyncSession) -> dict[str, int]:
+async def compute_funnel_counts(
+    session: AsyncSession,
+    *,
+    user_id: object | None = None,
+) -> dict[str, int]:
     """Compute per-state counts across all 21 `JobState` values."""
     counts: dict[str, int] = {state.value: 0 for state in JobState}
-    rows = (await session.execute(select(JobRow.state, func.count()).group_by(JobRow.state))).all()
+    stmt = select(JobRow.state, func.count()).group_by(JobRow.state)
+    if user_id is not None:
+        stmt = stmt.where(JobRow.user_id == user_id)
+    rows = (await session.execute(stmt)).all()
     for state_val, count in rows:
         counts[str(state_val)] = int(count)
     return counts
 
 
 @router.get("/summary", response_model=ObservabilitySummary)
-async def get_observability_summary(request: Request) -> ObservabilitySummary:
+async def get_observability_summary(
+    request: Request,
+    tenant: AuthenticatedTenant = Depends(get_current_tenant),  # noqa: B008
+) -> ObservabilitySummary:
     """Return pipeline funnel, Budget Governor spend, NLI/fallback rates, and connector health."""
     sf: async_sessionmaker[AsyncSession] = request.app.state.session_factory
     settings: Settings = request.app.state.settings
 
     async with sf() as session:
-        funnel_counts = await compute_funnel_counts(session)
+        funnel_counts = await compute_funnel_counts(session, user_id=tenant.user_id)
         refresh_jobs_state_metrics(funnel_counts)
 
-        budget_status = await BudgetGovernor(settings).get_status(session)
+        budget_status = await BudgetGovernor(settings).get_status(session, user_id=tenant.user_id)
         confirmed_count = funnel_counts.get(JobState.CONFIRMED.value, 0)
         cost_per_confirmed = (
             round(budget_status.monthly_total_spend_usd / confirmed_count, 4)
@@ -70,7 +81,7 @@ async def get_observability_summary(request: Request) -> ObservabilitySummary:
                         ),
                         0,
                     ).label("fallbacks"),
-                )
+                ).where(TailoringAuditRow.user_id == tenant.user_id)
             )
         ).one()
         total_audits = int(audit_stats.total or 0)
@@ -85,7 +96,10 @@ async def get_observability_summary(request: Request) -> ObservabilitySummary:
             float(val)
             for val in (
                 await session.execute(
-                    select(JobRow.dwell_seconds).where(JobRow.dwell_seconds.is_not(None))
+                    select(JobRow.dwell_seconds).where(
+                        JobRow.user_id == tenant.user_id,
+                        JobRow.dwell_seconds.is_not(None),
+                    )
                 )
             )
             .scalars()
@@ -96,9 +110,9 @@ async def get_observability_summary(request: Request) -> ObservabilitySummary:
 
         connector_rows = (
             await session.execute(
-                select(JobRow.connector, JobRow.state, func.count()).group_by(
-                    JobRow.connector, JobRow.state
-                )
+                select(JobRow.connector, JobRow.state, func.count())
+                .where(JobRow.user_id == tenant.user_id)
+                .group_by(JobRow.connector, JobRow.state)
             )
         ).all()
         connector_health: dict[str, dict[str, float | int]] = {}
@@ -129,4 +143,6 @@ async def get_observability_summary(request: Request) -> ObservabilitySummary:
             fallback_to_master_rate=round(fallback_to_master_rate, 4),
             median_dwell_seconds=round(median_dwell, 2) if median_dwell is not None else None,
             connector_health=connector_health,
+            candidate_country=tenant.country or settings.CANDIDATE_COUNTRY,
+            candidate_timezone=tenant.timezone or settings.CANDIDATE_TIMEZONE,
         )

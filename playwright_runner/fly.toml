@@ -1,0 +1,44 @@
+# Fly.io Machines reference configuration for serverless `juab-playwright` (Option B).
+# Scale-to-zero, 1 concurrent request per machine matching asyncio.Semaphore(1) in server.py.
+# Provision a pool of 5 machines in fra with `fly scale count 5 --region fra --max-per-region 5`.
+# Note: this provisions the pool up front rather than enforcing a persistent autoscaling ceiling,
+# and `auto_start_machines = true` only starts existing stopped Machines in that pool.
+# Ensure NO proxy auto-retry/replay occurs on POST /rpc/submit (Fly only replays idempotent methods
+# by default; never add fly-replay headers on /rpc/submit).
+
+app = "juab-playwright"
+primary_region = "fra"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8100"
+  ENVIRONMENT = "production"
+  PLAYWRIGHT_RPC_MODE = "serverless"
+  # Set JUAB_HANDOFF_BASE_URL, PLAYWRIGHT_RPC_SECRET via `fly secrets set` (zero DB/LLM/Clerk secrets!).
+
+[http_service]
+  internal_port = 8100
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 1
+    hard_limit = 1
+
+  [[http_service.checks]]
+    grace_period = "15s"
+    interval = "30s"
+    method = "GET"
+    path = "/healthz"
+    timeout = "5s"
+
+[[vm]]
+  size = "shared-cpu-2x"
+  memory = "2048mb"
+

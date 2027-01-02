@@ -13,6 +13,8 @@ class HealthResponse(StrictModel):
     status: Literal["ok"]
     service: str
     version: str
+    candidate_country: str = "NG"
+    candidate_timezone: str = "Africa/Lagos"
     timestamp: AwareDatetime
 
 

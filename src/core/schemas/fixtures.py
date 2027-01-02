@@ -3,8 +3,9 @@
 from datetime import date
 from enum import StrEnum
 from typing import Literal
+from uuid import UUID
 
-from pydantic import Field, model_validator
+from pydantic import AwareDatetime, Field, model_validator
 
 from src.core.schemas.domain import StrictModel
 
@@ -89,35 +90,103 @@ class MasterResume(StrictModel):
         return self
 
 
+class ResumeProfileSpec(StrictModel):
+    """Full persisted multi-resume profile contract."""
+
+    profile_id: UUID
+    name: str = Field(min_length=1, max_length=120)
+    version: int = Field(ge=1)
+    keywords: list[str] = Field(default_factory=list)
+    resume_json: MasterResume
+    is_active: bool = True
+    is_confirmed: bool = False
+    archived_at: AwareDatetime | None = None
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+
+
+class ResumeProfileSummary(StrictModel):
+    """Summary view of a resume profile without full raw resume payload."""
+
+    profile_id: UUID
+    name: str = Field(min_length=1, max_length=120)
+    version: int = Field(ge=1)
+    keywords: list[str] = Field(default_factory=list)
+    is_active: bool
+    is_confirmed: bool
+    bullet_count: int = Field(ge=0)
+    role_count: int = Field(ge=0)
+    has_embedding_1536: bool = False
+    has_embedding_768: bool = False
+    warnings: list[str] = Field(default_factory=list)
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+
+
+class ResumeProfileCreate(StrictModel):
+    """Metadata schema for creating a new resume profile."""
+
+    name: str = Field(min_length=1, max_length=120)
+    keywords: list[str] = Field(default_factory=list)
+    auto_generate_keywords: bool = True
+
+
+class ResumeProfileUpdate(StrictModel):
+    """Partial update payload for `PATCH /v1/resumes/{profile_id}`."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    keywords: list[str] | None = None
+    is_active: bool | None = None
+    is_confirmed: bool | None = None
+    resume_json: MasterResume | None = None
+
+
 class DesiredSalaryRange(StrictModel):
-    """FX-dated compensation band."""
+    """FX-dated compensation band (USD baseline with optional local-currency bounds)."""
 
     as_of_date: date
-    fx_rate_ngn_per_usd: float = Field(gt=0.0)
+    fx_rate_ngn_per_usd: float | None = Field(default=None, gt=0.0)
     usd_annual_min: int = Field(gt=0)
     usd_annual_max: int = Field(gt=0)
-    ngn_annual_min: int = Field(gt=0)
-    ngn_annual_max: int = Field(gt=0)
-    currency_preference: Literal["USD", "NGN", "EUR", "GBP"]
+    ngn_annual_min: int | None = Field(default=None, gt=0)
+    ngn_annual_max: int | None = Field(default=None, gt=0)
+    local_currency: str | None = Field(default=None, min_length=3, max_length=3)
+    local_annual_min: int | None = Field(default=None, gt=0)
+    local_annual_max: int | None = Field(default=None, gt=0)
+    currency_preference: str = Field(min_length=3, max_length=3)
 
     @model_validator(mode="after")
     def _validate_bounds(self) -> "DesiredSalaryRange":
         if self.usd_annual_min > self.usd_annual_max:
             raise ValueError("usd_annual_min must not exceed usd_annual_max")
-        if self.ngn_annual_min > self.ngn_annual_max:
-            raise ValueError("ngn_annual_min must not exceed ngn_annual_max")
-        expected_ngn_min = round(self.usd_annual_min * self.fx_rate_ngn_per_usd)
-        expected_ngn_max = round(self.usd_annual_max * self.fx_rate_ngn_per_usd)
-        if self.ngn_annual_min != expected_ngn_min:
+        if (self.ngn_annual_min is None) != (self.ngn_annual_max is None):
+            raise ValueError("ngn_annual_min and ngn_annual_max must both be set or both omitted")
+        if self.ngn_annual_min is not None and self.ngn_annual_max is not None:
+            if self.ngn_annual_min > self.ngn_annual_max:
+                raise ValueError("ngn_annual_min must not exceed ngn_annual_max")
+            if self.fx_rate_ngn_per_usd is not None:
+                expected_ngn_min = round(self.usd_annual_min * self.fx_rate_ngn_per_usd)
+                expected_ngn_max = round(self.usd_annual_max * self.fx_rate_ngn_per_usd)
+                if self.ngn_annual_min != expected_ngn_min:
+                    raise ValueError(
+                        f"ngn_annual_min ({self.ngn_annual_min}) must equal "
+                        f"round(usd_annual_min * fx_rate_ngn_per_usd) ({expected_ngn_min})"
+                    )
+                if self.ngn_annual_max != expected_ngn_max:
+                    raise ValueError(
+                        f"ngn_annual_max ({self.ngn_annual_max}) must equal "
+                        f"round(usd_annual_max * fx_rate_ngn_per_usd) ({expected_ngn_max})"
+                    )
+        if (self.local_annual_min is None) != (self.local_annual_max is None):
             raise ValueError(
-                f"ngn_annual_min ({self.ngn_annual_min}) must equal "
-                f"round(usd_annual_min * fx_rate_ngn_per_usd) ({expected_ngn_min})"
+                "local_annual_min and local_annual_max must both be set or both omitted"
             )
-        if self.ngn_annual_max != expected_ngn_max:
-            raise ValueError(
-                f"ngn_annual_max ({self.ngn_annual_max}) must equal "
-                f"round(usd_annual_max * fx_rate_ngn_per_usd) ({expected_ngn_max})"
-            )
+        if (
+            self.local_annual_min is not None
+            and self.local_annual_max is not None
+            and self.local_annual_min > self.local_annual_max
+        ):
+            raise ValueError("local_annual_min must not exceed local_annual_max")
         return self
 
 

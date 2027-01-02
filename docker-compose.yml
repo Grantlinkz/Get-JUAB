@@ -3,7 +3,8 @@ services:
     image: pgvector/pgvector:pg16
     container_name: juab-db
     restart: unless-stopped
-    mem_limit: 768m
+    # Stage 1 serverless VPS sizing (local-playwright profile disabled by default)
+    mem_limit: 1536m
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-juab}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-juab_dev_password}
@@ -50,15 +51,44 @@ services:
       - juab_playwright_bridge
       - juab_core_egress
 
+  juab-worker:
+    image: getjuab-juab-core
+    container_name: juab-worker
+    restart: unless-stopped
+    # Stage 1 serverless VPS sizing (concurrency=5 inline base64 + WeasyPrint)
+    mem_limit: 1024m
+    env_file:
+      - .env
+    command: ["python", "-m", "src.worker"]
+    depends_on:
+      juab-db:
+        condition: service_healthy
+      juab-core:
+        condition: service_started
+    volumes:
+      - ./src:/app/src:ro
+      - ./seed:/app/seed:ro
+      - ./artifacts:/app/artifacts
+    networks:
+      - juab_internal
+      - juab_playwright_bridge
+      - juab_core_egress
+
   juab-web:
     build:
       context: ./web
       dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: http://${TAILSCALE_BIND_HOST:-127.0.0.1}:8000
+        NEXT_PUBLIC_AUTH_MODE: ${NEXT_PUBLIC_AUTH_MODE:-clerk}
+        NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY:-}
     container_name: juab-web
     restart: unless-stopped
     mem_limit: 384m
     environment:
       NEXT_PUBLIC_API_BASE_URL: http://${TAILSCALE_BIND_HOST:-127.0.0.1}:8000
+      NEXT_PUBLIC_AUTH_MODE: ${NEXT_PUBLIC_AUTH_MODE:-clerk}
+      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-}
       INTERNAL_API_BASE_URL: http://juab-core:8000
     depends_on:
       - juab-core
@@ -66,8 +96,13 @@ services:
       - "${TAILSCALE_BIND_HOST:-127.0.0.1}:3000:3000"
     networks:
       - juab_internal
+      - juab_core_egress
 
   juab-playwright:
+    # Disabled by default for serverless mode. When PLAYWRIGHT_RPC_MODE=local and
+    # PLAYWRIGHT_RPC_URL=http://juab-playwright:8100, start with:
+    #   COMPOSE_PROFILES=local-playwright docker compose up -d --build
+    profiles: ["local-playwright"]
     build:
       context: ./playwright_runner
       dockerfile: Dockerfile
@@ -83,8 +118,10 @@ services:
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-development}
       PLAYWRIGHT_RPC_SECRET: ${PLAYWRIGHT_RPC_SECRET:-}
+      JUAB_SESSIONS_DIR: /app/sessions
     volumes:
       - ./artifacts:/app/artifacts
+      - ./playwright_sessions:/app/sessions:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/healthz', timeout=3)"]
       interval: 15s

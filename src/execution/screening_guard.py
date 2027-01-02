@@ -7,7 +7,7 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Literal
 
-from src.core.schemas.fixtures import CandidateFacts
+from src.core.schemas.fixtures import CandidateFacts, DesiredSalaryRange
 
 CANONICAL_SENSITIVE_ALIASES: dict[str, frozenset[str]] = {
     "desired_salary": frozenset(
@@ -119,6 +119,21 @@ class ScreeningDecision:
     can_auto_submit: bool = False
 
 
+def format_desired_salary(sal: DesiredSalaryRange) -> str:
+    """Format desired salary range in preferred currency, falling back explicitly to USD."""
+    if sal.currency_preference == "USD":
+        return f"USD {sal.usd_annual_min}-{sal.usd_annual_max}"
+    if (
+        sal.currency_preference == "NGN"
+        and sal.ngn_annual_min is not None
+        and sal.ngn_annual_max is not None
+    ):
+        return f"{sal.ngn_annual_min}-{sal.ngn_annual_max} NGN"
+    if sal.local_currency and sal.local_annual_min is not None and sal.local_annual_max is not None:
+        return f"{sal.local_currency} {sal.local_annual_min}-{sal.local_annual_max}"
+    return f"USD {sal.usd_annual_min}-{sal.usd_annual_max}"
+
+
 class ScreeningGuard:
     """Resolves ATS screening answers while enforcing per-job sensitive-field approval."""
 
@@ -155,12 +170,7 @@ class ScreeningGuard:
             if f and f.strip() and (c := canonical_sensitive_field(f)) is not None
         }
         if "desired_salary" in approved_canonicals:
-            sal = sens.desired_salary_range
-            values["desired_salary"] = (
-                f"{sal.currency_preference} {sal.usd_annual_min}-{sal.usd_annual_max}"
-                if sal.currency_preference == "USD"
-                else f"{sal.ngn_annual_min}-{sal.ngn_annual_max} NGN"
-            )
+            values["desired_salary"] = format_desired_salary(sens.desired_salary_range)
         if "visa_sponsorship_required" in approved_canonicals:
             values["visa_sponsorship_required"] = "Yes" if sens.visa_sponsorship_required else "No"
         if "notice_period_days" in approved_canonicals:
@@ -219,7 +229,7 @@ class ScreeningGuard:
             )
 
         for q in required:
-            if not str(merged.get(q, "")).strip():
+            if not merged.get(q, "").strip():
                 return ScreeningDecision(
                     status="PAUSED_QUESTION",
                     answers=merged,
@@ -232,5 +242,5 @@ class ScreeningGuard:
             status="READY",
             answers=merged,
             unapproved_sensitive_fields=tuple(sorted(unapproved_sensitive)),
-            can_auto_submit=bool(auto_submit and not unapproved_sensitive),
+            can_auto_submit=auto_submit and not unapproved_sensitive,
         )

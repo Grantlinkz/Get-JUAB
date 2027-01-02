@@ -137,6 +137,9 @@ async def test_geo_gate_evaluate_job_handles_budget_exceeded() -> None:
         async def call_cloud(self, *args: object, **kwargs: object) -> object:
             raise BudgetExceededError(scope="daily_hard", spent_usd=1.60, limit_usd=1.60)
 
+        async def call_local_first(self, *args: object, **kwargs: object) -> object:
+            raise BudgetExceededError(scope="daily_hard", spent_usd=1.60, limit_usd=1.60)
+
     class _DummySession:
         pass
 
@@ -150,3 +153,89 @@ async def test_geo_gate_evaluate_job_handles_budget_exceeded() -> None:
     assert res.deferred_for_budget is True
     assert res.target_state == JobState.LIVE_VERIFIED
     assert res.evaluation is None
+
+
+@pytest.mark.asyncio
+async def test_geo_gate_global_profile_prompt_and_calibrator_bypass() -> None:
+    """Verify non-NG profiles render dynamically, bypass NG PAVA, and gate <0.90 to GEO_REVIEW."""
+    from datetime import date
+
+    from src.core.schemas.fixtures import CandidateFacts
+
+    facts = CandidateFacts.model_validate(
+        {
+            "schema_version": "1.1.0",
+            "updated_at": date(2026, 12, 13).isoformat(),
+            "low_stakes_autofill": {
+                "full_name": "Alex Rivera",
+                "location": "New York, NY",
+                "timezone": "America/New_York",
+                "github_url": "https://github.com/alex",
+                "linkedin_url": "https://linkedin.com/in/alex",
+                "years_of_experience_per_technology": {"Python": 5},
+            },
+            "human_gated_sensitive_fields": {
+                "requires_human_approval": True,
+                "work_authorization_by_country": {"US": "citizen", "CA": "requires_sponsorship"},
+                "visa_sponsorship_required": False,
+                "desired_salary_range": {
+                    "as_of_date": "2026-12-13",
+                    "usd_annual_min": 140000,
+                    "usd_annual_max": 180000,
+                    "currency_preference": "USD",
+                },
+                "notice_period": {"days": 14, "negotiable": True},
+                "willingness_to_relocate": {
+                    "remote_preferred": True,
+                    "open_to_relocation_with_sponsorship": False,
+                    "preferred_regions": ["United States", "North America Remote"],
+                },
+            },
+        }
+    )
+
+    class _MockResult:
+        def __init__(self, content: str) -> None:
+            self.content = content
+            self.cost_usd = 0.001
+
+    class _MockRouter:
+        async def call_local_first(self, *args: object, **kwargs: object) -> _MockResult:
+            return _MockResult(
+                '{"eligible": true, "authorization_verdict": "ELIGIBLE", '
+                '"timezone_overlap_hours": 6.0, "evidence_span": "US remote", "raw_confidence": 0.87}'
+            )
+
+    class _DummySession:
+        pass
+
+    ng_calibrator = IsotonicCalibrator.fit([0.2, 0.87], [0, 1])
+    us_settings = Settings(
+        _env_file=None,
+        CANDIDATE_COUNTRY="US",
+        CANDIDATE_TIMEZONE="America/New_York",
+        CANDIDATE_WORKING_HOURS="09:00-17:30",
+        GEO_MIN_TIMEZONE_OVERLAP_HOURS=4.0,
+    )
+    gate = GeoGate(
+        llm_router=_MockRouter(),  # type: ignore[arg-type]
+        calibrator=ng_calibrator,
+        settings=us_settings,
+        candidate_facts=facts,
+    )
+
+    assert "America/New_York" in gate.system_prompt
+    assert "US: citizen" in gate.system_prompt
+    assert "Nigeria" not in gate.system_prompt
+
+    res = await gate.evaluate_job(
+        _DummySession(),  # type: ignore[arg-type]
+        job_id=uuid4(),
+        raw_description="Remote US only",
+        persist=False,
+    )
+    assert res.evaluation is not None
+    # Nigeria calibrator was bypassed -> raw_cloud_v1, and 0.87 < 0.90 -> GEO_REVIEW
+    assert res.evaluation.confidence_method == "raw_cloud_v1"
+    assert res.evaluation.calibrated_score == pytest.approx(0.87)
+    assert res.target_state == JobState.GEO_REVIEW

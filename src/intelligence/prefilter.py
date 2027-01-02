@@ -11,9 +11,11 @@ from pathlib import Path
 from typing import Protocol
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import Settings, get_settings
+from src.core.db import ResumeProfileRow
 from src.core.llm_router import LiteLLMRouter
 from src.core.logging import get_logger
 from src.core.schemas.fixtures import ArchetypesConfig, ArchetypeSpec
@@ -62,13 +64,13 @@ class LiteLLMEmbedder:
         job_id: UUID | None = None,
         trace_id: str | None = None,
     ) -> list[list[float]]:
-        """Compute embeddings via `LiteLLMRouter.embed_cloud`."""
+        """Compute embeddings via `LiteLLMRouter.embed_cloud` (respecting `LLM_ROUTE_MODE`)."""
         if session is None:
             raise ValueError("LiteLLMEmbedder requires an AsyncSession for BudgetGovernor tracking")
         return await self._router.embed_cloud(
             session,
             texts=texts,
-            model=self._settings.EMBEDDING_MODEL,
+            model=None,
             stage=self._stage,
             job_id=job_id,
             trace_id=trace_id,
@@ -119,6 +121,7 @@ class PrefilterResult:
     passed_floor: bool
     hitl_preapproval_eligible: bool
     archetype_scores: dict[str, float]
+    job_embedding: tuple[float, ...] = ()
 
 
 def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
@@ -166,7 +169,7 @@ class MultiArchetypePrefilter:
         self._config = archetypes_config or load_archetypes_config(archetypes_path)
         self._floor = self._settings.PREFILTER_ARCHETYPE_FLOOR
         self._hitl_gate = self._settings.HITL_PREAPPROVAL_GATE
-        self._archetype_vectors: dict[str, list[float]] | None = None
+        self._archetype_vectors_by_mode: dict[str, dict[str, list[float]]] = {}
 
     async def _ensure_archetype_vectors(
         self,
@@ -174,17 +177,20 @@ class MultiArchetypePrefilter:
         session: AsyncSession | None,
         trace_id: str | None,
     ) -> dict[str, list[float]]:
-        if self._archetype_vectors is not None:
-            return self._archetype_vectors
+        mode = self._settings.LLM_ROUTE_MODE
+        cached = self._archetype_vectors_by_mode.get(mode)
+        if cached is not None:
+            return cached
         texts = [format_archetype_text(a) for a in self._config.archetypes]
         vectors = await self._embedder.embed(texts, session=session, trace_id=trace_id)
         if len(vectors) != len(self._config.archetypes):
             raise ValueError("Archetype embedding count mismatch")
-        self._archetype_vectors = {
+        mode_vectors = {
             archetype.archetype_id: vec
             for archetype, vec in zip(self._config.archetypes, vectors, strict=True)
         }
-        return self._archetype_vectors
+        self._archetype_vectors_by_mode[mode] = mode_vectors
+        return mode_vectors
 
     async def score_job(
         self,
@@ -232,4 +238,109 @@ class MultiArchetypePrefilter:
             passed_floor=passed_floor,
             hitl_preapproval_eligible=hitl_preapproval_eligible,
             archetype_scores=scores,
+            job_embedding=tuple(job_vector),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileMatchResult:
+    """Result of hybrid keyword + embedding ranking across confirmed resume profiles."""
+
+    profile_id: UUID
+    profile_name: str
+    matched_keywords: tuple[str, ...]
+    keyword_score: float
+    semantic_score: float
+    combined_score: float
+
+
+def _match_keyword_boundary(keyword: str, text_lower: str) -> bool:
+    cleaned = keyword.strip().lower()
+    if not cleaned:
+        return False
+    pattern = re.compile(rf"(?<![a-z0-9]){re.escape(cleaned)}(?![a-z0-9])", re.IGNORECASE)
+    return bool(pattern.search(text_lower))
+
+
+class ResumeProfileRouter:
+    """Ranks active, confirmed resume profiles using hybrid keyword + embedding similarity."""
+
+    def __init__(self, *, settings: Settings | None = None) -> None:
+        self._settings = settings or get_settings()
+
+    async def select_best_profile(
+        self,
+        session: AsyncSession,
+        *,
+        role_title: str,
+        description: str,
+        job_embedding: Sequence[float] | None,
+        job_id: UUID | None = None,
+        trace_id: str | None = None,
+    ) -> ProfileMatchResult | None:
+        """Select the top-ranked active, confirmed profile or return `None` if none exist."""
+        stmt = (
+            select(ResumeProfileRow)
+            .where(
+                ResumeProfileRow.is_active.is_(True),
+                ResumeProfileRow.is_confirmed.is_(True),
+                ResumeProfileRow.archived_at.is_(None),
+            )
+            .order_by(ResumeProfileRow.created_at.asc())
+        )
+        profiles = list((await session.execute(stmt)).scalars().all())
+        if not profiles:
+            return None
+
+        title_lower = sanitize_text(role_title).lower()
+        desc_lower = sanitize_text(description).lower()
+        emb_col = "embedding_768" if self._settings.LLM_ROUTE_MODE == "local" else "embedding_1536"
+
+        ranked: list[ProfileMatchResult] = []
+        for profile in profiles:
+            keywords = [str(k).strip().lower() for k in (profile.keywords or []) if str(k).strip()]
+            matched: list[str] = []
+            raw_points = 0.0
+            for kw in keywords:
+                in_title = _match_keyword_boundary(kw, title_lower)
+                in_desc = _match_keyword_boundary(kw, desc_lower)
+                if in_title or in_desc:
+                    matched.append(kw)
+                    raw_points += 2.0 if in_title else 1.0
+
+            denom = max(2.0, min(len(keywords), 5) * 1.5) if keywords else 1.0
+            keyword_score = min(1.0, raw_points / denom) if keywords else 0.0
+
+            profile_vec = getattr(profile, emb_col)
+            semantic_score = 0.0
+            if job_embedding and profile_vec is not None and len(job_embedding) == len(profile_vec):
+                semantic_score = max(0.0, cosine_similarity(job_embedding, profile_vec))
+
+            combined_score = (0.65 * semantic_score) + (0.35 * keyword_score)
+            ranked.append(
+                ProfileMatchResult(
+                    profile_id=profile.profile_id,
+                    profile_name=profile.name,
+                    matched_keywords=tuple(matched),
+                    keyword_score=round(keyword_score, 6),
+                    semantic_score=round(semantic_score, 6),
+                    combined_score=round(combined_score, 6),
+                )
+            )
+
+        best = max(
+            ranked,
+            key=lambda item: (item.combined_score, item.keyword_score, str(item.profile_id)),
+        )
+        logger.info(
+            "resume_profile_selected",
+            trace_id=trace_id,
+            job_id=str(job_id) if job_id else None,
+            profile_id=str(best.profile_id),
+            matched_keywords=list(best.matched_keywords),
+            keyword_score=best.keyword_score,
+            semantic_score=best.semantic_score,
+            combined_score=best.combined_score,
+            stage="profile_routing",
+        )
+        return best

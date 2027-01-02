@@ -93,6 +93,9 @@ VALID_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
         {
             JobState.AWAITING_APPROVAL,
             JobState.NO_CHANNEL,
+            JobState.DUPLICATE_APPLIED,
+            JobState.CAPTCHA_PAUSED,
+            JobState.PAUSED_QUESTION,
             JobState.SUBMITTING,
             JobState.SENDING,
             JobState.EXPIRED,
@@ -114,6 +117,9 @@ VALID_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
     JobState.NO_CHANNEL: frozenset(
         {
             JobState.AWAITING_APPROVAL,
+            JobState.DUPLICATE_APPLIED,
+            JobState.SUBMITTED,
+            JobState.CONFIRMED,
             JobState.EXPIRED,
             JobState.RETRY,
             JobState.FAILED,
@@ -140,8 +146,11 @@ VALID_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
     JobState.SUBMITTING: frozenset(
         {
             JobState.SUBMITTED,
+            JobState.AWAITING_APPROVAL,
+            JobState.DUPLICATE_APPLIED,
             JobState.PAUSED_QUESTION,
             JobState.CAPTCHA_PAUSED,
+            JobState.NO_CHANNEL,
             JobState.SUBMIT_UNKNOWN,
             JobState.RETRY,
             JobState.FAILED,
@@ -182,6 +191,8 @@ VALID_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
             JobState.VERIFIED,
             JobState.AWAITING_APPROVAL,
             JobState.NO_CHANNEL,
+            JobState.CAPTCHA_PAUSED,
+            JobState.PAUSED_QUESTION,
             JobState.SUBMITTING,
             JobState.SENDING,
             JobState.SUBMIT_UNKNOWN,
@@ -265,7 +276,12 @@ async def transition_job_state(
         job.next_retry_at = next_retry_at
 
     if target_state in {JobState.SUBMITTED, JobState.CONFIRMED}:
-        await _ensure_applied_ledger_entry(session, job, applied_at=now)
+        await _ensure_applied_ledger_entry(
+            session,
+            job,
+            applied_at=now,
+            refresh_existing=(current_state == JobState.NO_CHANNEL),
+        )
 
     await session.flush()
 
@@ -386,13 +402,20 @@ async def _ensure_applied_ledger_entry(
     job: JobRow,
     *,
     applied_at: datetime,
+    refresh_existing: bool = False,
 ) -> AppliedLedgerRow:
-    """Insert an `applied_ledger` record idempotently when a job reaches `SUBMITTED`."""
+    """Insert or refresh an `applied_ledger` record when a job reaches `SUBMITTED`."""
     existing = await session.execute(
         select(AppliedLedgerRow).where(AppliedLedgerRow.job_id == job.job_id)
     )
     found = existing.scalar_one_or_none()
     if found is not None:
+        has_ats_req_id = bool(found.ats_req_id and found.ats_req_id.strip())
+        if refresh_existing and not has_ats_req_id:
+            found.applied_at = applied_at
+            found.expires_at = applied_at + timedelta(days=90)
+            if job.channel:
+                found.channel = job.channel
         return found
 
     effective_channel = job.channel or "playwright_ats"
@@ -419,6 +442,7 @@ async def _ensure_applied_ledger_entry(
         applied_at=applied_at,
         expires_at=expires_at,
         description_embedding=job.description_embedding,
+        description_embedding_768=job.description_embedding_768,
     )
     session.add(entry)
     return entry

@@ -7,8 +7,10 @@ import {
   adjudicateGeoReview,
   approveLead,
   fetchLeadDiff,
+  getLeadPdfUrl,
   reconcileLead,
   rejectLead,
+  resolveNoChannelLeads,
   supplyLeadChannel,
   supplyScreeningAnswer,
 } from "@/lib/api";
@@ -39,8 +41,10 @@ export default function LeadDetailPage() {
 
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [activeTab, setActiveTab] = useState<"diff" | "base" | "pdf">("diff");
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [dwellSeconds, setDwellSeconds] = useState(0);
   const openedAtRef = useRef<number>(Date.now());
 
@@ -90,16 +94,37 @@ export default function LeadDetailPage() {
     );
   }
 
-  const { job, geo_evaluation, diffs, audits, pdf_page_count, ats_parse_accuracy } = data;
+  const {
+    job,
+    geo_evaluation,
+    diffs,
+    audits,
+    pdf_page_count,
+    ats_parse_accuracy,
+    matched_profile_name,
+    matched_keywords,
+    matched_profile_snapshot,
+    manual_apply_kit,
+  } = data;
+
+  const copyText = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
+    } catch {
+      setError(`Failed to copy "${key}" to clipboard`);
+    }
+  };
   const auditMap = new Map(audits.map((a) => [a.source_bullet_id, a]));
 
-  const runAction = async (fn: () => Promise<void>, successText: string) => {
+  const runAction = async (fn: () => Promise<string | void>, successText: string) => {
     setSubmitting(true);
     setError(null);
     setStatusMessage(null);
     try {
-      await fn();
-      setStatusMessage(successText);
+      const msg = await fn();
+      setStatusMessage(msg ?? successText);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Action failed");
@@ -109,11 +134,11 @@ export default function LeadDetailPage() {
   };
 
   return (
-    <div className="space-y-6">
+    <div className="mx-auto max-w-7xl space-y-6 px-4 py-8 sm:px-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <Link href="/" className="text-xs text-slate-400 hover:text-emerald-400">
-            &larr; Back to Lead Queue
+          <Link href="/" className="text-xs text-muted hover:text-accent">
+            &larr; Back to Jobs
           </Link>
           <h1 className="mt-1 text-2xl font-semibold text-white">{job.role_title}</h1>
           <p className="text-sm text-slate-400">
@@ -126,6 +151,11 @@ export default function LeadDetailPage() {
         </div>
 
         <div className="flex flex-wrap gap-3 text-xs text-slate-300">
+          {matched_profile_name && (
+            <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-emerald-200">
+              Profile: <span className="font-semibold">{matched_profile_name}</span>
+            </div>
+          )}
           <div className="rounded-lg border border-slate-800 bg-slate-900 px-3 py-2">
             PDF Pages: <span className="font-semibold text-white">{pdf_page_count ?? "N/A"}</span>
           </div>
@@ -145,6 +175,20 @@ export default function LeadDetailPage() {
           </a>
         </div>
       </div>
+
+      {matched_keywords && matched_keywords.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-slate-400">Matched keywords:</span>
+          {matched_keywords.map((kw) => (
+            <span
+              key={kw}
+              className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-200"
+            >
+              {kw}
+            </span>
+          ))}
+        </div>
+      )}
 
       {error && (
         <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-300">
@@ -168,7 +212,7 @@ export default function LeadDetailPage() {
               <span className="font-semibold text-white">{geo_evaluation.authorization_verdict}</span>
             </div>
             <div>
-              UTC+1 Overlap:{" "}
+              Timezone Overlap:{" "}
               <span className="font-semibold text-white">
                 {geo_evaluation.timezone_overlap_hours.toFixed(1)}h
               </span>
@@ -231,41 +275,178 @@ export default function LeadDetailPage() {
       )}
 
       {job.state === "NO_CHANNEL" && (
-        <section className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 space-y-3">
-          <h2 className="text-sm font-semibold text-amber-200">Supply Execution Channel</h2>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <input
-              type="url"
-              value={atsUrl}
-              onChange={(e) => setAtsUrl(e.target.value)}
-              placeholder="ATS URL (https://boards.greenhouse.io/...)"
-              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-            />
-            <input
-              type="email"
-              value={recruiterEmail}
-              onChange={(e) => setRecruiterEmail(e.target.value)}
-              placeholder="Or recruiter email (hiring@company.com)"
-              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-            />
+        <section className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-amber-200">
+                Manual Application &amp; Channel Handoff
+              </h2>
+              <p className="text-xs text-slate-300">
+                Apply externally with your tailored PDF, or supply an ATS URL / recruiter email for
+                automated execution.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <a
+                href={manual_apply_kit?.apply_url ?? job.canonical_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-slate-800"
+              >
+                Open Career Page &nearr;
+              </a>
+              {pdf_page_count !== null && (
+                <a
+                  href={`${getLeadPdfUrl(jobId)}?download=1`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-600/30"
+                >
+                  Download Tailored PDF
+                </a>
+              )}
+            </div>
           </div>
-          <button
-            type="button"
-            disabled={submitting || (!atsUrl.trim() && !recruiterEmail.trim())}
-            onClick={() =>
-              void runAction(
-                () =>
-                  supplyLeadChannel(jobId, {
-                    ats_url: atsUrl.trim() || null,
-                    recruiter_email: recruiterEmail.trim() || null,
-                  }).then(() => undefined),
-                "Channel supplied and moved to AWAITING_APPROVAL",
-              )
-            }
-            className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
-          >
-            Save Channel &amp; Move to AWAITING_APPROVAL
-          </button>
+
+          {manual_apply_kit && (
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
+                  Personalized Apply Kit (Copy &amp; Fill)
+                </h3>
+                {manual_apply_kit.notes && (
+                  <span className="text-[11px] text-slate-400">{manual_apply_kit.notes}</span>
+                )}
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {Object.entries({
+                  ...manual_apply_kit.profile_fields,
+                  ...manual_apply_kit.sensitive_fields,
+                  ...manual_apply_kit.custom_answers,
+                }).map(([key, val]) => (
+                  <div
+                    key={key}
+                    className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-mono text-[11px] text-slate-400">{key}</div>
+                      <div className="truncate text-slate-100">{val}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => copyText(key, val)}
+                      className="shrink-0 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-emerald-300 hover:bg-slate-700"
+                    >
+                      {copiedKey === key ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+              Manual Apply Reconciliation
+            </h3>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <input
+                type="text"
+                value={confirmationId}
+                onChange={(e) => setConfirmationId(e.target.value)}
+                placeholder="Confirmation ID (optional)"
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+              <input
+                type="text"
+                value={reconcileNotes}
+                onChange={(e) => setReconcileNotes(e.target.value)}
+                placeholder="Notes (optional)"
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() =>
+                  void runAction(
+                    () =>
+                      reconcileLead(jobId, {
+                        target_state: "SUBMITTED",
+                        confirmation_id: confirmationId.trim() || null,
+                        notes: reconcileNotes.trim() || null,
+                      }).then(() => undefined),
+                    "Manual application recorded as SUBMITTED",
+                  )
+                }
+                className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
+              >
+                I Applied Manually
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() =>
+                  void runAction(
+                    async () => {
+                      const res = await resolveNoChannelLeads({ job_id: jobId });
+                      if (res.resolved_ats > 0 || res.resolved_email > 0) {
+                        return "Channel resolved and moved to AWAITING_APPROVAL";
+                      }
+                      if (res.checked > 0 && res.still_no_channel === 0) {
+                        return "Lead resolved as duplicate and moved to DUPLICATE_APPLIED";
+                      }
+                      throw new Error("No channel found on re-check");
+                    },
+                    "Channel resolved and moved to AWAITING_APPROVAL",
+                  )
+                }
+                className="rounded-lg border border-slate-600 bg-slate-800 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-40"
+              >
+                Re-check Channel
+              </button>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+              Supply Execution Channel
+            </h3>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <input
+                type="url"
+                value={atsUrl}
+                onChange={(e) => setAtsUrl(e.target.value)}
+                placeholder="ATS URL (https://boards.greenhouse.io/...)"
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+              <input
+                type="email"
+                value={recruiterEmail}
+                onChange={(e) => setRecruiterEmail(e.target.value)}
+                placeholder="Or recruiter email (hiring@company.com)"
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+            </div>
+            <button
+              type="button"
+              disabled={submitting || (!atsUrl.trim() && !recruiterEmail.trim())}
+              onClick={() =>
+                void runAction(
+                  () =>
+                    supplyLeadChannel(jobId, {
+                      ats_url: atsUrl.trim() || null,
+                      recruiter_email: recruiterEmail.trim() || null,
+                    }).then(() => undefined),
+                  "Channel supplied and moved to AWAITING_APPROVAL",
+                )
+              }
+              className="rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-4 py-2 text-sm font-medium text-emerald-200 hover:bg-emerald-600/30 disabled:opacity-40"
+            >
+              Save Channel &amp; Move to AWAITING_APPROVAL
+            </button>
+          </div>
         </section>
       )}
 
@@ -374,8 +555,114 @@ export default function LeadDetailPage() {
       )}
 
       <section className="space-y-4">
-        <h2 className="text-lg font-semibold text-white">Per-Bullet Tailoring Diff ({diffs.length})</h2>
-        {diffs.length === 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab("diff")}
+              className={`rounded-lg px-3 py-1.5 text-sm font-medium ${
+                activeTab === "diff"
+                  ? "bg-emerald-600 text-white"
+                  : "border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              Per-Bullet Tailored Diff ({diffs.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("base")}
+              className={`rounded-lg px-3 py-1.5 text-sm font-medium ${
+                activeTab === "base"
+                  ? "bg-emerald-600 text-white"
+                  : "border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              Base Resume Used
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("pdf")}
+              className={`rounded-lg px-3 py-1.5 text-sm font-medium ${
+                activeTab === "pdf"
+                  ? "bg-emerald-600 text-white"
+                  : "border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              Rendered Tailored PDF
+            </button>
+          </div>
+          {pdf_page_count !== null && (
+            <a
+              href={getLeadPdfUrl(jobId)}
+              target="_blank"
+              rel="noreferrer"
+              className="text-xs text-emerald-300 hover:underline"
+            >
+              Open PDF in New Tab &nearr;
+            </a>
+          )}
+        </div>
+
+        {activeTab === "base" && (
+          <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-4 space-y-4">
+            {!matched_profile_snapshot ? (
+              <p className="text-sm text-slate-400">
+                No frozen profile snapshot recorded yet (using{" "}
+                <code className="font-mono">seed/master_resume.json</code>).
+              </p>
+            ) : (
+              <>
+                <div>
+                  <h3 className="text-base font-semibold text-white">
+                    {matched_profile_snapshot.profile.full_name} —{" "}
+                    {matched_profile_snapshot.profile.headline}
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Skills: {matched_profile_snapshot.skills.join(", ")}
+                  </p>
+                </div>
+                <div className="space-y-3">
+                  {matched_profile_snapshot.roles.map((role) => (
+                    <div
+                      key={role.role_id}
+                      className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-1.5"
+                    >
+                      <div className="text-sm font-semibold text-slate-200">
+                        {role.title} @ {role.company}
+                      </div>
+                      <ul className="list-disc pl-5 text-xs text-slate-300 space-y-1">
+                        {role.bullets.map((b) => (
+                          <li key={b.bullet_id}>
+                            <span className="font-mono text-slate-500 mr-1.5">[{b.bullet_id}]</span>
+                            {b.text}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {activeTab === "pdf" && (
+          <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
+            {pdf_page_count === null ? (
+              <p className="text-sm text-slate-400">No rendered PDF available for this lead yet.</p>
+            ) : (
+              <iframe
+                title="Tailored Resume PDF Preview"
+                src={getLeadPdfUrl(jobId)}
+                className="h-[720px] w-full rounded-lg border border-slate-800 bg-slate-950"
+              />
+            )}
+          </div>
+        )}
+
+        {activeTab === "diff" && (
+          <>
+            {diffs.length === 0 ? (
           <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-6 text-sm text-slate-400">
             No tailored bullet diffs recorded for this lead yet.
           </div>
@@ -469,6 +756,8 @@ export default function LeadDetailPage() {
               </div>
             );
           })
+        )}
+          </>
         )}
       </section>
 

@@ -1,0 +1,22 @@
+{
+  "schema_version": "1.1.0",
+  "discovery_interval_seconds": 1800,
+  "max_jobs_per_run": 15,
+  "tier_a": {
+    "greenhouse": [
+      { "board_token": "gitlab", "company_name": "GitLab" },
+      { "board_token": "wikimedia", "company_name": "Wikimedia Foundation" },
+      { "board_token": "canonical", "company_name": "Canonical" }
+    ],
+    "lever": [],
+    "ashby": []
+  },
+  "tier_b": {
+    "serper_dorks": [
+      "site:boards.greenhouse.io \"remote\" (\"python\" OR \"backend\" OR \"distributed systems\")",
+      "site:jobs.lever.co \"remote\" (\"python\" OR \"fastapi\" OR \"ai\")",
+      "site:wellfound.com/jobs \"remote\" (\"python\" OR \"backend\" OR \"ai\")",
+      "site:indeed.com/viewjob \"remote\" (\"python\" OR \"backend\" OR \"fastapi\")"
+    ]
+  }
+}

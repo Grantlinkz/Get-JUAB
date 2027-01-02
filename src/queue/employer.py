@@ -2,8 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+AtsPlatform = Literal[
+    "greenhouse",
+    "lever",
+    "ashby",
+    "workable",
+    "wellfound",
+    "indeed",
+    "trulyremotework",
+    "trulyremote",
+    "myjobmag",
+    "jobberman",
+    "generic_form",
+]
 
 _ATS_SLUG_HOSTS: dict[str, int] = {
     "boards.greenhouse.io": 0,
@@ -12,6 +28,20 @@ _ATS_SLUG_HOSTS: dict[str, int] = {
     "jobs.ashbyhq.com": 0,
     "apply.workable.com": 0,
 }
+
+_AGGREGATOR_HOSTS: frozenset[str] = frozenset(
+    {
+        "wellfound.com",
+        "indeed.com",
+        "trulyremotework.com",
+        "trulyremote.co",
+        "myjobmag.com",
+        "jobberman.com",
+        "t.me",
+        "telegram.me",
+        "telegram.dog",
+    }
+)
 
 _CAREERS_SUBDOMAINS: tuple[str, ...] = (
     "www.",
@@ -39,6 +69,10 @@ _TRACKING_PARAMS: frozenset[str] = frozenset(
         "lever-source",
         "ref",
         "source",
+        "from",
+        "tk",
+        "vjs",
+        "advn",
     }
 )
 
@@ -85,7 +119,11 @@ def extract_employer_entity(company_name: str, canonical_url: str) -> str:
             if slug:
                 return slug
 
-    if host and "." in host and host not in _ATS_SLUG_HOSTS:
+    is_aggregator = host in _AGGREGATOR_HOSTS or any(
+        host.endswith(f".{agg}") for agg in _AGGREGATOR_HOSTS
+    )
+
+    if host and "." in host and host not in _ATS_SLUG_HOSTS and not is_aggregator:
         parts = host.split(".")
         if len(parts) >= 2:
             # e.g. stripe.com -> stripe.com, careers.acme.co.uk -> acme.co.uk
@@ -94,4 +132,33 @@ def extract_employer_entity(company_name: str, canonical_url: str) -> str:
             return ".".join(parts[-2:])
 
     fallback = _normalize_company_name(company_name)
-    return fallback or "unknown"
+    if fallback:
+        return fallback
+    digest = hashlib.sha256(canonicalize_url(canonical_url).encode("utf-8")).hexdigest()[:12]
+    return f"unknown-{digest}"
+
+
+def infer_ats_platform(canonical_url: str) -> AtsPlatform | None:
+    """Infer Playwright ATS playbook platform from a canonical job URL."""
+    host = urlparse(canonical_url.strip()).netloc.lower().split(":")[0]
+    if host == "greenhouse.io" or host.endswith(".greenhouse.io"):
+        return "greenhouse"
+    if host == "lever.co" or host.endswith(".lever.co"):
+        return "lever"
+    if host == "ashbyhq.com" or host.endswith(".ashbyhq.com"):
+        return "ashby"
+    if host == "workable.com" or host.endswith(".workable.com"):
+        return "workable"
+    if host == "wellfound.com" or host.endswith(".wellfound.com"):
+        return "wellfound"
+    if host == "indeed.com" or host.endswith(".indeed.com"):
+        return "indeed"
+    if host == "trulyremotework.com" or host.endswith(".trulyremotework.com"):
+        return "trulyremotework"
+    if host == "trulyremote.co" or host.endswith(".trulyremote.co"):
+        return "trulyremote"
+    if host == "myjobmag.com" or host.endswith(".myjobmag.com"):
+        return "myjobmag"
+    if host == "jobberman.com" or host.endswith(".jobberman.com"):
+        return "jobberman"
+    return None

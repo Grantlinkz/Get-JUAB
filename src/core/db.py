@@ -9,6 +9,8 @@ from uuid import UUID, uuid4
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
+    CHAR,
+    BigInteger,
     Boolean,
     CheckConstraint,
     Date,
@@ -17,6 +19,8 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -39,10 +43,422 @@ from src.core.schemas.domain import JobState
 logger = get_logger(__name__)
 
 _ALL_JOB_STATES_SQL = ", ".join(f"'{s.value}'" for s in JobState)
+LEGACY_TENANT_UUID = UUID("00000000-0000-0000-0000-000000000001")
 
 
 class Base(DeclarativeBase):
     """Declarative base for all Get JUAB PostgreSQL tables."""
+
+
+class UserRow(Base):
+    """Multi-tenant user root synced from Clerk auth (`users`)."""
+
+    __tablename__ = "users"
+
+    user_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    clerk_user_id: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    email: Mapped[str] = mapped_column(String(320), nullable=False)
+    full_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    avatar_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    country: Mapped[str | None] = mapped_column(CHAR(2), nullable=True)
+    preferred_currency: Mapped[str] = mapped_column(
+        CHAR(3), nullable=False, default="USD", server_default=text("'USD'")
+    )
+    plan: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="free", server_default=text("'free'")
+    )
+    timezone: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="UTC", server_default=text("'UTC'")
+    )
+    working_hours: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="09:00-18:00", server_default=text("'09:00-18:00'")
+    )
+    min_timezone_overlap_hours: Mapped[float] = mapped_column(
+        Double, nullable=False, default=3.0, server_default=text("3.0")
+    )
+    enabled_niche_boards: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    visa_sponsorship_required: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    llm_route_mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="cloud", server_default=text("'cloud'")
+    )
+    cloud_mini_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    tailor_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    nli_judge_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    telegram_chat_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    auto_submit: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    hitl_max_daily_interrupts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=12, server_default=text("12")
+    )
+    budget_monthly_cap_usd: Mapped[float] = mapped_column(
+        Double, nullable=False, default=0.0, server_default=text("0.0")
+    )
+    budget_daily_soft_usd: Mapped[float] = mapped_column(
+        Double, nullable=False, default=0.0, server_default=text("0.0")
+    )
+    budget_daily_hard_usd: Mapped[float] = mapped_column(
+        Double, nullable=False, default=0.0, server_default=text("0.0")
+    )
+    onboarding_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="active", server_default=text("'active'")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("plan IN ('free', 'flexible', 'managed')", name="ck_users_plan"),
+        CheckConstraint("llm_route_mode IN ('local', 'cloud')", name="ck_users_llm_route_mode"),
+        CheckConstraint("status IN ('active', 'suspended', 'deleted')", name="ck_users_status"),
+        CheckConstraint(
+            "hitl_max_daily_interrupts >= 1 AND hitl_max_daily_interrupts <= 50",
+            name="ck_users_hitl_cap",
+        ),
+        Index("ix_users_status", "status"),
+    )
+
+
+class UserAtsSessionRow(Base):
+    """Write-only AES-256-GCM encrypted Playwright `storage_state` per `(user_id, platform)`."""
+
+    __tablename__ = "user_ats_sessions"
+
+    session_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False
+    )
+    platform: Mapped[str] = mapped_column(String(32), nullable=False)
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    key_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="active", server_default=text("'active'")
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "platform", name="uq_user_ats_sessions_user_platform"),
+        CheckConstraint(
+            "platform IN ('wellfound', 'indeed', 'myjobmag', 'jobberman')",
+            name="ck_user_ats_sessions_platform",
+        ),
+        CheckConstraint(
+            "status IN ('active', 'expired')",
+            name="ck_user_ats_sessions_status",
+        ),
+        Index("ix_user_ats_sessions_user_status", "user_id", "status"),
+    )
+
+
+class UserApiKeyRow(Base):
+    """Write-only AES-256-GCM encrypted BYOK LLM API key vault (`user_api_keys`)."""
+
+    __tablename__ = "user_api_keys"
+
+    key_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    label: Mapped[str] = mapped_column(
+        String(80), nullable=False, default="", server_default=text("''")
+    )
+    key_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    key_nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    key_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    key_fingerprint_last4: Mapped[str] = mapped_column(String(8), nullable=False)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    validation_status: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="unverified",
+        server_default=text("'unverified'"),
+    )
+    last_validation_error: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    last_validated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "provider", name="uq_user_api_keys_user_provider"),
+        CheckConstraint(
+            "provider IN ('openai', 'anthropic', 'gemini')",
+            name="ck_user_api_keys_provider",
+        ),
+        CheckConstraint(
+            "validation_status IN ('unverified', 'valid', 'invalid')",
+            name="ck_user_api_keys_validation_status",
+        ),
+    )
+
+
+class PricingMatrixRow(Base):
+    """Single source of truth for global and PPP pricing (`pricing_matrix`)."""
+
+    __tablename__ = "pricing_matrix"
+
+    price_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    plan: Mapped[str] = mapped_column(String(24), nullable=False)
+    currency: Mapped[str] = mapped_column(CHAR(3), nullable=False)
+    ppp_tier: Mapped[str] = mapped_column(String(16), nullable=False)
+    gateway: Mapped[str] = mapped_column(String(24), nullable=False)
+    gateway_plan_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    base_usd: Mapped[float] = mapped_column(Numeric(10, 2), nullable=False)
+    ppp_multiplier: Mapped[float] = mapped_column(Numeric(4, 2), nullable=False)
+    active_local_amount: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)
+    last_fx_rate: Mapped[float | None] = mapped_column(Numeric(18, 6), nullable=True)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+    __table_args__ = (
+        CheckConstraint("plan IN ('flexible', 'managed')", name="ck_pricing_matrix_plan"),
+        CheckConstraint(
+            "ppp_tier IN ('tier_1', 'tier_2', 'tier_3')",
+            name="ck_pricing_matrix_ppp_tier",
+        ),
+        CheckConstraint(
+            "gateway IN ('paddle', 'paystack', 'flutterwave')",
+            name="ck_pricing_matrix_gateway",
+        ),
+        Index("ix_pricing_matrix_lookup", "plan", "currency", "ppp_tier", "is_active"),
+    )
+
+
+class SubscriptionRow(Base):
+    """Normalized subscription record across Paddle, Paystack, and Flutterwave."""
+
+    __tablename__ = "subscriptions"
+
+    subscription_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), primary_key=True, default=uuid4
+    )
+    user_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.user_id", ondelete="SET NULL"), nullable=True
+    )
+    plan: Mapped[str] = mapped_column(String(24), nullable=False)
+    gateway: Mapped[str] = mapped_column(String(24), nullable=False)
+    gateway_subscription_id: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    gateway_customer_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    currency: Mapped[str] = mapped_column(CHAR(3), nullable=False)
+    amount_paid_local: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)
+    amount_paid_usd_equiv: Mapped[float] = mapped_column(Numeric(10, 2), nullable=False)
+    billing_country: Mapped[str | None] = mapped_column(CHAR(2), nullable=True)
+    ip_country: Mapped[str | None] = mapped_column(CHAR(2), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    daily_playwright_limit: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    monthly_app_quota: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    current_period_start: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    current_period_end: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "plan IN ('free', 'flexible', 'managed')",
+            name="ck_subscriptions_plan",
+        ),
+        CheckConstraint(
+            "gateway IN ('paddle', 'paystack', 'flutterwave')",
+            name="ck_subscriptions_gateway",
+        ),
+        CheckConstraint(
+            "status IN ('active', 'past_due', 'canceled', 'expired')",
+            name="ck_subscriptions_status",
+        ),
+        Index("ix_subscriptions_user_status", "user_id", "status"),
+    )
+
+
+class BillingWebhookEventRow(Base):
+    """Transactional inbox for idempotent webhook processing (`billing_webhook_events`)."""
+
+    __tablename__ = "billing_webhook_events"
+
+    event_pk: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    gateway: Mapped[str] = mapped_column(String(24), nullable=False)
+    event_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(80), nullable=False)
+    processed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+
+    __table_args__ = (
+        UniqueConstraint("gateway", "event_id", name="uq_billing_webhook_events_gateway_event"),
+        CheckConstraint(
+            "gateway IN ('paddle', 'paystack', 'flutterwave', 'clerk')",
+            name="ck_billing_webhook_events_gateway",
+        ),
+    )
+
+
+class CandidateFactsRow(Base):
+    """Per-tenant screening facts with AES-256-GCM encrypted sensitive payload."""
+
+    __tablename__ = "candidate_facts"
+
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.user_id", ondelete="CASCADE"), primary_key=True
+    )
+    low_stakes_facts: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    sensitive_facts_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    sensitive_facts_nonce: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    key_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    fx_dated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+
+class ArchetypeRow(Base):
+    """Per-tenant target role archetype embedded with pinned `text-embedding-3-small`."""
+
+    __tablename__ = "archetypes"
+
+    archetype_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), primary_key=True, default=uuid4
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    embedding: Mapped[list[float]] = mapped_column(Vector(1536), nullable=False)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+    __table_args__ = (
+        Index("ix_archetypes_user_active", "user_id", "is_active"),
+        Index(
+            "ix_archetypes_embedding_hnsw",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
+    )
+
+
+class CanonicalJobRow(Base):
+    """Shared global canonical job description embedded once across all tenants."""
+
+    __tablename__ = "canonical_jobs"
+
+    canonical_job_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), primary_key=True, default=uuid4
+    )
+    canonical_url: Mapped[str] = mapped_column(Text, nullable=False)
+    ats_req_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    company_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    role_title: Mapped[str] = mapped_column(String(255), nullable=False)
+    raw_description_sanitized: Mapped[str] = mapped_column(Text, nullable=False)
+    description_embedding: Mapped[list[float] | None] = mapped_column(Vector(1536), nullable=True)
+    first_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    last_verified_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+
+    __table_args__ = (
+        Index("ix_canonical_jobs_url", "canonical_url"),
+        Index("ix_canonical_jobs_ats_req_id", "ats_req_id"),
+        Index(
+            "ix_canonical_jobs_embedding_hnsw",
+            "description_embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"description_embedding": "vector_cosine_ops"},
+        ),
+    )
+
+
+class GlobalHardBounceRow(Base):
+    """Shared hard-bounce suppression list protecting global sending domain reputation."""
+
+    __tablename__ = "global_hard_bounces"
+
+    recipient_email: Mapped[str] = mapped_column(String(320), primary_key=True)
+    bounce_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    first_bounced_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
 
 
 class JobRow(Base):
@@ -51,6 +467,17 @@ class JobRow(Base):
     __tablename__ = "jobs"
 
     job_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=False,
+        default=LEGACY_TENANT_UUID,
+    )
+    canonical_job_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("canonical_jobs.canonical_job_id", ondelete="SET NULL"),
+        nullable=True,
+    )
     source_tier: Mapped[str] = mapped_column(String(16), nullable=False)
     connector: Mapped[str] = mapped_column(String(64), nullable=False)
     canonical_url: Mapped[str] = mapped_column(Text, nullable=False)
@@ -62,6 +489,9 @@ class JobRow(Base):
     normalized_role_title: Mapped[str] = mapped_column(String(255), nullable=False)
     raw_description_sanitized: Mapped[str] = mapped_column(Text, nullable=False)
     description_embedding: Mapped[list[float] | None] = mapped_column(Vector(1536), nullable=True)
+    description_embedding_768: Mapped[list[float] | None] = mapped_column(
+        Vector(768), nullable=True
+    )
     dedup_flag: Mapped[str] = mapped_column(String(32), nullable=False, default="none")
     state: Mapped[str] = mapped_column(
         String(32), nullable=False, default=JobState.DISCOVERED.value
@@ -77,8 +507,21 @@ class JobRow(Base):
     )
     human_reject_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     channel: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    ats_platform: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    channel_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     recipient_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
     archetype: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    matched_profile_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("resume_profiles.profile_id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    matched_keywords: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    matched_profile_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     geo_evaluation: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     pdf_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     pdf_page_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -103,23 +546,100 @@ class JobRow(Base):
     )
 
     __table_args__ = (
-        CheckConstraint("source_tier IN ('tier_a', 'tier_b')", name="ck_jobs_source_tier"),
+        CheckConstraint(
+            "source_tier IN ('tier_a', 'tier_b', 'tier_c')", name="ck_jobs_source_tier"
+        ),
         CheckConstraint("dedup_flag IN ('none', 'borderline_match')", name="ck_jobs_dedup_flag"),
         CheckConstraint(f"state IN ({_ALL_JOB_STATES_SQL})", name="ck_jobs_state"),
         CheckConstraint(
-            "channel IS NULL OR channel IN ('playwright_ats', 'resend_email')",
+            "channel IS NULL OR channel IN ('playwright_ats', 'resend_email', 'manual_external')",
             name="ck_jobs_channel",
         ),
         Index("ix_jobs_queue_claim", "state", "lease_expires_at", "next_retry_at"),
+        Index(
+            "ix_jobs_tenant_queue_claim",
+            "user_id",
+            "state",
+            "lease_expires_at",
+            "next_retry_at",
+        ),
         Index("ix_jobs_canonical_url", "canonical_url"),
         Index("ix_jobs_ats_req_id", "ats_req_id"),
         Index("ix_jobs_content_hash", "content_hash"),
         Index("ix_jobs_archetype", "archetype"),
+        Index("ix_jobs_matched_profile_id", "matched_profile_id"),
         Index(
             "ix_jobs_dedup_composite",
             "employer_entity",
             "normalized_role_title",
             "discovered_at",
+        ),
+        Index(
+            "ix_jobs_description_embedding_hnsw",
+            "description_embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"description_embedding": "vector_cosine_ops"},
+        ),
+        Index(
+            "ix_jobs_description_embedding_768_hnsw",
+            "description_embedding_768",
+            postgresql_using="hnsw",
+            postgresql_ops={"description_embedding_768": "vector_cosine_ops"},
+        ),
+    )
+
+
+class ResumeProfileRow(Base):
+    """Multi-resume profile with keywords, validated MasterResume JSON, and dual embeddings."""
+
+    __tablename__ = "resume_profiles"
+
+    profile_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=False,
+        default=LEGACY_TENANT_UUID,
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    keywords: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    resume_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    is_confirmed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    embedding_1536: Mapped[list[float] | None] = mapped_column(Vector(1536), nullable=True)
+    embedding_768: Mapped[list[float] | None] = mapped_column(Vector(768), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+    __table_args__ = (
+        Index(
+            "ix_resume_profiles_active_confirmed",
+            "is_active",
+            "is_confirmed",
+            "archived_at",
+        ),
+        Index(
+            "ix_resume_profiles_embedding_1536_hnsw",
+            "embedding_1536",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding_1536": "vector_cosine_ops"},
+        ),
+        Index(
+            "ix_resume_profiles_embedding_768_hnsw",
+            "embedding_768",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding_768": "vector_cosine_ops"},
         ),
     )
 
@@ -130,6 +650,12 @@ class AppliedLedgerRow(Base):
     __tablename__ = "applied_ledger"
 
     ledger_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=False,
+        default=LEGACY_TENANT_UUID,
+    )
     job_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("jobs.job_id", ondelete="CASCADE"), nullable=False
     )
@@ -144,15 +670,31 @@ class AppliedLedgerRow(Base):
     )
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     description_embedding: Mapped[list[float] | None] = mapped_column(Vector(1536), nullable=True)
+    description_embedding_768: Mapped[list[float] | None] = mapped_column(
+        Vector(768), nullable=True
+    )
 
     __table_args__ = (
         CheckConstraint(
-            "channel IN ('playwright_ats', 'resend_email')", name="ck_applied_ledger_channel"
+            "channel IN ('playwright_ats', 'resend_email', 'manual_external')",
+            name="ck_applied_ledger_channel",
         ),
         Index("ix_applied_ledger_job_id", "job_id"),
         Index("ix_applied_ledger_ats_req_id", "ats_req_id"),
         Index("ix_applied_ledger_employer_applied", "employer_entity", "applied_at"),
         Index("ix_applied_ledger_email_key", "email_company_title_key"),
+        Index(
+            "ix_applied_ledger_description_embedding_hnsw",
+            "description_embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"description_embedding": "vector_cosine_ops"},
+        ),
+        Index(
+            "ix_applied_ledger_description_embedding_768_hnsw",
+            "description_embedding_768",
+            postgresql_using="hnsw",
+            postgresql_ops={"description_embedding_768": "vector_cosine_ops"},
+        ),
     )
 
 
@@ -162,6 +704,12 @@ class EmailOutboxRow(Base):
     __tablename__ = "email_outbox"
 
     outbox_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=False,
+        default=LEGACY_TENANT_UUID,
+    )
     job_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("jobs.job_id", ondelete="CASCADE"), nullable=False
     )
@@ -203,7 +751,13 @@ class BounceSuppressionRow(Base):
     suppression_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), primary_key=True, default=uuid4
     )
-    recipient_email: Mapped[str] = mapped_column(String(320), nullable=False, unique=True)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=False,
+        default=LEGACY_TENANT_UUID,
+    )
+    recipient_email: Mapped[str] = mapped_column(String(320), nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     bounce_type: Mapped[str] = mapped_column(String(64), nullable=False)
     source_job_id: Mapped[UUID | None] = mapped_column(
@@ -213,6 +767,77 @@ class BounceSuppressionRow(Base):
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
 
+    __table_args__ = (
+        UniqueConstraint("user_id", "recipient_email", name="uq_bounce_suppression_user_email"),
+    )
+
+
+class TelegramIngestCursorRow(Base):
+    """Crash-safe per-chat cursor & update offset for Telegram group ingestion."""
+
+    __tablename__ = "telegram_ingest_cursors"
+
+    chat_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=False,
+        default=LEGACY_TENANT_UUID,
+    )
+    last_message_id: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    update_offset: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+
+class TelegramSeenMessageRow(Base):
+    """Processed `(chat_id, message_id)` identities for out-of-order replay suppression."""
+
+    __tablename__ = "telegram_seen_messages"
+
+    chat_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=False,
+        default=LEGACY_TENANT_UUID,
+    )
+    seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+
+
+class TelegramPendingLeadRow(Base):
+    """Durable queue of parsed Telegram leads awaiting capped/retried ingestion."""
+
+    __tablename__ = "telegram_pending_leads"
+
+    lead_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=False,
+        default=LEGACY_TENANT_UUID,
+    )
+    job_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False, unique=True)
+    spec_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+
+    __table_args__ = (Index("ix_telegram_pending_leads_due", "next_retry_at", "created_at"),)
+
 
 class SpendLedgerRow(Base):
     """Unit-economics ledger enforced by the Budget Governor."""
@@ -220,6 +845,12 @@ class SpendLedgerRow(Base):
     __tablename__ = "spend_ledger"
 
     spend_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=False,
+        default=LEGACY_TENANT_UUID,
+    )
     job_id: Mapped[UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("jobs.job_id", ondelete="SET NULL"), nullable=True
     )
@@ -234,7 +865,7 @@ class SpendLedgerRow(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "service IN ('llm_cloud', 'llm_local', 'serper', 'resend', 'vps_fixed')",
+            "service IN ('llm_cloud', 'llm_local', 'serper', 'resend', 'vps_fixed', 'playwright_serverless')",
             name="ck_spend_ledger_service",
         ),
         CheckConstraint(
@@ -251,6 +882,12 @@ class TailoringAuditRow(Base):
     __tablename__ = "tailoring_audits"
 
     audit_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=False,
+        default=LEGACY_TENANT_UUID,
+    )
     job_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("jobs.job_id", ondelete="CASCADE"), nullable=False
     )
@@ -303,14 +940,20 @@ class SerperCacheRow(Base):
 
 
 class TelegramInterruptLogRow(Base):
-    """Durable daily interrupt log keyed by Africa/Lagos (UTC+1) date for <= 12/day cap."""
+    """Durable daily interrupt log keyed by candidate local date for <= 12/day cap."""
 
     __tablename__ = "telegram_interrupt_log"
 
     interrupt_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), primary_key=True, default=uuid4
     )
-    lagos_date: Mapped[date] = mapped_column(Date, nullable=False)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=False,
+        default=LEGACY_TENANT_UUID,
+    )
+    local_date: Mapped[date] = mapped_column(Date, nullable=False)
     job_id: Mapped[UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("jobs.job_id", ondelete="SET NULL"), nullable=True
     )
@@ -325,7 +968,7 @@ class TelegramInterruptLogRow(Base):
             "priority IN ('high', 'digest')",
             name="ck_telegram_interrupt_priority",
         ),
-        Index("ix_telegram_interrupt_log_lagos_date", "lagos_date"),
+        Index("ix_telegram_interrupt_log_local_date", "local_date"),
     )
 
 
@@ -358,12 +1001,24 @@ def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSessi
     return async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
 
 
+async def set_tenant_rls_context(session: AsyncSession, user_id: UUID) -> None:
+    """Bind `app.current_user_id` transaction-locally for PostgreSQL RLS enforcement.
+
+    Must be called inside an active transaction on a connection using a non-BYPASSRLS role
+    for request-scoped queries. Background workers keep their separate BYPASSRLS role.
+    """
+    await session.execute(
+        text("SELECT set_config('app.current_user_id', :uid, true)"),
+        {"uid": str(user_id)},
+    )
+
+
 async def check_postgres_health(session_factory: async_sessionmaker[AsyncSession]) -> bool:
     """Execute `SELECT 1` to verify PostgreSQL connectivity."""
     try:
         async with session_factory() as session:
             result = await session.execute(text("SELECT 1"))
-            return result.scalar_one() == 1
+            return bool(result.scalar_one() == 1)
     except Exception as exc:
         logger.warning("postgres_health_check_failed", error=str(exc))
         return False

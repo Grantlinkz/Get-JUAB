@@ -52,6 +52,127 @@ def _render_ats_html(platform: str, query: dict[str, list[str]]) -> tuple[int, s
         else ""
     )
 
+    if query.get("login") == ["1"]:
+        return (
+            200,
+            '<html><body data-login-wall="true">Please sign in to apply</body></html>',
+        )
+
+    if platform == "wellfound":
+        note_req = "required" if query.get("missing_note") == ["1"] else ""
+        return 200, (
+            f"<html><body>{captcha_snippet}{ssrf_snippet}"
+            '<form data-wellfound-form="true">'
+            '<input name="full_name" required />'
+            '<input name="email" type="email" required />'
+            '<input type="file" name="resume" />'
+            f'<textarea name="wellfound_intro_note" {note_req}></textarea>'
+            f"{extra_req}"
+            '<button type="submit" data-wellfound-submit="true" data-confirm-attr="data-wellfound-confirmation" data-confirm-id="WF-CONF-004">Submit</button>'
+            "</form>"
+            "</body></html>"
+        )
+    if platform == "indeed":
+        if query.get("external") == ["1"]:
+            return 200, (
+                '<html><body><a data-indeed-external-apply="true" href="https://boards.greenhouse.io/acme/jobs/1">Apply</a></body></html>'
+            )
+        step = query.get("step", ["1"])[0]
+        if step == "1":
+            return 200, (
+                f"<html><body>{captcha_snippet}{ssrf_snippet}"
+                '<form data-indeed-form="true">'
+                '<input name="full_name" required />'
+                '<input name="email" type="email" required />'
+                '<input type="file" name="resume" />'
+                '<button type="button" data-indeed-next="true" data-next-url="https://mock-ats.example.com/indeed/apply?step=2">Continue</button>'
+                "</form>"
+                "</body></html>"
+            )
+        return 200, (
+            f"<html><body>{captcha_snippet}{ssrf_snippet}"
+            '<form data-indeed-form="true">'
+            f"{extra_req}"
+            '<button type="submit" data-indeed-submit="true" data-confirm-attr="data-indeed-confirmation" data-confirm-id="INDEED-CONF-005">Submit</button>'
+            "</form>"
+            "</body></html>"
+        )
+    if platform == "trulyremotework":
+        if query.get("external") == ["1"]:
+            return 200, (
+                '<html><body><a data-trulyremotework-external-apply="true" '
+                'href="https://boards.greenhouse.io/acme/jobs/42">Apply Externally</a></body></html>'
+            )
+        if query.get("mailto") == ["1"]:
+            return 200, (
+                '<html><body><a href="mailto:hiring@acme.example.com">Email Resume</a></body></html>'
+            )
+        return 200, (
+            f"<html><body>{captcha_snippet}{ssrf_snippet}"
+            '<form data-trulyremotework-form="true">'
+            '<input name="full_name" required />'
+            '<input name="email" type="email" required />'
+            '<input type="file" name="resume" />'
+            f"{extra_req}"
+            '<button type="submit" data-trulyremotework-submit="true" data-confirm-attr="data-trulyremotework-confirmation" data-confirm-id="TRW-CONF-006">Submit</button>'
+            "</form>"
+            "</body></html>"
+        )
+    if platform == "trulyremote":
+        if query.get("external") == ["1"]:
+            return 200, (
+                '<html><body><a data-trulyremote-external-apply="true" '
+                'href="https://jobs.lever.co/acme/99">Apply Externally</a></body></html>'
+            )
+        if query.get("mailto") == ["1"]:
+            return 200, (
+                '<html><body><a href="mailto:jobs@beta.example.com">Email Resume</a></body></html>'
+            )
+        return 200, (
+            f"<html><body>{captcha_snippet}{ssrf_snippet}"
+            '<form data-trulyremote-form="true">'
+            '<input name="full_name" required />'
+            '<input name="email" type="email" required />'
+            '<input type="file" name="resume" />'
+            f"{extra_req}"
+            '<button type="submit" data-trulyremote-submit="true" data-confirm-attr="data-trulyremote-confirmation" data-confirm-id="TR-CONF-007">Submit</button>'
+            "</form>"
+            "</body></html>"
+        )
+    if platform == "myjobmag":
+        return 200, (
+            f"<html><body>{captcha_snippet}{ssrf_snippet}"
+            '<form data-myjobmag-form="true">'
+            '<input name="full_name" required />'
+            '<input name="email" type="email" required />'
+            '<input type="file" name="cv" />'
+            f"{extra_req}"
+            '<button type="submit" data-myjobmag-submit="true" data-confirm-attr="data-myjobmag-confirmation" data-confirm-id="MJM-CONF-008">Submit</button>'
+            "</form>"
+            "</body></html>"
+        )
+    if platform == "jobberman":
+        step = query.get("step", ["1"])[0]
+        if step == "1":
+            return 200, (
+                f"<html><body>{captcha_snippet}{ssrf_snippet}"
+                '<form data-jobberman-form="true">'
+                '<input name="full_name" required />'
+                '<input name="email" type="email" required />'
+                '<input type="file" name="cv" />'
+                '<button type="button" data-jobberman-next="true" '
+                'data-next-url="https://mock-ats.example.com/jobberman/apply?step=2">Continue</button>'
+                "</form>"
+                "</body></html>"
+            )
+        return 200, (
+            f"<html><body>{captcha_snippet}{ssrf_snippet}"
+            '<form data-jobberman-form="true">'
+            f"{extra_req}"
+            '<button type="submit" data-jobberman-submit="true" data-confirm-attr="data-jobberman-confirmation" data-confirm-id="JB-CONF-009">Submit</button>'
+            "</form>"
+            "</body></html>"
+        )
     if platform == "greenhouse":
         return 200, (
             f"<html><body>{captcha_snippet}{ssrf_snippet}"
@@ -61,9 +182,8 @@ def _render_ats_html(platform: str, query: dict[str, list[str]]) -> tuple[int, s
             '<input id="email" name="email" required />'
             '<input id="resume" type="file" name="resume" />'
             f"{extra_req}"
-            '<input id="submit_app" type="submit" value="Submit" />'
+            '<input id="submit_app" type="submit" value="Submit" data-confirm-id-attr="application_confirmation" data-confirm-id="GH-CONF-001" />'
             "</form>"
-            '<div id="application_confirmation" data-confirmation-id="GH-CONF-001">Confirmed</div>'
             "</body></html>"
         )
     if platform == "lever":
@@ -74,9 +194,8 @@ def _render_ats_html(platform: str, query: dict[str, list[str]]) -> tuple[int, s
             '<input name="email" required />'
             '<input type="file" name="resume" />'
             f"{extra_req}"
-            '<button type="submit" class="postings-btn">Submit</button>'
+            '<button type="submit" class="postings-btn" data-confirm-class="application-confirmation" data-confirm-id="LEVER-CONF-002">Submit</button>'
             "</form>"
-            '<div class="application-confirmation" data-confirmation-id="LEVER-CONF-002">Confirmed</div>'
             "</body></html>"
         )
     return 200, (
@@ -86,9 +205,8 @@ def _render_ats_html(platform: str, query: dict[str, list[str]]) -> tuple[int, s
         '<input name="_systemfield_email" required />'
         '<input type="file" name="resume" />'
         f"{extra_req}"
-        '<button type="submit">Submit</button>'
+        '<button type="submit" data-confirm-attr="data-ashby-confirmation" data-confirm-id="ASHBY-CONF-003">Submit</button>'
         "</form>"
-        '<div data-ashby-confirmation="true" data-confirmation-id="ASHBY-CONF-003">Confirmed</div>'
         "</body></html>"
     )
 
@@ -112,7 +230,17 @@ class MockAtsServer:
                     self.end_headers()
                     self.wfile.write(b"Job has expired")
                     return
-                if parsed.path in {"/greenhouse/apply", "/lever/apply", "/ashby/apply"}:
+                if parsed.path in {
+                    "/greenhouse/apply",
+                    "/lever/apply",
+                    "/ashby/apply",
+                    "/wellfound/apply",
+                    "/indeed/apply",
+                    "/trulyremotework/apply",
+                    "/trulyremote/apply",
+                    "/myjobmag/apply",
+                    "/jobberman/apply",
+                }:
                     platform = parsed.path.split("/")[1]
                     code, html = _render_ats_html(platform, query)
                     self.send_response(code)
@@ -237,8 +365,9 @@ def _matches_selector(el: _DomInput, selector: str) -> bool:
 class FakePlaywrightElement:
     """Fake Playwright ElementHandle backed by `_DomInput`."""
 
-    def __init__(self, node: _DomInput) -> None:
+    def __init__(self, node: _DomInput, page: FakePlaywrightPage | None = None) -> None:
         self._node = node
+        self._page = page
 
     async def fill(self, value: str) -> None:
         self._node.value = value
@@ -247,6 +376,26 @@ class FakePlaywrightElement:
         self._node.files = [files] if isinstance(files, str) else list(files)
 
     async def click(self) -> None:
+        if self._page is not None:
+            attrs = self._node.attrs
+            is_continue = (
+                attrs.get("data-indeed-next") == "true"
+                or attrs.get("data-testid") == "continue-button"
+                or "ia-continuebutton" in attrs.get("class", "").lower()
+                or "continue" in (self._node.inner_text or "").lower()
+            )
+            if is_continue:
+                self._page.continue_clicks += 1
+            elif (
+                attrs.get("type") == "submit"
+                or attrs.get("data-indeed-submit") == "true"
+                or attrs.get("data-wellfound-submit") == "true"
+            ):
+                self._page.final_submit_clicks += 1
+                self._page.reveal_confirmation(attrs)
+        next_url = self._node.attrs.get("data-next-url")
+        if next_url and self._page is not None:
+            await self._page.goto(next_url)
         return None
 
     async def get_attribute(self, name: str) -> str | None:
@@ -286,6 +435,24 @@ class FakePlaywrightPage:
         self.url = ""
         self._html = ""
         self._elements: list[_DomInput] = []
+        self.continue_clicks = 0
+        self.final_submit_clicks = 0
+
+    def reveal_confirmation(self, button_attrs: dict[str, str]) -> None:
+        """Append confirmation markup to the fake DOM only after final submit."""
+        conf_id = button_attrs.get("data-confirm-id")
+        if not conf_id:
+            return
+        conf_attrs: dict[str, str] = {"data-confirmation-id": conf_id}
+        if "data-confirm-attr" in button_attrs:
+            conf_attrs[button_attrs["data-confirm-attr"]] = "true"
+        if "data-confirm-id-attr" in button_attrs:
+            conf_attrs["id"] = button_attrs["data-confirm-id-attr"]
+        if "data-confirm-class" in button_attrs:
+            conf_attrs["class"] = button_attrs["data-confirm-class"]
+        self._elements.append(_DomInput(tag="div", attrs=conf_attrs, inner_text="Confirmed"))
+        attr_str = " ".join(f'{k}="{v}"' for k, v in conf_attrs.items())
+        self._html = self._html.replace("</body>", f"<div {attr_str}>Confirmed</div></body>")
 
     async def goto(self, url: str, **_kwargs: Any) -> _FakeHttpResponse:
         if self._context.route_handler is not None:
@@ -313,7 +480,7 @@ class FakePlaywrightPage:
     async def query_selector(self, selector: str) -> FakePlaywrightElement | None:
         for el in self._elements:
             if _matches_selector(el, selector):
-                return FakePlaywrightElement(el)
+                return FakePlaywrightElement(el, self)
         return None
 
     async def evaluate(self, script: str, _arg: Any = None) -> Any:
@@ -342,7 +509,7 @@ class FakePlaywrightPage:
                 )
         return None
 
-    async def screenshot(self, *, path: str) -> None:
+    async def screenshot(self, *, path: str, **_kwargs: Any) -> None:
         Path(path).write_bytes(b"PNG_FAKE_CONFIRMATION")
 
 

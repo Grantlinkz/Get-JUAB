@@ -137,17 +137,32 @@ class DualGatekeeper:
                 {"role": "system", "content": self._system_prompt},
                 {"role": "user", "content": json.dumps({"items": payload}, ensure_ascii=False)},
             ]
-            result = await self._llm_router.call_cloud(
-                session,
-                model=self._settings.NLI_JUDGE_MODEL,
-                messages=messages,
-                stage="nli_gatekeeper",
-                job_id=job_id,
-                trace_id=trace_id,
-                temperature=0.0,
-                max_tokens=1024,
-                route="nli_judge",
-            )
+            local_nli = self._settings.OLLAMA_NLI_MODEL.strip()
+            if self._settings.LLM_ROUTE_MODE == "local" and local_nli:
+                result = await self._llm_router.call_local_first(
+                    session,
+                    messages=messages,
+                    stage="nli_gatekeeper",
+                    job_id=job_id,
+                    trace_id=trace_id,
+                    temperature=0.0,
+                    max_tokens=1024,
+                    local_model=local_nli,
+                    fallback_model=self._settings.NLI_JUDGE_MODEL,
+                    timeout_seconds=self._settings.OLLAMA_TAILOR_TIMEOUT_SECONDS,
+                )
+            else:
+                result = await self._llm_router.call_cloud(
+                    session,
+                    model=self._settings.NLI_JUDGE_MODEL,
+                    messages=messages,
+                    stage="nli_gatekeeper",
+                    job_id=job_id,
+                    trace_id=trace_id,
+                    temperature=0.0,
+                    max_tokens=1024,
+                    route="nli_judge",
+                )
             try:
                 nli_verdicts = _parse_nli_response(result.content)
             except (json.JSONDecodeError, ValidationError, ValueError) as exc:

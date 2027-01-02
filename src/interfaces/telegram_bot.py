@@ -1,4 +1,4 @@
-"""PII-free, volume-capped (<= 12/day UTC+1) Telegram summary bot for Get JUAB."""
+"""PII-free, volume-capped (<= 12/day candidate-local) Telegram summary bot for Get JUAB."""
 
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ DIGEST_STATES: frozenset[JobState] = frozenset(
     {
         JobState.AWAITING_APPROVAL,
         JobState.GEO_REVIEW,
+        JobState.NO_CHANNEL,
     }
 )
 
@@ -48,12 +49,38 @@ class TelegramLeadSummary:
     role_title: str
     company_name: str
     state: JobState
+    matched_profile_id: UUID | None = None
+    matched_profile_name: str | None = None
+    matched_keywords: tuple[str, ...] = ()
+
+
+def get_candidate_tz(timezone_name: str = "Africa/Lagos") -> tzinfo:
+    """Resolve an IANA timezone name to a `tzinfo`, falling back safely if tzdata is absent."""
+    try:
+        return ZoneInfo(timezone_name)
+    except ZoneInfoNotFoundError:
+        if timezone_name == "Africa/Lagos":
+            return timezone(timedelta(hours=1), name="Africa/Lagos")
+        logger.warning(
+            "candidate_timezone_fallback_to_utc",
+            timezone=timezone_name,
+            stage="telegram_notify",
+        )
+        return UTC
+
+
+def current_local_date(
+    timezone_name: str = "Africa/Lagos",
+    now: datetime | None = None,
+) -> date:
+    """Return current calendar date in the configured candidate IANA timezone."""
+    reference = now or datetime.now(UTC)
+    return reference.astimezone(get_candidate_tz(timezone_name)).date()
 
 
 def current_lagos_date(now: datetime | None = None) -> date:
-    """Return current calendar date in `Africa/Lagos` (`UTC+1`)."""
-    reference = now or datetime.now(UTC)
-    return reference.astimezone(LAGOS_TZ).date()
+    """Return current calendar date in `Africa/Lagos` (deprecated; use `current_local_date`)."""
+    return current_local_date("Africa/Lagos", now=now)
 
 
 def _sanitize_label(text: str) -> str:
@@ -65,30 +92,49 @@ def format_high_priority_alert(lead: TelegramLeadSummary, web_base_url: str) -> 
     base = web_base_url.rstrip("/")
     role = _sanitize_label(lead.role_title)
     company = _sanitize_label(lead.company_name)
+    if lead.matched_profile_id is not None:
+        profile_line = f"\nProfile ID: {lead.matched_profile_id}"
+    elif lead.matched_profile_name:
+        profile_line = "\nProfile: matched"
+    else:
+        profile_line = ""
+    kw_line = (
+        f"\nKeywords: {', '.join(_sanitize_label(k) for k in lead.matched_keywords[:5])}"
+        if lead.matched_keywords
+        else ""
+    )
     return (
         f"[ACTION REQUIRED: {lead.state.value}]\n"
         f"Job ID: {lead.job_id}\n"
         f"Role: {role}\n"
-        f"Company: {company}\n"
+        f"Company: {company}{profile_line}{kw_line}\n"
         f"Review: {base}/leads/{lead.job_id}"
     )
 
 
 def format_digest_summary(leads: Sequence[TelegramLeadSummary], web_base_url: str) -> str:
-    """Format a PII-free batched digest summary for `AWAITING_APPROVAL` / `GEO_REVIEW`."""
+    """Format a PII-free batched digest summary for `AWAITING_APPROVAL` / `GEO_REVIEW` / `NO_CHANNEL`."""
     base = web_base_url.rstrip("/")
     lines = [f"[GET JUAB DIGEST] {len(leads)} lead(s) awaiting review:"]
     for lead in leads:
         role = _sanitize_label(lead.role_title)
         company = _sanitize_label(lead.company_name)
+        suffix = ""
+        if lead.matched_profile_id is not None:
+            suffix += f" [Profile ID: {lead.matched_profile_id}]"
+        elif lead.matched_profile_name:
+            suffix += " [Profile: matched]"
+        if lead.matched_keywords:
+            kws = ", ".join(_sanitize_label(k) for k in lead.matched_keywords[:4])
+            suffix += f" [KW: {kws}]"
         lines.append(
-            f"- [{lead.state.value}] {role} @ {company} ({lead.job_id}) -> {base}/leads/{lead.job_id}"
+            f"- [{lead.state.value}] {role} @ {company}{suffix} ({lead.job_id}) -> {base}/leads/{lead.job_id}"
         )
     return "\n".join(lines)
 
 
 class TelegramSummaryBot:
-    """Async Telegram Bot API client enforcing PII-free messages and <= 12/day UTC+1 cap."""
+    """Async Telegram Bot API client enforcing PII-free messages and <= 12/day local-date cap."""
 
     def __init__(
         self,
@@ -103,14 +149,15 @@ class TelegramSummaryBot:
         self,
         session: AsyncSession,
         *,
+        local_day: date | None = None,
         lagos_day: date | None = None,
     ) -> int:
-        """Return number of Telegram interrupts sent on `lagos_day` (`Africa/Lagos`)."""
-        day = lagos_day or current_lagos_date()
+        """Return number of Telegram interrupts sent on `local_day` in `CANDIDATE_TIMEZONE`."""
+        day = local_day or lagos_day or current_local_date(self._settings.CANDIDATE_TIMEZONE)
         stmt = (
             select(func.count())
             .select_from(TelegramInterruptLogRow)
-            .where(TelegramInterruptLogRow.lagos_date == day)
+            .where(TelegramInterruptLogRow.local_date == day)
         )
         return int((await session.execute(stmt)).scalar_one())
 
@@ -150,16 +197,17 @@ class TelegramSummaryBot:
         *,
         now: datetime | None = None,
     ) -> bool:
-        """Send an immediate high-priority alert if under the daily UTC+1 interrupt cap."""
+        """Send an immediate high-priority alert if under the daily candidate-local interrupt cap."""
         if lead.state not in HIGH_PRIORITY_STATES:
             raise ValueError(f"State {lead.state.value} is not a high-priority Telegram state")
 
-        day = current_lagos_date(now)
-        sent_today = await self.get_daily_interrupt_count(session, lagos_day=day)
+        day = current_local_date(self._settings.CANDIDATE_TIMEZONE, now)
+        sent_today = await self.get_daily_interrupt_count(session, local_day=day)
         if sent_today >= self._settings.HITL_MAX_DAILY_INTERRUPTS:
             logger.warning(
                 "telegram_daily_interrupt_cap_reached",
-                lagos_date=day.isoformat(),
+                local_date=day.isoformat(),
+                candidate_timezone=self._settings.CANDIDATE_TIMEZONE,
                 sent_today=sent_today,
                 cap=self._settings.HITL_MAX_DAILY_INTERRUPTS,
                 job_id=str(lead.job_id),
@@ -175,7 +223,7 @@ class TelegramSummaryBot:
         session.add(
             TelegramInterruptLogRow(
                 interrupt_id=uuid4(),
-                lagos_date=day,
+                local_date=day,
                 job_id=lead.job_id,
                 priority="high",
                 message_kind=lead.state.value,
@@ -196,12 +244,13 @@ class TelegramSummaryBot:
         if not leads:
             return False
 
-        day = current_lagos_date(now)
-        sent_today = await self.get_daily_interrupt_count(session, lagos_day=day)
+        day = current_local_date(self._settings.CANDIDATE_TIMEZONE, now)
+        sent_today = await self.get_daily_interrupt_count(session, local_day=day)
         if sent_today >= self._settings.HITL_MAX_DAILY_INTERRUPTS:
             logger.warning(
                 "telegram_daily_interrupt_cap_reached",
-                lagos_date=day.isoformat(),
+                local_date=day.isoformat(),
+                candidate_timezone=self._settings.CANDIDATE_TIMEZONE,
                 sent_today=sent_today,
                 cap=self._settings.HITL_MAX_DAILY_INTERRUPTS,
                 stage="telegram_notify",
@@ -216,7 +265,7 @@ class TelegramSummaryBot:
         session.add(
             TelegramInterruptLogRow(
                 interrupt_id=uuid4(),
-                lagos_date=day,
+                local_date=day,
                 job_id=leads[0].job_id,
                 priority="digest",
                 message_kind="HITL_DIGEST",

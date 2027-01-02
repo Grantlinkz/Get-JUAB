@@ -44,7 +44,7 @@ def test_adr002_cross_family_model_validation() -> None:
 
 @pytest.mark.asyncio
 async def test_budget_governor_soft_hard_and_per_app_caps() -> None:
-    settings = Settings(_env_file=None)
+    settings = Settings(AUTH_MODE="single_tenant", _env_file=None)
     gov = BudgetGovernor(settings)
 
     # Daily variable >= 1.10 triggers tier_b_throttled, < 1.60 allows cloud calls
@@ -60,11 +60,24 @@ async def test_budget_governor_soft_hard_and_per_app_caps() -> None:
         await gov.check_cloud_call_allowed(session_daily_hard)
     assert exc_daily.value.scope == "daily_hard"
 
-    # Monthly total >= 49.00 raises BudgetExceededError(scope="monthly_hard")
+    # Monthly total >= 49.00 in single_tenant mode raises BudgetExceededError(scope="monthly_hard")
     session_monthly_hard = _mock_session_with_scalars([0.50, 49.00])
     with pytest.raises(BudgetExceededError) as exc_monthly:
         await gov.check_cloud_call_allowed(session_monthly_hard)
     assert exc_monthly.value.scope == "monthly_hard"
+
+    # Clerk mode uses PLATFORM_MONTHLY_BUDGET_CAP_USD (default $50.00)
+    clerk_gov = BudgetGovernor(
+        Settings(AUTH_MODE="clerk", PLATFORM_MONTHLY_BUDGET_CAP_USD=50.0, _env_file=None)
+    )
+    clerk_below_cap = _mock_session_with_scalars([0.50, 49.00])
+    clerk_status = await clerk_gov.check_cloud_call_allowed(clerk_below_cap)
+    assert clerk_status.monthly_hard_exceeded is False
+
+    clerk_at_cap = _mock_session_with_scalars([0.50, 50.00])
+    with pytest.raises(BudgetExceededError) as exc_clerk_monthly:
+        await clerk_gov.check_cloud_call_allowed(clerk_at_cap)
+    assert exc_clerk_monthly.value.scope == "monthly_hard"
 
     # Per-app tailoring cap >= 0.10 raises BudgetExceededError(scope="per_app")
     session_app = _mock_session_with_scalars([0.10])
@@ -74,21 +87,23 @@ async def test_budget_governor_soft_hard_and_per_app_caps() -> None:
 
 
 @pytest.mark.asyncio
-async def test_litellm_router_ollama_timeout_failover_to_cloud_mini() -> None:
-    settings = Settings(OLLAMA_TIMEOUT_SECONDS=0.05, _env_file=None)
-    gov = BudgetGovernor(settings)
-    router = LiteLLMRouter(settings=settings, budget_governor=gov)
-
-    # First execute() calls are inside check_cloud_call_allowed (daily=0.1, monthly=10.0)
-    session = _mock_session_with_scalars([0.1, 10.0])
+async def test_litellm_router_cloud_direct_and_local_strict_no_fallback() -> None:
+    """`cloud` mode skips Ollama (`cloud_direct`); `local` mode raises without cloud fallback."""
+    cloud_settings = Settings(LLM_ROUTE_MODE="cloud", _env_file=None)
+    cloud_router = LiteLLMRouter(
+        settings=cloud_settings, budget_governor=BudgetGovernor(cloud_settings)
+    )
+    session_cloud = _mock_session_with_scalars([0.1, 10.0])
 
     cloud_resp = SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))],
         usage=SimpleNamespace(prompt_tokens=100, completion_tokens=50),
     )
+    called_models: list[str] = []
 
     async def fake_acompletion(**kwargs: object) -> object:
         model = str(kwargs.get("model", ""))
+        called_models.append(model)
         if model.startswith("ollama/"):
             await asyncio.sleep(0.2)
         return cloud_resp
@@ -97,14 +112,39 @@ async def test_litellm_router_ollama_timeout_failover_to_cloud_mini() -> None:
         patch("src.core.llm_router.litellm.acompletion", side_effect=fake_acompletion),
         patch("src.core.llm_router.litellm.completion_cost", return_value=0.0005),
     ):
-        res = await router.call_local_first(
-            session,
+        res = await cloud_router.call_local_first(
+            session_cloud,
             messages=[{"role": "user", "content": "triage"}],
             stage="triage",
             trace_id="trace-1",
         )
 
-    assert res.used_fallback is True
-    assert res.model == settings.CLOUD_MINI_MODEL
-    assert res.route == "cloud_mini_fallback"
+    assert res.used_fallback is False
+    assert res.model == cloud_settings.CLOUD_MINI_MODEL
+    assert res.route == "cloud_direct"
     assert res.cost_usd == 0.0005
+    assert called_models == [cloud_settings.CLOUD_MINI_MODEL]
+
+    local_settings = Settings(
+        LLM_ROUTE_MODE="local",
+        OLLAMA_TIMEOUT_SECONDS=0.05,
+        _env_file=None,
+    )
+    local_router = LiteLLMRouter(
+        settings=local_settings, budget_governor=BudgetGovernor(local_settings)
+    )
+    session_local = _mock_session_with_scalars([0.1, 10.0])
+    called_models.clear()
+
+    with (
+        patch("src.core.llm_router.litellm.acompletion", side_effect=fake_acompletion),
+        pytest.raises((asyncio.TimeoutError, TimeoutError)),
+    ):
+        await local_router.call_local_first(
+            session_local,
+            messages=[{"role": "user", "content": "triage"}],
+            stage="triage",
+            trace_id="trace-2",
+        )
+
+    assert called_models == [f"ollama/{local_settings.OLLAMA_MODEL}"]

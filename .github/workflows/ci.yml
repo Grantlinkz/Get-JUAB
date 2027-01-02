@@ -148,7 +148,14 @@ jobs:
         if: hashFiles('pyproject.toml') != ''
         run: |
           pip install -e .
-          pip-audit
+          # CVE-2026-137940 affects pillow<13.1.0 (transitive via weasyprint); 13.1.0 is not yet on PyPI
+          # and get-juab does not invoke ImageMath on untrusted TIFFs. Remove once pillow>=13.1.0 ships.
+          pip-audit --ignore-vuln CVE-2026-137940
+
+      - name: Web UI Dependency Vulnerability Audit (npm audit)
+        if: hashFiles('web/package-lock.json') != ''
+        working-directory: web
+        run: npm audit --omit=dev --audit-level=high
 
   openapi-and-doc-api-sync:
     name: OpenAPI 3.1 & Doc API Contract Sync
@@ -268,3 +275,48 @@ jobs:
       - name: Build isolated playwright_runner image
         if: hashFiles('playwright_runner/Dockerfile') != ''
         run: docker build -t juab-playwright:ci ./playwright_runner
+
+      - name: Scan playwright_runner image with Trivy
+        if: hashFiles('playwright_runner/Dockerfile') != ''
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: juab-playwright:ci
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+  container-image-scan:
+    name: Container Image Scan (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: juab-core
+            context: .
+            dockerfile: Dockerfile.core
+            image: juab-core:ci
+            build_args: ""
+          - name: juab-web
+            context: ./web
+            dockerfile: web/Dockerfile
+            image: juab-web:ci
+            build_args: "--build-arg NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_Y2xlcmsuZXhhbXBsZS5jb20k"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build ${{ matrix.name }} image
+        if: hashFiles(matrix.dockerfile) != ''
+        run: docker build ${{ matrix.build_args }} -f "${{ matrix.dockerfile }}" -t "${{ matrix.image }}" "${{ matrix.context }}"
+
+      - name: Scan ${{ matrix.name }} image with Trivy
+        if: hashFiles(matrix.dockerfile) != ''
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ matrix.image }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"

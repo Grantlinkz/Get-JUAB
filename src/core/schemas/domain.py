@@ -44,7 +44,7 @@ class JobSpec(StrictModel):
     """Normalized job lead record tracked through the 21-state machine."""
 
     job_id: UUID
-    source_tier: Literal["tier_a", "tier_b"]
+    source_tier: Literal["tier_a", "tier_b", "tier_c"]
     connector: str = Field(min_length=1)
     canonical_url: AnyHttpUrl
     ats_req_id: str | None = None
@@ -52,6 +52,11 @@ class JobSpec(StrictModel):
     employer_entity: str = Field(min_length=1)
     role_title: str = Field(min_length=1)
     raw_description_sanitized: str = Field(min_length=1)
+    recipient_email: str | None = None
+    ats_platform: str | None = None
+    channel_checked_at: AwareDatetime | None = None
+    matched_profile_id: UUID | None = None
+    matched_keywords: list[str] = Field(default_factory=list)
     state: JobState = JobState.DISCOVERED
     missing_question: str | None = None
     discovered_at: AwareDatetime
@@ -59,7 +64,7 @@ class JobSpec(StrictModel):
 
 
 class GeoEvaluation(StrictModel):
-    """Calibrated geographical and UTC+1 timezone eligibility verdict."""
+    """Calibrated geographical and candidate-timezone eligibility verdict."""
 
     eligible: bool
     authorization_verdict: Literal["ELIGIBLE", "INELIGIBLE", "AMBIGUOUS"]
@@ -113,7 +118,7 @@ class AppliedLedgerEntry(StrictModel):
     canonical_url: AnyHttpUrl
     role_title: str = Field(min_length=1)
     email_company_title_key: str | None = None
-    channel: Literal["playwright_ats", "resend_email"]
+    channel: Literal["playwright_ats", "resend_email", "manual_external"]
     applied_at: AwareDatetime
     expires_at: AwareDatetime | None = None
     description_embedding: list[float] | None = None
@@ -149,7 +154,9 @@ class SpendLedgerEntry(StrictModel):
 
     spend_id: UUID
     job_id: UUID | None = None
-    service: Literal["llm_cloud", "llm_local", "serper", "resend", "vps_fixed"]
+    service: Literal[
+        "llm_cloud", "llm_local", "serper", "resend", "vps_fixed", "playwright_serverless"
+    ]
     stage: str = Field(min_length=1)
     model_or_provider: str = Field(min_length=1)
     cost_usd: float = Field(ge=0.0, allow_inf_nan=False)
@@ -168,3 +175,5 @@ class ObservabilitySummary(StrictModel):
     fallback_to_master_rate: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
     median_dwell_seconds: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     connector_health: dict[str, dict[str, Annotated[float, Field(allow_inf_nan=False)] | int]]
+    candidate_country: str = "NG"
+    candidate_timezone: str = "Africa/Lagos"

@@ -84,6 +84,8 @@ paths:
       summary: List job leads
       description: Paginated list of leads filterable by state, channel, and archetype.
       operationId: listLeads
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - name: state
           in: query
@@ -144,6 +146,8 @@ paths:
     get:
       summary: Get per-bullet tailoring diff and audits
       operationId: getLeadDiff
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
       responses:
@@ -172,6 +176,70 @@ paths:
                     type: ["integer", "null"]
                   ats_parse_accuracy:
                     type: ["number", "null"]
+                  matched_profile_name:
+                    type: ["string", "null"]
+                  matched_keywords:
+                    type: array
+                    items:
+                      type: string
+                  matched_profile_snapshot:
+                    oneOf:
+                      - $ref: "#/components/schemas/MasterResume"
+                      - type: "null"
+                  manual_apply_kit:
+                    oneOf:
+                      - type: object
+                        additionalProperties: false
+                        required: [apply_url, profile_fields, sensitive_fields, custom_answers]
+                        properties:
+                          apply_url:
+                            type: string
+                          profile_fields:
+                            type: object
+                            additionalProperties:
+                              type: string
+                          sensitive_fields:
+                            type: object
+                            additionalProperties:
+                              type: string
+                          custom_answers:
+                            type: object
+                            additionalProperties:
+                              type: string
+                          notes:
+                            type: ["string", "null"]
+                      - type: "null"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /v1/leads/{job_id}/pdf:
+    get:
+      summary: Stream rendered tailored PDF artifact
+      operationId: getLeadPdf
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/JobIdParam"
+        - name: download
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: Rendered PDF binary stream
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+        "403":
+          description: Invalid PDF artifact path
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "404":
           $ref: "#/components/responses/NotFoundError"
 
@@ -180,6 +248,8 @@ paths:
       summary: Approve lead for submission
       description: Human approval transitioning AWAITING_APPROVAL -> VERIFIED (playwright_ats) or SENDING (resend_email).
       operationId: approveLead
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
       requestBody:
@@ -225,6 +295,8 @@ paths:
         Human rejection transitioning lead to GEO_REJECTED (if geo-stage) or EXPIRED /
         human-rejected terminal metadata (never FAILED).
       operationId: rejectLead
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
       requestBody:
@@ -253,6 +325,8 @@ paths:
     post:
       summary: Adjudicate GEO_REVIEW lead
       operationId: adjudicateGeoReview
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
       requestBody:
@@ -283,6 +357,8 @@ paths:
     post:
       summary: Supply manual channel for NO_CHANNEL lead
       operationId: supplyLeadChannel
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
       requestBody:
@@ -329,10 +405,13 @@ paths:
         Records a missing screening answer for a PAUSED_QUESTION lead. Always
         stores the answer in PostgreSQL (`jobs.screening_answers_override`)
         atomically with the state transition; when persist_to_facts is true
-        (default false), also updates CandidateFacts.custom_screening_answers
-        (seed/candidate_facts.json) after the database transaction commits.
-        If `jobs.missing_question` is set, `question_key` must match it.
+        (default false), also upserts the caller's tenant-scoped
+        `candidate_facts.low_stakes_facts.custom_screening_answers` row in the
+        same transaction. If `jobs.missing_question` is set, `question_key`
+        must match it.
       operationId: supplyScreeningAnswer
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
       requestBody:
@@ -371,8 +450,10 @@ paths:
 
   /v1/leads/{job_id}/reconcile:
     post:
-      summary: Reconcile SUBMIT_UNKNOWN, CAPTCHA_PAUSED, or restore-recovered SUBMITTING lead
+      summary: Reconcile SUBMIT_UNKNOWN, CAPTCHA_PAUSED, NO_CHANNEL, or restore-recovered SUBMITTING lead
       operationId: reconcileLead
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
       requestBody:
@@ -400,6 +481,93 @@ paths:
                 $ref: "#/components/schemas/JobSpec"
         "404":
           $ref: "#/components/responses/NotFoundError"
+
+  /v1/leads/resolve-no-channel:
+    post:
+      summary: Trigger an on-demand ChannelResolver sweep over NO_CHANNEL leads
+      operationId: resolveNoChannelLeads
+      security:
+        - ClerkBearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                job_id:
+                  type: ["string", "null"]
+                  format: uuid
+                batch_size:
+                  type: integer
+                  minimum: 1
+                  maximum: 50
+                  default: 10
+      responses:
+        "200":
+          description: ChannelResolver sweep summary
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [checked, resolved_ats, resolved_email, still_no_channel]
+                properties:
+                  checked:
+                    type: integer
+                    minimum: 0
+                  resolved_ats:
+                    type: integer
+                    minimum: 0
+                  resolved_email:
+                    type: integer
+                    minimum: 0
+                  still_no_channel:
+                    type: integer
+                    minimum: 0
+
+  /v1/ingest/telegram:
+    post:
+      summary: Ingest a Telegram Bot API Update payload into tier_c discovery
+      description: >-
+        Persists seen message identities and queues transiently failed freshness
+        checks in telegram_pending_leads before committing update cursors.
+      operationId: ingestTelegramUpdate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+              properties:
+                update_id:
+                  type: ["integer", "null"]
+                message:
+                  type: ["object", "null"]
+                channel_post:
+                  type: ["object", "null"]
+      responses:
+        "200":
+          description: Telegram update processed
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [parsed, accepted]
+                properties:
+                  parsed:
+                    type: integer
+                  accepted:
+                    type: integer
+        "403":
+          description: Telegram ingestion is disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /v1/webhooks/resend:
     post:
@@ -437,10 +605,199 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /v1/resumes:
+    get:
+      summary: List non-archived resume profiles
+      operationId: listResumes
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: List of active/unarchived resume profiles (max 5)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResumesListResponse"
+    post:
+      summary: Upload and parse a new resume profile
+      operationId: createResume
+      security:
+        - ClerkBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, name]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 120
+                keywords:
+                  type: string
+                auto_generate_keywords:
+                  type: boolean
+                  default: true
+      responses:
+        "201":
+          description: Created resume profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResumeProfileDetail"
+        "422":
+          description: Validation error or max-5 profile cap exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Daily resume parse/keyword limit reached
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/resumes/{profile_id}:
+    get:
+      summary: Get resume profile details
+      operationId: getResumeDetail
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/ProfileIdParam"
+      responses:
+        "200":
+          description: Resume profile details and warnings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResumeProfileDetail"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+    put:
+      summary: Replace resume profile file in-place
+      operationId: replaceResume
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/ProfileIdParam"
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                name:
+                  type: string
+                keywords:
+                  type: string
+                auto_generate_keywords:
+                  type: boolean
+                  default: true
+      responses:
+        "200":
+          description: Replaced resume profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResumeProfileDetail"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "422":
+          description: Upload validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      summary: Update resume profile metadata, keywords, confirmation, or bullets
+      operationId: updateResume
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/ProfileIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResumeProfileUpdate"
+      responses:
+        "200":
+          description: Updated resume profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResumeProfileDetail"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+    delete:
+      summary: Archive or delete a resume profile
+      operationId: deleteResume
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/ProfileIdParam"
+      responses:
+        "200":
+          description: Profile archived (if referenced) or deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteResumeResponse"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /v1/resumes/{profile_id}/keywords:
+    post:
+      summary: Regenerate or update entailed keywords for a resume profile
+      operationId: regenerateResumeKeywords
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/ProfileIdParam"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                keywords:
+                  type: ["array", "null"]
+                  items:
+                    type: string
+                auto_generate:
+                  type: boolean
+                  default: true
+      responses:
+        "200":
+          description: Updated profile summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResumeProfileSummary"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
   /v1/observability/summary:
     get:
       summary: Pipeline funnel, unit economics, NLI/geo quality, and connector health
       operationId: getObservabilitySummary
+      security:
+        - ClerkBearerAuth: []
       responses:
         "200":
           description: Observability summary
@@ -449,10 +806,214 @@ paths:
               schema:
                 $ref: "#/components/schemas/ObservabilitySummary"
 
+  /v1/me:
+    get:
+      summary: Get authenticated tenant profile
+      operationId: getMe
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Tenant profile and active quotas
+    patch:
+      summary: Update tenant preferences and models
+      operationId: updateMe
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Updated tenant profile
+
+  /v1/me/onboarding:
+    post:
+      summary: Complete country, timezone, and working-hours onboarding
+      operationId: completeOnboarding
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Onboarding completed
+
+  /v1/me/facts:
+    get:
+      summary: Get tenant-scoped candidate_facts
+      operationId: getMyFacts
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Tenant screening facts
+    put:
+      summary: Update tenant-scoped candidate_facts (sensitive fields encrypted)
+      operationId: putMyFacts
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Updated screening facts
+
+  /v1/me/archetypes:
+    get:
+      summary: List tenant target role archetypes
+      operationId: getMyArchetypes
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Archetype list
+    put:
+      summary: Replace tenant target role archetypes
+      operationId: putMyArchetypes
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Updated archetype list
+
+  /v1/api-keys:
+    get:
+      summary: List masked write-only BYOK LLM key metadata
+      operationId: listApiKeys
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Masked BYOK key metadata list
+
+  /v1/api-keys/{provider}:
+    put:
+      summary: Encrypt and store a BYOK LLM API key (openai, anthropic, gemini only)
+      operationId: upsertApiKey
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [openai, anthropic, gemini]
+      responses:
+        "200":
+          description: Masked key metadata (write-only)
+    delete:
+      summary: Delete a BYOK LLM API key
+      operationId: deleteApiKey
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [openai, anthropic, gemini]
+      responses:
+        "204":
+          description: Key deleted
+
+  /v1/api-keys/{provider}/verify:
+    post:
+      summary: Rate-limited fixed-endpoint BYOK key verification
+      operationId: verifyApiKey
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [openai, anthropic, gemini]
+      responses:
+        "200":
+          description: Updated validation status metadata
+
+  /v1/billing/plans:
+    get:
+      summary: Resolve eligible PPP tier, currency, gateway, and quotas
+      operationId: listBillingPlans
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Available plan options
+
+  /v1/billing/checkout:
+    post:
+      summary: Create server-resolved checkout session (Idempotency-Key required)
+      operationId: createCheckout
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Checkout session descriptor
+
+  /v1/billing/subscription:
+    get:
+      summary: Get active subscription and remaining quotas
+      operationId: getMySubscription
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        "200":
+          description: Subscription status
+
+  /v1/webhooks/clerk:
+    post:
+      summary: Svix HMAC-SHA256 verified Clerk webhook
+      operationId: handleClerkWebhook
+      responses:
+        "200":
+          description: Event processed or duplicate ignored
+
+  /v1/webhooks/paddle:
+    post:
+      summary: Paddle MoR webhook
+      operationId: handlePaddleWebhook
+      responses:
+        "200":
+          description: Event processed or duplicate ignored
+
+  /v1/webhooks/paystack:
+    post:
+      summary: Paystack HMAC-SHA512 webhook
+      operationId: handlePaystackWebhook
+      responses:
+        "200":
+          description: Event processed or duplicate ignored
+
+  /v1/webhooks/flutterwave:
+    post:
+      summary: Flutterwave verif-hash webhook
+      operationId: handleFlutterwaveWebhook
+      responses:
+        "200":
+          description: Event processed or duplicate ignored
+
 components:
+  securitySchemes:
+    ClerkBearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Clerk RS256 session JWT verified against CLERK_JWKS_URL
   parameters:
     JobIdParam:
       name: job_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ProfileIdParam:
+      name: profile_id
       in: path
       required: true
       schema:
@@ -520,7 +1081,7 @@ components:
           format: uuid
         source_tier:
           type: string
-          enum: [tier_a, tier_b]
+          enum: [tier_a, tier_b, tier_c]
         connector:
           type: string
           minLength: 1
@@ -542,6 +1103,20 @@ components:
         raw_description_sanitized:
           type: string
           minLength: 1
+        recipient_email:
+          type: ["string", "null"]
+        ats_platform:
+          type: ["string", "null"]
+        channel_checked_at:
+          type: ["string", "null"]
+          format: date-time
+        matched_profile_id:
+          type: ["string", "null"]
+          format: uuid
+        matched_keywords:
+          type: array
+          items:
+            type: string
         state:
           $ref: "#/components/schemas/JobState"
         missing_question:
@@ -552,6 +1127,313 @@ components:
         trace_id:
           type: string
           minLength: 1
+
+    BulletMetric:
+      type: object
+      additionalProperties: false
+      required: [raw, value, unit]
+      properties:
+        raw:
+          type: string
+          minLength: 1
+        value:
+          type: number
+        unit:
+          type: string
+          minLength: 1
+
+    MasterBullet:
+      type: object
+      additionalProperties: false
+      required: [bullet_id, text]
+      properties:
+        bullet_id:
+          type: string
+          minLength: 1
+        text:
+          type: string
+          minLength: 1
+        metrics:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulletMetric"
+        skills:
+          type: array
+          items:
+            type: string
+
+    MasterRole:
+      type: object
+      additionalProperties: false
+      required: [role_id, company, title, location, start_date, is_recent, bullets]
+      properties:
+        role_id:
+          type: string
+          minLength: 1
+        company:
+          type: string
+          minLength: 1
+        title:
+          type: string
+          minLength: 1
+        location:
+          type: string
+          minLength: 1
+        start_date:
+          type: string
+          pattern: "^\\d{4}-\\d{2}$"
+        end_date:
+          type: ["string", "null"]
+          pattern: "^\\d{4}-\\d{2}$"
+        is_recent:
+          type: boolean
+        bullets:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/MasterBullet"
+
+    CandidateProfile:
+      type: object
+      additionalProperties: false
+      required:
+        - full_name
+        - headline
+        - location
+        - timezone
+        - utc_offset_hours
+        - email
+        - phone
+        - github_url
+        - linkedin_url
+        - summary
+      properties:
+        full_name:
+          type: string
+          minLength: 1
+        headline:
+          type: string
+          minLength: 1
+        location:
+          type: string
+          minLength: 1
+        timezone:
+          type: string
+          minLength: 1
+        utc_offset_hours:
+          type: integer
+          minimum: -12
+          maximum: 14
+        email:
+          type: string
+          minLength: 3
+        phone:
+          type: string
+          minLength: 5
+        github_url:
+          type: string
+          minLength: 1
+        linkedin_url:
+          type: string
+          minLength: 1
+        summary:
+          type: string
+          minLength: 1
+
+    EducationEntry:
+      type: object
+      additionalProperties: false
+      required: [institution, degree, graduation_year, location]
+      properties:
+        institution:
+          type: string
+          minLength: 1
+        degree:
+          type: string
+          minLength: 1
+        graduation_year:
+          type: integer
+          minimum: 1970
+          maximum: 2035
+        location:
+          type: string
+          minLength: 1
+
+    MasterResume:
+      type: object
+      additionalProperties: false
+      required: [schema_version, profile, roles, skills, education]
+      properties:
+        schema_version:
+          type: string
+          minLength: 1
+        profile:
+          $ref: "#/components/schemas/CandidateProfile"
+        roles:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/MasterRole"
+        skills:
+          type: array
+          minItems: 1
+          items:
+            type: string
+        education:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/EducationEntry"
+
+    ResumeProfileSpec:
+      type: object
+      additionalProperties: false
+      required:
+        - profile_id
+        - name
+        - version
+        - keywords
+        - resume_json
+        - is_active
+        - is_confirmed
+        - created_at
+        - updated_at
+      properties:
+        profile_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        version:
+          type: integer
+          minimum: 1
+        keywords:
+          type: array
+          items:
+            type: string
+        resume_json:
+          $ref: "#/components/schemas/MasterResume"
+        is_active:
+          type: boolean
+        is_confirmed:
+          type: boolean
+        archived_at:
+          type: ["string", "null"]
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    ResumeProfileSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - profile_id
+        - name
+        - version
+        - keywords
+        - is_active
+        - is_confirmed
+        - bullet_count
+        - role_count
+        - created_at
+        - updated_at
+      properties:
+        profile_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        version:
+          type: integer
+        keywords:
+          type: array
+          items:
+            type: string
+        is_active:
+          type: boolean
+        is_confirmed:
+          type: boolean
+        bullet_count:
+          type: integer
+        role_count:
+          type: integer
+        has_embedding_1536:
+          type: boolean
+        has_embedding_768:
+          type: boolean
+        warnings:
+          type: array
+          items:
+            type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    ResumeProfileUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: ["string", "null"]
+        keywords:
+          type: ["array", "null"]
+          items:
+            type: string
+        is_active:
+          type: ["boolean", "null"]
+        is_confirmed:
+          type: ["boolean", "null"]
+        resume_json:
+          oneOf:
+            - $ref: "#/components/schemas/MasterResume"
+            - type: "null"
+
+    ResumesListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, max_profiles]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ResumeProfileSummary"
+        total:
+          type: integer
+        max_profiles:
+          type: integer
+
+    ResumeProfileDetail:
+      type: object
+      additionalProperties: false
+      required: [profile, warnings]
+      properties:
+        profile:
+          $ref: "#/components/schemas/ResumeProfileSpec"
+        warnings:
+          type: array
+          items:
+            type: string
+
+    DeleteResumeResponse:
+      type: object
+      additionalProperties: false
+      required: [profile_id, action]
+      properties:
+        profile_id:
+          type: string
+          format: uuid
+        action:
+          type: string
+          enum: [archived, deleted]
 
     GeoEvaluation:
       type: object
@@ -671,7 +1553,7 @@ components:
           type: ["string", "null"]
         channel:
           type: string
-          enum: [playwright_ats, resend_email]
+          enum: [playwright_ats, resend_email, manual_external]
         applied_at:
           type: string
           format: date-time
@@ -750,7 +1632,7 @@ components:
           format: uuid
         service:
           type: string
-          enum: [llm_cloud, llm_local, serper, resend, vps_fixed]
+          enum: [llm_cloud, llm_local, serper, resend, vps_fixed, playwright_serverless]
         stage:
           type: string
           minLength: 1
@@ -808,6 +1690,12 @@ components:
             type: object
             additionalProperties:
               type: number
+        candidate_country:
+          type: string
+          default: "NG"
+        candidate_timezone:
+          type: string
+          default: "Africa/Lagos"
 
     HealthResponse:
       type: object
@@ -821,6 +1709,12 @@ components:
           type: string
         version:
           type: string
+        candidate_country:
+          type: string
+          default: "NG"
+        candidate_timezone:
+          type: string
+          default: "Africa/Lagos"
         timestamp:
           type: string
           format: date-time
@@ -898,6 +1792,13 @@ components:
           type: string
           enum: [domcontentloaded, networkidle]
           default: networkidle
+        ats_platform:
+          type: ["string", "null"]
+          enum: [greenhouse, lever, ashby, workable, wellfound, indeed, trulyremotework, trulyremote, myjobmag, jobberman, generic_form, null]
+          default: null
+        storage_state_b64:
+          type: ["string", "null"]
+          description: Optional inline base64 Playwright storage_state JSON (max 1 MB decoded) for authenticated boards in serverless mode; redacted from logs and deleted immediately after run.
 
     PlaywrightRenderResponse:
       type: object
@@ -918,19 +1819,36 @@ components:
     PlaywrightSubmitRequest:
       type: object
       additionalProperties: false
-      required: [job_id, ats_platform, target_url, pdf_path]
+      required: [job_id, ats_platform, target_url]
+      description: >-
+        In serverless mode, JUAB_HANDOFF_BASE_URL is required at startup on both services,
+        spend is atomically reserved in spend_ledger under advisory lock 748201 (persisting
+        elapsed cost_usd on needs_reconciliation), and daily/burst cap deferrals transition
+        to RETRY without incrementing retry_count.
       properties:
         job_id:
           type: string
           format: uuid
         ats_platform:
           type: string
-          enum: [greenhouse, lever, ashby]
+          enum: [greenhouse, lever, ashby, workable, wellfound, indeed, trulyremotework, trulyremote, myjobmag, jobberman, generic_form]
         target_url:
           type: string
           format: uri
         pdf_path:
-          type: string
+          type: ["string", "null"]
+        pdf_bytes_b64:
+          type: ["string", "null"]
+          description: Stateless base64-encoded PDF payload for serverless mode (max 10 MB decoded).
+        pdf_sha256:
+          type: ["string", "null"]
+          description: Optional SHA-256 hex digest verified in constant time for pdf_bytes_b64.
+        storage_state_b64:
+          type: ["string", "null"]
+          description: Optional inline base64 Playwright storage_state JSON (max 1 MB decoded) for authenticated boards in serverless mode; redacted from logs and deleted immediately after run.
+        return_screenshot_inline:
+          type: boolean
+          default: false
         screening_answers:
           type: object
           additionalProperties:
@@ -951,12 +1869,17 @@ components:
       properties:
         status:
           type: string
-          enum: [SUBMITTED, READY_TO_SUBMIT, PAUSED_QUESTION, CAPTCHA_PAUSED, BOT_BLOCKED, FAILED]
+          enum: [SUBMITTED, SUBMIT_UNKNOWN, READY_TO_SUBMIT, PAUSED_QUESTION, CAPTCHA_PAUSED, BOT_BLOCKED, NO_CHANNEL, FAILED]
         missing_question:
           type: ["string", "null"]
         handoff_url:
           type: ["string", "null"]
         confirmation_screenshot_path:
           type: ["string", "null"]
+        confirmation_screenshot_b64:
+          type: ["string", "null"]
+          description: Bounded base64-encoded confirmation/CAPTCHA PNG returned inline in serverless mode (max 5 MB).
         confirmation_id:
+          type: ["string", "null"]
+        redirect_url:
           type: ["string", "null"]

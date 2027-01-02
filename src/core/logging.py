@@ -20,6 +20,10 @@ _SENSITIVE_KEY_FRAGMENTS: tuple[str, ...] = (
     "dsn",
     "database_url",
     "master_resume",
+    "resume_json",
+    "matched_profile_snapshot",
+    "parsed_resume",
+    "raw_resume",
     "candidate_facts",
     "salary",
     "phone",
@@ -28,12 +32,25 @@ _SENSITIVE_KEY_FRAGMENTS: tuple[str, ...] = (
     "visa",
     "private_key",
     "cookie",
+    "key_ciphertext",
+    "key_nonce",
+    "plaintext_key",
+    "byok",
+    "master_key",
+    "svix_signature",
+    "sensitive_facts_ciphertext",
+    "sensitive_facts_nonce",
+    "verif_hash",
+    "clerk_webhook_secret",
+    "paddle_webhook_secret",
+    "paystack_secret",
+    "flutterwave_secret",
 )
 
 _DSN_RE = re.compile(r"(postgres(?:ql)?(?:\+\w+)?://)([^:@/\s]+):([^@/\s]+)@", re.IGNORECASE)
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
 _KEY_PREFIX_RE = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_\-]{8,}|re_[A-Za-z0-9_\-]{8,}|ghp_[A-Za-z0-9]{8,}|xoxb-[A-Za-z0-9\-]{8,}|AIza[A-Za-z0-9_\-]{8,})\b"
+    r"\b(?:sk-proj-[A-Za-z0-9_\-]{8,}|sk-ant-[A-Za-z0-9_\-]{8,}|sk-[A-Za-z0-9_\-]{8,}|re_[A-Za-z0-9_\-]{8,}|ghp_[A-Za-z0-9]{8,}|xoxb-[A-Za-z0-9\-]{8,}|AIza[A-Za-z0-9_\-]{8,}|whsec_[A-Za-z0-9+/=_\-]{8,}|FLWSECK-[A-Za-z0-9_\-]{8,}|pdl_[A-Za-z0-9_\-]{8,})\b"
 )
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 _PHONE_RE = re.compile(r"\+\d{1,3}[\s\-]?\d{2,4}[\s\-]?\d{3,4}[\s\-]?\d{3,4}\b")
@@ -41,6 +58,7 @@ _QUERY_SECRET_RE = re.compile(
     r"([?&](?:api_key|token|password|secret|authorization|auth|email|phone)=)([^&\s]+)",
     re.IGNORECASE,
 )
+_TELEGRAM_BOT_TOKEN_RE = re.compile(r"(?:\bbot)?(?<!\d)\d{6,}:[A-Za-z0-9_-]{20,}\b")
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -61,6 +79,7 @@ def redact_value(value: Any) -> Any:
         sanitized = _EMAIL_RE.sub(REDACTED, sanitized)
         sanitized = _PHONE_RE.sub(REDACTED, sanitized)
         sanitized = _QUERY_SECRET_RE.sub(r"\1" + REDACTED, sanitized)
+        sanitized = _TELEGRAM_BOT_TOKEN_RE.sub(REDACTED, sanitized)
         return sanitized
     if isinstance(value, dict):
         return {

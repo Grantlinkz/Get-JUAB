@@ -44,6 +44,12 @@ CONNECTOR_YIELD_TOTAL = Counter(
     labelnames=("connector", "status"),
 )
 
+CHANNEL_RESOLVER_OUTCOMES_TOTAL = Counter(
+    "juab_channel_resolver_outcomes_total",
+    "Pre-NO_CHANNEL ChannelResolver resolution outcomes.",
+    labelnames=("outcome",),
+)
+
 
 def refresh_jobs_state_metrics(counts: Mapping[str, int]) -> None:
     """Update `juab_jobs_state_total{state}` across all 21 states."""
