@@ -29,17 +29,28 @@ function isAllowedProxyPath(pathname: string): boolean {
   );
 }
 
-function resolveUpstreamUrl(pathSegments: string[], search: string): URL {
+function resolveUpstreamUrl(pathSegments: string[], search: string): URL | null {
   const base = (process.env.INTERNAL_API_BASE_URL || DEFAULT_INTERNAL_API).replace(/\/+$/, "");
-  const decodedSegments = pathSegments.map((seg) => {
+  const baseUrl = new URL(`${base}/`);
+  const decodedSegments: string[] = [];
+  for (const seg of pathSegments) {
+    let decoded: string;
     try {
-      return decodeURIComponent(seg);
+      decoded = decodeURIComponent(seg);
     } catch {
-      return seg;
+      return null;
     }
-  });
+    if (decoded.includes("/") || decoded.includes("\\")) {
+      return null;
+    }
+    decodedSegments.push(decoded);
+  }
   const joined = decodedSegments.join("/");
-  return new URL(`/${joined}${search}`, `${base}/`);
+  const upstreamUrl = new URL(`/${joined}${search}`, baseUrl);
+  if (upstreamUrl.origin !== baseUrl.origin) {
+    return null;
+  }
+  return upstreamUrl;
 }
 
 async function proxyRequest(
@@ -48,6 +59,12 @@ async function proxyRequest(
 ): Promise<NextResponse> {
   const { path } = await context.params;
   const upstreamUrl = resolveUpstreamUrl(path, request.nextUrl.search);
+  if (upstreamUrl === null) {
+    return NextResponse.json(
+      { error_code: "http_400", message: "Invalid proxy path" },
+      { status: 400 },
+    );
+  }
   const canonicalPath = canonicalizePathname(upstreamUrl.pathname);
   if (!isAllowedProxyPath(canonicalPath)) {
     return NextResponse.json(

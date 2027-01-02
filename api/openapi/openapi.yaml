@@ -796,6 +796,8 @@ paths:
     get:
       summary: Pipeline funnel, unit economics, NLI/geo quality, and connector health
       operationId: getObservabilitySummary
+      security:
+        - ClerkBearerAuth: []
       responses:
         "200":
           description: Observability summary
