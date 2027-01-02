@@ -140,7 +140,7 @@ async def run_monthly_fx_drift_check(
             drift_pct=round(alert.drift_pct, 4),
             stage="fx_drift",
         )
-        tg_key = f"telegram:{alert.currency}:{alert.plan}:{alert.ppp_tier}"
+        tg_key = f"telegram:{row.price_id}:{alert.currency}:{alert.plan}:{alert.ppp_tier}"
         if send_telegram is not None and tg_key not in sent_tracker:
             try:
                 await send_telegram(message)
@@ -156,7 +156,7 @@ async def run_monthly_fx_drift_check(
                 delivery_errors.append(
                     f"telegram:{alert.currency}:{alert.plan}:{type(exc).__name__}"
                 )
-        email_key = f"email:{alert.currency}:{alert.plan}:{alert.ppp_tier}"
+        email_key = f"email:{row.price_id}:{alert.currency}:{alert.plan}:{alert.ppp_tier}"
         if (
             send_email is not None
             and settings.OPERATOR_ALERT_EMAIL.strip()

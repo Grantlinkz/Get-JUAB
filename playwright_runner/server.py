@@ -733,88 +733,94 @@ def create_playwright_app(
 
             sem: asyncio.Semaphore = app.state.browser_semaphore
             async with sem:
-                factory = app.state.browser_context_factory
-                if factory is not None:
-                    context = await factory()
-                else:
-                    pw, browser, context = await _default_browser_context(
-                        app, storage_state_path=storage_state_path
+                try:
+                    factory = app.state.browser_context_factory
+                    if factory is not None:
+                        context = await factory()
+                    else:
+                        pw, browser, context = await _default_browser_context(
+                            app, storage_state_path=storage_state_path
+                        )
+
+                    await attach_ssrf_route_interceptor(
+                        context, dns_resolver=app.state.dns_resolver
                     )
-
-                await attach_ssrf_route_interceptor(context, dns_resolver=app.state.dns_resolver)
-                page = await context.new_page()
-                response = await page.goto(
-                    target, timeout=payload.timeout_ms, wait_until=payload.wait_until
-                )
-                final_url = str(getattr(page, "url", target) or target)
-                final_allowed, final_reason = await async_validate_target_url(
-                    final_url, dns_resolver=app.state.dns_resolver
-                )
-                if not final_allowed:
-                    _log_event(logging.WARNING, "render_redirect_ssrf_blocked", reason=final_reason)
-                    return RenderResponse(status="SSRF_BLOCKED")
-
-                http_status = int(response.status) if response is not None else 200
-                raw_html = await page.content()
-                sanitized_html = sanitize_rendered_html(raw_html)
-                final_parsed = _URL_ADAPTER.validate_python(final_url)
-
-                if payload.ats_platform in _AUTH_PLATFORMS and detect_login_wall(
-                    final_url, sanitized_html
-                ):
-                    _log_event(
-                        logging.WARNING,
-                        "auth_session_expired",
-                        ats_platform=payload.ats_platform,
-                        stage="rpc_render",
+                    page = await context.new_page()
+                    response = await page.goto(
+                        target, timeout=payload.timeout_ms, wait_until=payload.wait_until
                     )
+                    final_url = str(getattr(page, "url", target) or target)
+                    final_allowed, final_reason = await async_validate_target_url(
+                        final_url, dns_resolver=app.state.dns_resolver
+                    )
+                    if not final_allowed:
+                        _log_event(
+                            logging.WARNING, "render_redirect_ssrf_blocked", reason=final_reason
+                        )
+                        return RenderResponse(status="SSRF_BLOCKED")
+
+                    http_status = int(response.status) if response is not None else 200
+                    raw_html = await page.content()
+                    sanitized_html = sanitize_rendered_html(raw_html)
+                    final_parsed = _URL_ADAPTER.validate_python(final_url)
+
+                    if payload.ats_platform in _AUTH_PLATFORMS and detect_login_wall(
+                        final_url, sanitized_html
+                    ):
+                        _log_event(
+                            logging.WARNING,
+                            "auth_session_expired",
+                            ats_platform=payload.ats_platform,
+                            stage="rpc_render",
+                        )
+                        return RenderResponse(
+                            status="BOT_BLOCKED",
+                            final_url=final_parsed,
+                            http_status=http_status,
+                            html_sanitized=sanitized_html,
+                        )
+
+                    if http_status in {404, 410}:
+                        return RenderResponse(
+                            status="EXPIRED_OR_404",
+                            final_url=final_parsed,
+                            http_status=http_status,
+                            html_sanitized=sanitized_html,
+                        )
+                    if detect_bot_block(sanitized_html, http_status=http_status):
+                        return RenderResponse(
+                            status="BOT_BLOCKED",
+                            final_url=final_parsed,
+                            http_status=http_status,
+                            html_sanitized=sanitized_html,
+                        )
+                    if http_status >= 400:
+                        return RenderResponse(
+                            status="FAILED",
+                            final_url=final_parsed,
+                            http_status=http_status,
+                            html_sanitized=sanitized_html,
+                        )
+                    if any(m in sanitized_html.lower() for m in _EXPIRED_MARKERS):
+                        return RenderResponse(
+                            status="EXPIRED_OR_404",
+                            final_url=final_parsed,
+                            http_status=http_status,
+                            html_sanitized=sanitized_html,
+                        )
+
                     return RenderResponse(
-                        status="BOT_BLOCKED",
+                        status="OK",
                         final_url=final_parsed,
                         http_status=http_status,
                         html_sanitized=sanitized_html,
                     )
-
-                if http_status in {404, 410}:
-                    return RenderResponse(
-                        status="EXPIRED_OR_404",
-                        final_url=final_parsed,
-                        http_status=http_status,
-                        html_sanitized=sanitized_html,
-                    )
-                if detect_bot_block(sanitized_html, http_status=http_status):
-                    return RenderResponse(
-                        status="BOT_BLOCKED",
-                        final_url=final_parsed,
-                        http_status=http_status,
-                        html_sanitized=sanitized_html,
-                    )
-                if http_status >= 400:
-                    return RenderResponse(
-                        status="FAILED",
-                        final_url=final_parsed,
-                        http_status=http_status,
-                        html_sanitized=sanitized_html,
-                    )
-                if any(m in sanitized_html.lower() for m in _EXPIRED_MARKERS):
-                    return RenderResponse(
-                        status="EXPIRED_OR_404",
-                        final_url=final_parsed,
-                        http_status=http_status,
-                        html_sanitized=sanitized_html,
-                    )
-
-                return RenderResponse(
-                    status="OK",
-                    final_url=final_parsed,
-                    http_status=http_status,
-                    html_sanitized=sanitized_html,
-                )
+                finally:
+                    await _close_browser_resources(context, browser, pw, stage="rpc_render")
         except Exception as exc:
             _log_event(logging.WARNING, "render_failed", error=type(exc).__name__)
             return RenderResponse(status="FAILED")
         finally:
-            await _close_browser_resources(context, browser, pw, stage="rpc_render")
             if session_tmp_dir is not None:
                 session_tmp_dir.cleanup()
 
@@ -1006,79 +1012,84 @@ def create_playwright_app(
 
             sem: asyncio.Semaphore = app.state.browser_semaphore
             async with sem:
-                factory = app.state.browser_context_factory
-                if factory is not None:
-                    context = await factory()
-                else:
-                    pw, browser, context = await _default_browser_context(
-                        app, storage_state_path=storage_state_path
+                try:
+                    factory = app.state.browser_context_factory
+                    if factory is not None:
+                        context = await factory()
+                    else:
+                        pw, browser, context = await _default_browser_context(
+                            app, storage_state_path=storage_state_path
+                        )
+
+                    await attach_ssrf_route_interceptor(
+                        context, dns_resolver=app.state.dns_resolver
+                    )
+                    page = await context.new_page()
+                    response = await page.goto(target, timeout=20000, wait_until="domcontentloaded")
+                    final_url = str(getattr(page, "url", target) or target)
+                    final_allowed, _ = await async_validate_target_url(
+                        final_url, dns_resolver=app.state.dns_resolver
+                    )
+                    if not final_allowed:
+                        return SubmitResponse(status="FAILED")
+
+                    http_status = int(response.status) if response is not None else 200
+                    screenshot_resolved.parent.mkdir(parents=True, exist_ok=True)
+
+                    runners = {
+                        "greenhouse": run_greenhouse_playbook,
+                        "lever": run_lever_playbook,
+                        "ashby": run_ashby_playbook,
+                        "workable": run_workable_playbook,
+                        "wellfound": run_wellfound_playbook,
+                        "indeed": run_indeed_playbook,
+                        "trulyremotework": run_trulyremotework_playbook,
+                        "trulyremote": run_trulyremote_playbook,
+                        "myjobmag": run_myjobmag_playbook,
+                        "jobberman": run_jobberman_playbook,
+                        "generic_form": run_generic_form_playbook,
+                    }
+                    runner = runners[payload.ats_platform]
+                    result: PlaybookResult = await runner(
+                        page,
+                        pdf_path=str(pdf_resolved),
+                        screening_answers=payload.screening_answers,
+                        auto_submit=payload.auto_submit,
+                        screenshot_path=str(screenshot_resolved),
+                        http_status=http_status,
                     )
 
-                await attach_ssrf_route_interceptor(context, dns_resolver=app.state.dns_resolver)
-                page = await context.new_page()
-                response = await page.goto(target, timeout=20000, wait_until="domcontentloaded")
-                final_url = str(getattr(page, "url", target) or target)
-                final_allowed, _ = await async_validate_target_url(
-                    final_url, dns_resolver=app.state.dns_resolver
-                )
-                if not final_allowed:
-                    return SubmitResponse(status="FAILED")
-
-                http_status = int(response.status) if response is not None else 200
-                screenshot_resolved.parent.mkdir(parents=True, exist_ok=True)
-
-                runners = {
-                    "greenhouse": run_greenhouse_playbook,
-                    "lever": run_lever_playbook,
-                    "ashby": run_ashby_playbook,
-                    "workable": run_workable_playbook,
-                    "wellfound": run_wellfound_playbook,
-                    "indeed": run_indeed_playbook,
-                    "trulyremotework": run_trulyremotework_playbook,
-                    "trulyremote": run_trulyremote_playbook,
-                    "myjobmag": run_myjobmag_playbook,
-                    "jobberman": run_jobberman_playbook,
-                    "generic_form": run_generic_form_playbook,
-                }
-                runner = runners[payload.ats_platform]
-                result: PlaybookResult = await runner(
-                    page,
-                    pdf_path=str(pdf_resolved),
-                    screening_answers=payload.screening_answers,
-                    auto_submit=payload.auto_submit,
-                    screenshot_path=str(screenshot_resolved),
-                    http_status=http_status,
-                )
-
-                handoff_url = (
-                    _build_handoff_url(payload.job_id)
-                    if result.status in {"READY_TO_SUBMIT", "CAPTCHA_PAUSED"}
-                    else None
-                )
-                screenshot_b64: str | None = None
-                screenshot_path_out: str | None = result.confirmation_screenshot_path
-                if want_inline_screenshot:
-                    screenshot_b64 = _encode_inline_screenshot(screenshot_resolved)
-                    if inline_mode:
-                        screenshot_path_out = None
-                _log_event(
-                    logging.INFO,
-                    "submit_playbook_completed",
-                    ats_platform=payload.ats_platform,
-                    status=result.status,
-                    auto_submit=payload.auto_submit,
-                    inline_pdf=inline_mode,
-                    **corr,
-                )
-                return SubmitResponse(
-                    status=result.status,
-                    missing_question=result.missing_question,
-                    handoff_url=handoff_url,
-                    confirmation_screenshot_path=screenshot_path_out,
-                    confirmation_screenshot_b64=screenshot_b64,
-                    confirmation_id=result.confirmation_id,
-                    redirect_url=result.redirect_url,
-                )
+                    handoff_url = (
+                        _build_handoff_url(payload.job_id)
+                        if result.status in {"READY_TO_SUBMIT", "CAPTCHA_PAUSED"}
+                        else None
+                    )
+                    screenshot_b64: str | None = None
+                    screenshot_path_out: str | None = result.confirmation_screenshot_path
+                    if want_inline_screenshot:
+                        screenshot_b64 = _encode_inline_screenshot(screenshot_resolved)
+                        if inline_mode:
+                            screenshot_path_out = None
+                    _log_event(
+                        logging.INFO,
+                        "submit_playbook_completed",
+                        ats_platform=payload.ats_platform,
+                        status=result.status,
+                        auto_submit=payload.auto_submit,
+                        inline_pdf=inline_mode,
+                        **corr,
+                    )
+                    return SubmitResponse(
+                        status=result.status,
+                        missing_question=result.missing_question,
+                        handoff_url=handoff_url,
+                        confirmation_screenshot_path=screenshot_path_out,
+                        confirmation_screenshot_b64=screenshot_b64,
+                        confirmation_id=result.confirmation_id,
+                        redirect_url=result.redirect_url,
+                    )
+                finally:
+                    await _close_browser_resources(context, browser, pw, stage="rpc_submit")
         except Exception as exc:
             _log_event(
                 logging.WARNING,
@@ -1088,7 +1099,6 @@ def create_playwright_app(
             )
             return SubmitResponse(status="FAILED")
         finally:
-            await _close_browser_resources(context, browser, pw, stage="rpc_submit")
             if session_tmp_dir is not None:
                 session_tmp_dir.cleanup()
             if tmp_dir is not None:

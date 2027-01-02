@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -16,7 +17,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.core.auth import AuthenticatedTenant, get_current_tenant
-from src.core.db import JobRow, ResumeProfileRow, TailoringAuditRow
+from src.core.db import CandidateFactsRow, JobRow, ResumeProfileRow, TailoringAuditRow
 from src.core.logging import get_logger
 from src.core.metrics import HUMAN_REVIEW_DWELL_SECONDS
 from src.core.schemas.domain import (
@@ -178,17 +179,48 @@ def _get_session_factory(request: Request) -> async_sessionmaker[AsyncSession]:
     return sf
 
 
-def _persist_custom_screening_answer(facts_path: Path, question_key: str, answer: str) -> None:
-    if not facts_path.is_file():
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Candidate facts fixture not found",
+async def _load_tenant_custom_screening_answers(
+    session: AsyncSession,
+    user_id: UUID,
+) -> dict[str, str]:
+    row = (
+        await session.execute(select(CandidateFactsRow).where(CandidateFactsRow.user_id == user_id))
+    ).scalar_one_or_none()
+    if row is None or not isinstance(row.low_stakes_facts, dict):
+        return {}
+    raw = row.low_stakes_facts.get("custom_screening_answers")
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items()}
+
+
+async def _upsert_tenant_custom_screening_answer(
+    session: AsyncSession,
+    user_id: UUID,
+    question_key: str,
+    answer: str,
+) -> None:
+    row = (
+        await session.execute(
+            select(CandidateFactsRow).where(CandidateFactsRow.user_id == user_id).with_for_update()
         )
-    facts = CandidateFacts.model_validate_json(facts_path.read_text(encoding="utf-8"))
-    facts.custom_screening_answers[question_key] = answer
-    tmp_path = facts_path.with_suffix(".json.tmp")
-    tmp_path.write_text(facts.model_dump_json(indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp_path, facts_path)
+    ).scalar_one_or_none()
+    now = datetime.now(UTC)
+    if row is None:
+        row = CandidateFactsRow(
+            user_id=user_id,
+            low_stakes_facts={"custom_screening_answers": {question_key: answer}},
+            updated_at=now,
+        )
+        session.add(row)
+        return
+    low_stakes = dict(row.low_stakes_facts) if isinstance(row.low_stakes_facts, dict) else {}
+    existing_custom = low_stakes.get("custom_screening_answers")
+    custom = dict(existing_custom) if isinstance(existing_custom, dict) else {}
+    custom[question_key] = answer
+    low_stakes["custom_screening_answers"] = custom
+    row.low_stakes_facts = low_stakes
+    row.updated_at = now
 
 
 async def _resolve_resume_for_job(
@@ -333,6 +365,8 @@ def _build_manual_apply_kit(
     request: Request,
     job: JobRow,
     matched_snapshot: MasterResume | None,
+    *,
+    tenant_custom_answers: Mapping[str, str] | None = None,
 ) -> ManualApplyKit | None:
     """Build personalized copy-paste details for `NO_CHANNEL`, `CAPTCHA_PAUSED`, and `PAUSED_QUESTION`."""
     if job.state not in {
@@ -390,10 +424,12 @@ def _build_manual_apply_kit(
                     else "no"
                 ),
             }
-            for k, v in facts.custom_screening_answers.items():
-                custom_answers[str(k)] = str(v)
         except Exception:
             pass
+
+    if tenant_custom_answers:
+        for k, v in tenant_custom_answers.items():
+            custom_answers[str(k)] = str(v)
 
     if isinstance(job.screening_answers_override, dict):
         for k, v in job.screening_answers_override.items():
@@ -484,7 +520,13 @@ async def get_lead_diff(
             if job.matched_profile_snapshot is not None
             else None
         )
-        manual_kit = _build_manual_apply_kit(request, job, matched_snapshot)
+        tenant_custom_answers = await _load_tenant_custom_screening_answers(session, tenant.user_id)
+        manual_kit = _build_manual_apply_kit(
+            request,
+            job,
+            matched_snapshot,
+            tenant_custom_answers=tenant_custom_answers,
+        )
 
         return LeadDiffResponse(
             job=_job_row_to_spec(job),
@@ -823,6 +865,9 @@ async def supply_screening_answer(
             and existing_override.get(submitted_key) == body.answer
         )
         if is_facts_retry:
+            await _upsert_tenant_custom_screening_answer(
+                session, tenant.user_id, submitted_key, body.answer
+            )
             spec = _job_row_to_spec(job)
         else:
             if job.state != JobState.PAUSED_QUESTION.value:
@@ -841,6 +886,10 @@ async def supply_screening_answer(
             job.screening_answers_override = existing_override
             job.missing_question = None
             job.approved_at = None
+            if body.persist_to_facts:
+                await _upsert_tenant_custom_screening_answer(
+                    session, tenant.user_id, submitted_key, body.answer
+                )
             updated = await transition_job_state(
                 session,
                 job_id,
@@ -849,12 +898,6 @@ async def supply_screening_answer(
                 clear_lease=True,
             )
             spec = _job_row_to_spec(updated)
-
-    if body.persist_to_facts:
-        facts_path: Path = getattr(
-            request.app.state, "candidate_facts_path", _DEFAULT_CANDIDATE_FACTS_PATH
-        )
-        _persist_custom_screening_answer(facts_path, submitted_key, body.answer)
 
     return spec
 

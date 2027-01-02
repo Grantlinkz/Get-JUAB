@@ -14,19 +14,32 @@ const ALLOWED_TENANT_PREFIXES = [
   "v1/observability/summary",
 ];
 
-function isAllowedProxyPath(joined: string): boolean {
-  if (PUBLIC_API_PATHS.has(joined)) {
+function canonicalizePathname(pathname: string): string {
+  const trimmed = pathname.replace(/^\/+/, "");
+  return trimmed;
+}
+
+function isAllowedProxyPath(pathname: string): boolean {
+  const normalized = canonicalizePathname(pathname);
+  if (PUBLIC_API_PATHS.has(normalized)) {
     return true;
   }
   return ALLOWED_TENANT_PREFIXES.some(
-    (prefix) => joined === prefix || joined.startsWith(`${prefix}/`),
+    (prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`),
   );
 }
 
-function resolveUpstreamUrl(pathSegments: string[], search: string): string {
+function resolveUpstreamUrl(pathSegments: string[], search: string): URL {
   const base = (process.env.INTERNAL_API_BASE_URL || DEFAULT_INTERNAL_API).replace(/\/+$/, "");
-  const joined = pathSegments.join("/");
-  return `${base}/${joined}${search}`;
+  const decodedSegments = pathSegments.map((seg) => {
+    try {
+      return decodeURIComponent(seg);
+    } catch {
+      return seg;
+    }
+  });
+  const joined = decodedSegments.join("/");
+  return new URL(`/${joined}${search}`, `${base}/`);
 }
 
 async function proxyRequest(
@@ -34,14 +47,15 @@ async function proxyRequest(
   context: { params: Promise<{ path: string[] }> },
 ): Promise<NextResponse> {
   const { path } = await context.params;
-  const joined = path.join("/");
-  if (!isAllowedProxyPath(joined)) {
+  const upstreamUrl = resolveUpstreamUrl(path, request.nextUrl.search);
+  const canonicalPath = canonicalizePathname(upstreamUrl.pathname);
+  if (!isAllowedProxyPath(canonicalPath)) {
     return NextResponse.json(
       { error_code: "http_404", message: "Route not exposed via public proxy" },
       { status: 404 },
     );
   }
-  const isPublic = PUBLIC_API_PATHS.has(joined);
+  const isPublic = PUBLIC_API_PATHS.has(canonicalPath);
   const authMode = process.env.NEXT_PUBLIC_AUTH_MODE || "clerk";
 
   const headers = new Headers();
@@ -56,8 +70,6 @@ async function proxyRequest(
     }
     headers.set("authorization", `Bearer ${token}`);
   }
-
-  const upstreamUrl = resolveUpstreamUrl(path, request.nextUrl.search);
 
   const contentType = request.headers.get("content-type");
   if (contentType) {

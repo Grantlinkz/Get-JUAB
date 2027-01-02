@@ -835,6 +835,14 @@ class AtsRpcClient:
                             platform=ats_platform,
                             keyring=keyring,
                         )
+                    if effective_storage_state_b64 is not None and not (
+                        self._base_url.lower().startswith("https://")
+                        and bool(self._rpc_secret.strip())
+                    ):
+                        raise ValueError(
+                            "Inline storage_state_b64 requires HTTPS PLAYWRIGHT_RPC_URL "
+                            "and configured PLAYWRIGHT_RPC_SECRET"
+                        )
                     lease_expires = now + timedelta(seconds=max(60, int(self._timeout) + 30))
                     job.lease_owner = attempt_lease_owner
                     job.lease_expires_at = lease_expires

@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from src.core.budget import BudgetExceededError, BudgetGovernor
 from src.core.config import Settings, get_settings
 from src.core.db import (
+    LEGACY_TENANT_UUID,
     JobRow,
     ResumeProfileRow,
     TelegramPendingLeadRow,
@@ -195,6 +196,7 @@ async def ingest_single_job_spec(
     session: AsyncSession,
     spec: JobSpec,
     *,
+    user_id: UUID | None = None,
     deduplicator: ThreeLayerDeduplicator | None = None,
     embedder: Embedder | None = None,
     settings: Settings | None = None,
@@ -279,6 +281,7 @@ async def ingest_single_job_spec(
     channel = infer_submission_channel(canonical, spec.recipient_email)
     row = JobRow(
         job_id=job_id,
+        user_id=user_id if user_id is not None else LEGACY_TENANT_UUID,
         source_tier=spec.source_tier,
         connector=spec.connector,
         canonical_url=canonical,
@@ -391,6 +394,7 @@ async def ingest_job_specs(
     session: AsyncSession,
     specs: Sequence[JobSpec],
     *,
+    user_id: UUID | None = None,
     deduplicator: ThreeLayerDeduplicator | None = None,
     embedder: Embedder | None = None,
     settings: Settings | None = None,
@@ -409,6 +413,7 @@ async def ingest_job_specs(
         outcome = await ingest_single_job_spec(
             session,
             spec,
+            user_id=user_id,
             deduplicator=dedup,
             embedder=embedder,
             settings=cfg,
@@ -427,6 +432,7 @@ async def ingest_job_specs(
 async def run_discovery_once(
     session_factory: async_sessionmaker[AsyncSession],
     *,
+    user_id: UUID | None = None,
     settings: Settings | None = None,
     feeds_path: Path | None = None,
 ) -> int:
@@ -516,6 +522,7 @@ async def run_discovery_once(
         inserted = await ingest_job_specs(
             session,
             specs,
+            user_id=user_id,
             deduplicator=dedup,
             embedder=discovery_embedder,
             check_freshness=True,
@@ -652,6 +659,13 @@ class PipelineRunner:
                 wait_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await wait_task
+            if (
+                not acquired
+                and wait_task.done()
+                and not wait_task.cancelled()
+                and wait_task.exception() is None
+            ):
+                acquired = True
             if acquired:
                 self._playwright_semaphore.release()
 
