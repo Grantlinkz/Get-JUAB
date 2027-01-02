@@ -27,7 +27,7 @@ export default function LeadHandoffPage() {
   }, [load]);
 
   return (
-    <main className="mx-auto max-w-3xl space-y-6 p-6 text-slate-100">
+    <div className="mx-auto max-w-3xl space-y-6 px-4 py-8 text-foreground sm:px-6">
       <div className="flex items-center justify-between">
         <div>
           <p className="text-xs uppercase tracking-wider text-amber-400">
@@ -97,6 +97,6 @@ python -m playwright_runner.auth_refresh --platform indeed`}
           </a>
         )}
       </section>
-    </main>
+    </div>
   );
 }

@@ -57,7 +57,11 @@ export default function ResumesPage() {
 
   async function handleUpload(e: React.FormEvent) {
     e.preventDefault();
-    if (!uploadFile || !uploadName.trim()) return;
+    if (!uploadFile) {
+      uploadFileInputRef.current?.click();
+      return;
+    }
+    if (!uploadName.trim()) return;
     setSubmitting(true);
     setError(null);
     setStatusMessage(null);
@@ -261,15 +265,17 @@ export default function ResumesPage() {
   }
 
   return (
-    <div className="space-y-6">
+    <div className="mx-auto max-w-7xl space-y-6 px-4 py-8 sm:px-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold text-white">Multi-Resume Profiles</h1>
-          <p className="text-sm text-slate-400">
-            Manage up to {maxProfiles} base resumes with entailed keywords for hybrid routing.
+          <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+            Resume Profiles
+          </h1>
+          <p className="mt-1 text-sm text-muted">
+            Manage up to {maxProfiles} base resumes tailored for different roles.
           </p>
         </div>
-        <span className="rounded-full border border-slate-700 bg-slate-900 px-3 py-1 font-mono text-xs text-slate-200">
+        <span className="rounded-full border border-border bg-surface px-3 py-1 font-mono text-xs text-muted">
           {profiles.length} / {maxProfiles} profiles used
         </span>
       </div>
@@ -301,11 +307,11 @@ export default function ResumesPage() {
         </div>
       )}
 
-      <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-        <h2 className="text-base font-semibold text-white">Upload Resume Profile</h2>
+      <section className="rounded-xl border border-border bg-surface p-5 shadow-xs">
+        <h2 className="text-base font-semibold text-foreground">Upload Resume Profile</h2>
         <form onSubmit={(e) => void handleUpload(e)} className="mt-4 grid gap-4 md:grid-cols-2">
           <div>
-            <label className="mb-1 block text-xs font-medium uppercase tracking-wider text-slate-400">
+            <label className="mb-1.5 block text-xs font-medium uppercase tracking-wider text-muted">
               Profile Name
             </label>
             <input
@@ -315,26 +321,34 @@ export default function ResumesPage() {
               value={uploadName}
               onChange={(e) => setUploadName(e.target.value)}
               placeholder="e.g. AI/ML Engineer"
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              className="h-10 w-full rounded-lg border border-border-strong bg-background px-3 text-sm text-foreground placeholder:text-subtle focus-visible:border-accent focus-visible:outline-none"
             />
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium uppercase tracking-wider text-slate-400">
+            <label className="mb-1.5 block text-xs font-medium uppercase tracking-wider text-muted">
               Resume File (.pdf, .docx, .txt, .json &le; 5 MB)
             </label>
             <input
               ref={uploadFileInputRef}
               type="file"
-              required
               accept=".pdf,.docx,.txt,.json"
               onChange={(e) => setUploadFile(e.target.files?.[0] ?? null)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-slate-300"
+              className="sr-only"
             />
+            <button
+              type="button"
+              onClick={() => uploadFileInputRef.current?.click()}
+              className="flex h-10 w-full items-center rounded-lg border border-border-strong bg-background px-3 text-left text-sm transition-colors hover:border-accent focus-visible:border-accent focus-visible:outline-none cursor-pointer"
+            >
+              <span className={uploadFile ? "truncate text-foreground" : "text-subtle"}>
+                {uploadFile ? uploadFile.name : "No file chosen"}
+              </span>
+            </button>
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium uppercase tracking-wider text-slate-400">
+            <label className="mb-1.5 block text-xs font-medium uppercase tracking-wider text-muted">
               Manual Keywords (comma-separated, optional)
             </label>
             <input
@@ -342,25 +356,25 @@ export default function ResumesPage() {
               value={uploadKeywords}
               onChange={(e) => setUploadKeywords(e.target.value)}
               placeholder="pytorch, rag, fastapi, kubernetes"
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              className="h-10 w-full rounded-lg border border-border-strong bg-background px-3 text-sm text-foreground placeholder:text-subtle focus-visible:border-accent focus-visible:outline-none"
             />
           </div>
 
-          <div className="flex items-end justify-between gap-4">
-            <label className="flex items-center gap-2 text-sm text-slate-300">
+          <div className="flex flex-wrap items-end justify-between gap-4">
+            <label className="flex items-center gap-2 text-sm text-muted">
               <input
                 type="checkbox"
                 checked={autoGenerateKeywords}
                 onChange={(e) => setAutoGenerateKeywords(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-600 bg-slate-950"
+                className="h-4 w-4 rounded border-border-strong accent-emerald-600"
               />
-              Auto-generate entailed keywords
+              Auto-generate keywords
             </label>
 
             <button
               type="submit"
               disabled={submitting || slotsFull}
-              className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+              className="h-10 rounded-lg bg-accent px-4 text-sm font-semibold text-accent-foreground shadow-sm transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
             >
               {slotsFull ? "5 / 5 Slots Full" : submitting ? "Uploading..." : "Upload Profile"}
             </button>

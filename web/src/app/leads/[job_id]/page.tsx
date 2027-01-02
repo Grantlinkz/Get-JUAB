@@ -134,11 +134,11 @@ export default function LeadDetailPage() {
   };
 
   return (
-    <div className="space-y-6">
+    <div className="mx-auto max-w-7xl space-y-6 px-4 py-8 sm:px-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <Link href="/" className="text-xs text-slate-400 hover:text-emerald-400">
-            &larr; Back to Lead Queue
+          <Link href="/" className="text-xs text-muted hover:text-accent">
+            &larr; Back to Jobs
           </Link>
           <h1 className="mt-1 text-2xl font-semibold text-white">{job.role_title}</h1>
           <p className="text-sm text-slate-400">

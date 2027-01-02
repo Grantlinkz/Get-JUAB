@@ -73,11 +73,11 @@ export default function OnboardingPage() {
   }
 
   return (
-    <div className="mx-auto max-w-2xl space-y-6">
+    <div className="mx-auto max-w-2xl space-y-6 px-4 py-10 sm:px-6">
       <div>
-        <h1 className="text-2xl font-semibold text-white">Welcome to Get JUAB</h1>
-        <p className="mt-1 text-sm text-slate-400">
-          Set your country, timezone, and working hours so GeoGate evaluates overlap accurately.
+        <h1 className="text-2xl font-semibold tracking-tight text-foreground">Welcome to Get JUAB</h1>
+        <p className="mt-1 text-sm text-muted">
+          Set your country, timezone, and working hours so we only show roles that match your schedule.
         </p>
       </div>
 

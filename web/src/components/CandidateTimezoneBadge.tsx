@@ -1,30 +1,36 @@
 "use client";
 
+import { Globe } from "lucide-react";
 import { useEffect, useState } from "react";
 import { fetchHealth } from "@/lib/api";
 
 export function CandidateTimezoneBadge() {
-  const [label, setLabel] = useState<string>("Tailscale HITL");
+  const [timezone, setTimezone] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
     fetchHealth()
       .then((health) => {
         if (active && health.candidate_timezone) {
-          setLabel(`Tailscale HITL · ${health.candidate_timezone}`);
+          setTimezone(health.candidate_timezone);
         }
       })
       .catch(() => {
-        // Keep fallback label when backend is unreachable
+        // Hide badge silently when backend is unreachable
       });
     return () => {
       active = false;
     };
   }, []);
 
+  if (!timezone) {
+    return null;
+  }
+
   return (
-    <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
-      {label}
+    <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-elevated px-2.5 py-1 text-xs font-medium text-muted">
+      <Globe className="h-3.5 w-3.5 text-accent" />
+      <span>{timezone}</span>
     </span>
   );
 }

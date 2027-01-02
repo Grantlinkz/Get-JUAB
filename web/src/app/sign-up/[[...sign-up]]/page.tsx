@@ -1,21 +1,19 @@
 import { SignUp } from "@clerk/nextjs";
+import { AuthShell } from "@/components/auth/AuthShell";
 
 export default function SignUpPage() {
   return (
-    <div className="flex min-h-[75vh] items-center justify-center">
-      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-6 shadow-xl">
-        <SignUp
-          appearance={{
-            variables: {
-              colorPrimary: "#10b981",
-              colorBackground: "#0f172a",
-              colorForeground: "#f1f5f9",
-              colorInput: "#020617",
-              colorInputForeground: "#f8fafc",
-            },
-          }}
-        />
-      </div>
-    </div>
+    <AuthShell>
+      <SignUp
+        appearance={{
+          elements: {
+            rootBox: "w-full max-w-sm",
+            cardBox: "w-full shadow-none border-0 bg-transparent",
+            card: "w-full shadow-none border-0 bg-transparent p-0",
+            footer: "bg-transparent",
+          },
+        }}
+      />
+    </AuthShell>
   );
 }
