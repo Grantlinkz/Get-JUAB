@@ -50,8 +50,11 @@ cp .env.example .env
 # Default (serverless Playwright mode; omits local 1.5 GB Chromium container)
 docker compose up -d --build
 
-# Optional: include local isolated juab-playwright container for dev/fallback
-docker compose --profile local-playwright up -d --build
+# Optional: include local isolated juab-playwright container for dev/fallback.
+# When falling back from Fly.io, set PLAYWRIGHT_RPC_MODE=local and
+# PLAYWRIGHT_RPC_URL=http://juab-playwright:8100 in .env first, then start/recreate
+# the services so juab-core and juab-worker pick up the updated URL:
+docker compose --profile local-playwright up -d --build --force-recreate juab-playwright juab-core juab-worker
 ```
 
 ### 2b. Deploy Serverless `juab-playwright` on Fly.io (Option B)
@@ -62,7 +65,10 @@ fly secrets set JUAB_HANDOFF_BASE_URL=https://<your-juab-web-host> PLAYWRIGHT_RP
 fly deploy
 fly scale count 5 --max-per-region 5
 ```
-Never pass DB DSNs, LLM keys, Clerk keys, or `BYOK_MASTER_KEY` to the runner. In `juab-core` and `juab-worker`, set `PLAYWRIGHT_RPC_MODE=serverless`, `PLAYWRIGHT_RPC_URL=https://<your-fly-app>.fly.dev`, the matching `PLAYWRIGHT_RPC_SECRET=<strong-shared-secret>`, `PLAYWRIGHT_MAX_CONCURRENCY=5`, and `JUAB_HANDOFF_BASE_URL`.
+Never pass DB DSNs, LLM keys, Clerk keys, or `BYOK_MASTER_KEY` to the runner. Configure these in `.env` for `juab-core` and `juab-worker` **before** running `docker compose up`: `PLAYWRIGHT_RPC_MODE=serverless`, `PLAYWRIGHT_RPC_URL=https://<your-fly-app>.fly.dev`, the matching `PLAYWRIGHT_RPC_SECRET=<strong-shared-secret>`, `PLAYWRIGHT_MAX_CONCURRENCY=5`, and `JUAB_HANDOFF_BASE_URL`. If you edit `.env` after Compose has already started, recreate both services so `juab-worker` picks up the new RPC URL instead of retaining its cached value:
+```bash
+docker compose up -d --force-recreate juab-core juab-worker
+```
 
 ### 3. Local Python Development
 Requires Python `>= 3.12` (see [`pyproject.toml`](pyproject.toml)):

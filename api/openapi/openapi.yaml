@@ -84,6 +84,8 @@ paths:
       summary: List job leads
       description: Paginated list of leads filterable by state, channel, and archetype.
       operationId: listLeads
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - name: state
           in: query
@@ -144,6 +146,8 @@ paths:
     get:
       summary: Get per-bullet tailoring diff and audits
       operationId: getLeadDiff
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
       responses:
@@ -212,6 +216,8 @@ paths:
     get:
       summary: Stream rendered tailored PDF artifact
       operationId: getLeadPdf
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
         - name: download
@@ -242,6 +248,8 @@ paths:
       summary: Approve lead for submission
       description: Human approval transitioning AWAITING_APPROVAL -> VERIFIED (playwright_ats) or SENDING (resend_email).
       operationId: approveLead
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
       requestBody:
@@ -287,6 +295,8 @@ paths:
         Human rejection transitioning lead to GEO_REJECTED (if geo-stage) or EXPIRED /
         human-rejected terminal metadata (never FAILED).
       operationId: rejectLead
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
       requestBody:
@@ -315,6 +325,8 @@ paths:
     post:
       summary: Adjudicate GEO_REVIEW lead
       operationId: adjudicateGeoReview
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
       requestBody:
@@ -345,6 +357,8 @@ paths:
     post:
       summary: Supply manual channel for NO_CHANNEL lead
       operationId: supplyLeadChannel
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
       requestBody:
@@ -391,10 +405,13 @@ paths:
         Records a missing screening answer for a PAUSED_QUESTION lead. Always
         stores the answer in PostgreSQL (`jobs.screening_answers_override`)
         atomically with the state transition; when persist_to_facts is true
-        (default false), also updates CandidateFacts.custom_screening_answers
-        (seed/candidate_facts.json) after the database transaction commits.
-        If `jobs.missing_question` is set, `question_key` must match it.
+        (default false), also upserts the caller's tenant-scoped
+        `candidate_facts.low_stakes_facts.custom_screening_answers` row in the
+        same transaction. If `jobs.missing_question` is set, `question_key`
+        must match it.
       operationId: supplyScreeningAnswer
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
       requestBody:
@@ -435,6 +452,8 @@ paths:
     post:
       summary: Reconcile SUBMIT_UNKNOWN, CAPTCHA_PAUSED, NO_CHANNEL, or restore-recovered SUBMITTING lead
       operationId: reconcileLead
+      security:
+        - ClerkBearerAuth: []
       parameters:
         - $ref: "#/components/parameters/JobIdParam"
       requestBody:
@@ -467,6 +486,8 @@ paths:
     post:
       summary: Trigger an on-demand ChannelResolver sweep over NO_CHANNEL leads
       operationId: resolveNoChannelLeads
+      security:
+        - ClerkBearerAuth: []
       requestBody:
         required: false
         content:
