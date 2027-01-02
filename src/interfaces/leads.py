@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
 from pydantic import AnyHttpUrl, Field, model_validator
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.core.auth import AuthenticatedTenant, get_current_tenant
@@ -200,20 +201,17 @@ async def _upsert_tenant_custom_screening_answer(
     question_key: str,
     answer: str,
 ) -> None:
+    now = datetime.now(UTC)
+    await session.execute(
+        pg_insert(CandidateFactsRow)
+        .values(user_id=user_id, low_stakes_facts={}, key_version=1, updated_at=now)
+        .on_conflict_do_nothing(index_elements=[CandidateFactsRow.user_id])
+    )
     row = (
         await session.execute(
             select(CandidateFactsRow).where(CandidateFactsRow.user_id == user_id).with_for_update()
         )
-    ).scalar_one_or_none()
-    now = datetime.now(UTC)
-    if row is None:
-        row = CandidateFactsRow(
-            user_id=user_id,
-            low_stakes_facts={"custom_screening_answers": {question_key: answer}},
-            updated_at=now,
-        )
-        session.add(row)
-        return
+    ).scalar_one()
     low_stakes = dict(row.low_stakes_facts) if isinstance(row.low_stakes_facts, dict) else {}
     existing_custom = low_stakes.get("custom_screening_answers")
     custom = dict(existing_custom) if isinstance(existing_custom, dict) else {}

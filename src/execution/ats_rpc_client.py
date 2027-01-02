@@ -431,7 +431,14 @@ class AtsRpcClient:
 
     @staticmethod
     def _encode_pdf_inline(pdf_path: str) -> tuple[str, str]:
-        raw = Path(pdf_path).read_bytes()
+        root = Path(os.environ.get("JUAB_ARTIFACTS_DIR", "/app/artifacts")).resolve()
+        raw_path = Path(pdf_path)
+        target = (raw_path if raw_path.is_absolute() else (root / raw_path)).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError as exc:
+            raise ValueError("pdf_path escapes configured artifacts root") from exc
+        raw = target.read_bytes()
         return base64.b64encode(raw).decode("ascii"), hashlib.sha256(raw).hexdigest()
 
     @staticmethod

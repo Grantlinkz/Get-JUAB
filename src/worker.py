@@ -1302,13 +1302,47 @@ async def run_worker(
 
         worker_task = asyncio.create_task(worker.run())
         periodic_task = asyncio.create_task(_periodic_loops())
-        await stop_event.wait()
-        await worker.drain(timeout_seconds=float(cfg.DRAIN_TIMEOUT_SECONDS))
-        periodic_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await periodic_task
-        with suppress(asyncio.CancelledError):
-            await worker_task
+        stop_task = asyncio.create_task(stop_event.wait())
+        unexpected_error: BaseException | None = None
+        unexpected_task_name: str | None = None
+        try:
+            done, _pending = await asyncio.wait(
+                {stop_task, worker_task, periodic_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stop_task not in done:
+                for task, name in ((worker_task, "worker"), (periodic_task, "periodic")):
+                    if task in done:
+                        unexpected_task_name = name
+                        if not task.cancelled():
+                            unexpected_error = task.exception()
+                        break
+                stop_event.set()
+                logger.error(
+                    "worker_supervision_unexpected_exit",
+                    task_name=unexpected_task_name,
+                    error_type=type(unexpected_error).__name__ if unexpected_error else "None",
+                    stage="worker_supervision",
+                )
+        finally:
+            stop_event.set()
+            if not stop_task.done():
+                stop_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await stop_task
+            await worker.drain(timeout_seconds=float(cfg.DRAIN_TIMEOUT_SECONDS))
+            if not periodic_task.done():
+                periodic_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await periodic_task
+            if not worker_task.done():
+                worker_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker_task
+        if unexpected_error is not None:
+            raise unexpected_error
+        if unexpected_task_name is not None:
+            raise RuntimeError(f"{unexpected_task_name}_task exited unexpectedly")
         return {"discovered": discovered, "processed": 0}
     finally:
         await engine.dispose()

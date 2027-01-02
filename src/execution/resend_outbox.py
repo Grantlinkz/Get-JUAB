@@ -264,7 +264,8 @@ class ResendOutbox:
 
             suppressed = (
                 await session.execute(
-                    select(BounceSuppressionRow.suppression_id).where(
+                    select(BounceSuppressionRow.suppression_id)
+                    .where(
                         BounceSuppressionRow.recipient_email == normalized_recipient,
                         or_(
                             BounceSuppressionRow.user_id == job.user_id,
@@ -274,6 +275,7 @@ class ResendOutbox:
                             ),
                         ),
                     )
+                    .limit(1)
                 )
             ).scalar_one_or_none()
             if suppressed is not None:

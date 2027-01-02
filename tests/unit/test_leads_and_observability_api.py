@@ -44,6 +44,8 @@ class _FakeResult:
         self._scalar = scalar
 
     def scalar_one(self) -> Any:
+        if self._rows:
+            return self._rows[0]
         return self._scalar
 
     def scalar_one_or_none(self) -> Any:
@@ -94,6 +96,18 @@ class _FakeSession:
         jobs: list[JobRow] = self.store["jobs"]
         audits: list[TailoringAuditRow] = self.store["audits"]
         ledger: list[AppliedLedgerRow] = self.store["applied_ledger"]
+
+        if "INSERT INTO candidate_facts" in sql_str:
+            facts_map = self.store.setdefault("candidate_facts", {})
+            params = stmt.compile().params
+            user_id = params.get("user_id")
+            if user_id is not None and user_id not in facts_map:
+                facts_map[user_id] = CandidateFactsRow(
+                    user_id=user_id,
+                    low_stakes_facts=dict(params.get("low_stakes_facts") or {}),
+                    updated_at=params.get("updated_at") or datetime.now(UTC),
+                )
+            return _FakeResult()
 
         if "FROM candidate_facts" in sql_str:
             facts_map: dict[Any, CandidateFactsRow] = self.store.setdefault("candidate_facts", {})

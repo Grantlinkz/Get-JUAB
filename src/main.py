@@ -124,15 +124,55 @@ def create_app(
                                 resp.raise_for_status()
 
                         async def _send_email(subject: str, body: str) -> None:
-                            if not (cfg.RESEND_API_KEY and cfg.OPERATOR_ALERT_EMAIL.strip()):
+                            recipient = cfg.OPERATOR_ALERT_EMAIL.strip()
+                            if not recipient:
+                                raise RuntimeError(
+                                    "OPERATOR_ALERT_EMAIL is not configured for FX drift alerts"
+                                )
+                            if cfg.EMAIL_TRANSPORT == "gmail_smtp":
+                                from src.execution.smtp_outbox import (
+                                    _build_email_message,
+                                    _send_smtp_sync,
+                                )
+
+                                smtp_user = cfg.SMTP_USER.strip() or cfg.IMAP_USER.strip()
+                                smtp_password = (
+                                    cfg.SMTP_PASSWORD.strip() or cfg.IMAP_PASSWORD.strip()
+                                )
+                                if not (smtp_user and smtp_password):
+                                    raise RuntimeError(
+                                        "Gmail SMTP credentials are not configured for FX drift alerts"
+                                    )
+                                from_email = cfg.SMTP_FROM_EMAIL.strip() or smtp_user
+                                msg = _build_email_message(
+                                    from_email=from_email,
+                                    to_email=recipient,
+                                    subject=subject,
+                                    text_body=body,
+                                    message_id="",
+                                )
+                                await asyncio.to_thread(
+                                    _send_smtp_sync,
+                                    host=cfg.SMTP_HOST.strip() or "smtp.gmail.com",
+                                    port=cfg.SMTP_PORT,
+                                    username=smtp_user,
+                                    password=smtp_password,
+                                    message=msg,
+                                    timeout_seconds=15.0,
+                                )
                                 return
+
+                            if not cfg.RESEND_API_KEY.strip():
+                                raise RuntimeError(
+                                    "RESEND_API_KEY is not configured for FX drift alerts"
+                                )
                             async with httpx.AsyncClient(timeout=10.0) as client:
                                 resp = await client.post(
                                     "https://api.resend.com/emails",
                                     headers={"Authorization": f"Bearer {cfg.RESEND_API_KEY}"},
                                     json={
                                         "from": cfg.RESEND_FROM_EMAIL,
-                                        "to": [cfg.OPERATOR_ALERT_EMAIL.strip()],
+                                        "to": [recipient],
                                         "subject": subject,
                                         "text": body,
                                     },
